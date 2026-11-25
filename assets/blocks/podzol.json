@@ -6,5 +6,6 @@
   "texTop": "podzol_top",
   "texBottom": "dirt",
   "texSide": "podzol_side",
+  "sideCap": true,
   "isTransparent": false
 }

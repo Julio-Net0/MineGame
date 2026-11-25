@@ -321,6 +321,10 @@ static LodProgram LoadLodProgram(const char *FragmentPath, const LodFog *Fog,
   glUniform1i(glGetUniformLocation(Result.Program, "uCoverage"), COVERAGE_UNIT);
   glUniform1iv(glGetUniformLocation(Result.Program, "uOverlayLayers"),
                OVERLAY_SLOT_COUNT, GetOverlaySlotLayers());
+  glUniform3iv(glGetUniformLocation(Result.Program, "uSideCapTriples"),
+               SIDE_CAP_MAX, GetSideCapTriples());
+  glUniform1i(glGetUniformLocation(Result.Program, "uSideCapCount"),
+              GetSideCapCount());
   glUniform1i(glGetUniformLocation(Result.Program, "uFogEnabled"), Fog->Enabled ? 1 : 0);
   glUniform2f(glGetUniformLocation(Result.Program, "uFogRange"), Fog->Start, Fog->End);
   glUniform3fv(glGetUniformLocation(Result.Program, "uFogColor"), 1, Fog->Color);

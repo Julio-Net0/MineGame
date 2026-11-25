@@ -37,6 +37,40 @@ static int *GetOverlaySlotTable(void) {
 
 const int *GetOverlaySlotLayers(void) { return GetOverlaySlotTable(); }
 
+typedef struct {
+  int Layers[SIDE_CAP_MAX][3];
+  int Count;
+} SideCapTable;
+
+static SideCapTable *GetSideCapTable(void) {
+  static SideCapTable STable;
+  return &STable;
+}
+
+const int *GetSideCapTriples(void) { return &GetSideCapTable()->Layers[0][0]; }
+
+int GetSideCapCount(void) { return GetSideCapTable()->Count; }
+
+static void RegisterSideCap(const BlockType *Block, const char *FilePath) {
+  SideCapTable *Table = GetSideCapTable();
+  for (int Idx = 0; Idx < Table->Count; Idx++) {
+    if (Table->Layers[Idx][0] == Block->TexSide) {
+      return;
+    }
+  }
+  if (Table->Count >= SIDE_CAP_MAX) {
+    fprintf(stderr,
+            "BLOCK_SYSTEM: %s: side cap dropped, all %d side cap entries are "
+            "in use\n",
+            FilePath, SIDE_CAP_MAX);
+    return;
+  }
+  Table->Layers[Table->Count][0] = Block->TexSide;
+  Table->Layers[Table->Count][1] = Block->TexTop;
+  Table->Layers[Table->Count][2] = Block->TexBottom;
+  Table->Count++;
+}
+
 static int FindBlockTexture(const char *Truncated) {
   char (*TextureNames)[MAX_TEXTURE_NAME_SIZE] = GetTextureRegistry();
   int Count = *GetTextureCountPtr();
@@ -108,6 +142,7 @@ void InitBlockRegistry(void) {
     BlockRegistry[Idx].Category = BLOCK_CATEGORY_BUILDING;
     BlockRegistry[Idx].IsTransparent = true;
     BlockRegistry[Idx].IsSolid = true;
+    BlockRegistry[Idx].SideCap = false;
   }
 
   char (*TextureNames)[MAX_TEXTURE_NAME_SIZE] = GetTextureRegistry();
@@ -120,6 +155,14 @@ void InitBlockRegistry(void) {
   for (int Slot = 0; Slot < OVERLAY_SLOT_COUNT; Slot++) {
     SlotLayers[Slot] = NO_TEXTURE_OVERLAY;
   }
+
+  SideCapTable *SideCaps = GetSideCapTable();
+  for (int Idx = 0; Idx < SIDE_CAP_MAX; Idx++) {
+    SideCaps->Layers[Idx][0] = NO_TEXTURE_OVERLAY;
+    SideCaps->Layers[Idx][1] = NO_TEXTURE_OVERLAY;
+    SideCaps->Layers[Idx][2] = NO_TEXTURE_OVERLAY;
+  }
+  SideCaps->Count = 0;
 }
 
 // Slots are looked up by layer, so a texture shared by several blocks' overlays
@@ -353,12 +396,23 @@ bool ParseBlockFile(const char *FilePath) {
 
   cJSON *TexSideOverlayItem =
       cJSON_GetObjectItemCaseSensitive(Json, "texSideOverlay");
-  if (cJSON_IsString(TexSideOverlayItem) != 0 &&
-      TexSideOverlayItem->valuestring[0] != '\0') {
+  bool HasSideOverlay = cJSON_IsString(TexSideOverlayItem) != 0 &&
+                        TexSideOverlayItem->valuestring[0] != '\0';
+  if (HasSideOverlay) {
     AssignSideOverlay(Block, TexSideOverlayItem->valuestring, FilePath);
   } else {
     Block->TexSideOverlay = NO_TEXTURE_OVERLAY;
     Block->SideOverlaySlot = NO_OVERLAY_SLOT;
+  }
+
+  cJSON *SideCapItem = cJSON_GetObjectItemCaseSensitive(Json, "sideCap");
+  if (cJSON_IsBool(SideCapItem) != 0) {
+    Block->SideCap = (cJSON_IsTrue(SideCapItem) != 0);
+  } else {
+    Block->SideCap = HasSideOverlay;
+  }
+  if (Block->SideCap && Block->TexSide != Block->TexBottom) {
+    RegisterSideCap(Block, FilePath);
   }
 
   Block->TintColor = COLOR_WHITE;

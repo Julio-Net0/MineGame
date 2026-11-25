@@ -71,6 +71,11 @@ typedef struct {
 
   bool IsTransparent;
   bool IsSolid;
+  // From the optional "sideCap" (default: true when "texSideOverlay" is set).
+  // The side texture is a one-block cap over TexBottom, like grass over dirt:
+  // a face taller than one block shows the cap only along its top block and
+  // TexBottom below it, instead of repeating the cap.
+  bool SideCap;
 
   // The names go last: the mesher reads every field above for each face, and
   // keeping them ahead of the 96 name bytes keeps them in one cache line.
@@ -99,5 +104,13 @@ const char *GetBlockTextureName(int Index);
 // Slot -> texture layer table with OVERLAY_SLOT_COUNT entries. Entry 0 and
 // unused slots hold NO_TEXTURE_OVERLAY.
 const int *GetOverlaySlotLayers(void);
+
+// Side-cap triples, one per distinct side texture layer of a SideCap block
+// whose side and bottom textures differ: entry 3i is the side layer, 3i + 1
+// the block's top layer and 3i + 2 its bottom layer, drawn under the cap. At
+// most SIDE_CAP_MAX triples.
+#define SIDE_CAP_MAX 16
+const int *GetSideCapTriples(void);
+int GetSideCapCount(void);
 
 #endif

@@ -6,5 +6,6 @@
   "texTop": "mycelium_top",
   "texBottom": "dirt",
   "texSide": "mycelium_side",
+  "sideCap": true,
   "isTransparent": false
 }

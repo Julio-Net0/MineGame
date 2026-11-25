@@ -31,11 +31,22 @@ uniform bool uDrawSkirts;
 // top; that line moves onto it, so the LOD sea meets the 1:1 sea (and every
 // level meets every other) at one height.
 uniform int uSeaLevel;
+// (side, top, bottom) layers of side-capped blocks such as grass: see
+// GetSideCapTriples. Uploaded once with the program.
+uniform ivec3 uSideCapTriples[16];
+uniform int uSideCapCount;
 
+// In blocks, not voxels, so textures keep the 1:1 world's scale at every
+// level (the sampler repeats).
 out vec2 fragTexCoord;
 out vec4 fragColor;
 out float fragLayer;
 out float fragOverlayLayer;
+// Side-capped faces only, else all -1: x the top layer, y the bottom layer,
+// z the height in blocks of the top band. A voxel 2^L blocks tall keeps the
+// side texture's own proportion: the cap (top band plus the side texture's
+// quarter-block fringe) is a quarter of the voxel, 0.25 * 2^L blocks.
+flat out vec3 fragCap;
 // Camera-relative point half a block inside the face's voxel, for the border
 // variant's coverage lookup: a face on a chunk boundary belongs to the chunk
 // its voxel is in.
@@ -75,10 +86,13 @@ void main() {
         float((w0 >>  5u) & 31u),
         float((w0 >> 10u) & 31u)
     );
+    float scale = float(meta.w);
+    // V is 0 on the top edge of a side face (see AddGreedyFaceToMeshBuilder),
+    // so after scaling fragTexCoord.y counts blocks down from the top.
     fragTexCoord = vec2(
         float((w0 >> 15u) & 31u),
         float((w0 >> 20u) & 31u)
-    );
+    ) * scale;
 
     uint aoLevel = (w0 >> 25u) & 3u;
     float ao = float(255u - (aoLevel * 45u)) * (1.0 / 255.0);
@@ -101,8 +115,20 @@ void main() {
     fragOverlayLayer = (overlaySlot == 0u) ? -1.0
                                            : float(uOverlayLayers[overlaySlot]);
 
+    uint normal = min((w0 >> 27u) & 7u, 5u);
+    fragCap = vec3(-1.0);
+    if (normal >= 2u) {
+        int layer = int(w1 & 4095u);
+        for (int i = 0; i < uSideCapCount; i++) {
+            if (uSideCapTriples[i].x == layer) {
+                fragCap = vec3(float(uSideCapTriples[i].y), float(uSideCapTriples[i].z),
+                               0.25 * (scale - 1.0));
+                break;
+            }
+        }
+    }
+
     // Blocks are centred on integers, so a voxel corner sits at -0.5.
-    float scale = float(meta.w);
     vec3 relative = vec3(meta.xyz - uCameraBlock) + (localPos * scale) -
                     vec3(0.5) - uCameraFrac;
     if (((w0 >> 31u) & 1u) != 0u) {
@@ -113,7 +139,6 @@ void main() {
             relative.y -= float(seaVoxelTop - (uSeaLevel + 1));
         }
     }
-    uint normal = min((w0 >> 27u) & 7u, 5u);
     fragProbe = relative - (FACE_NORMALS[normal] * 0.5);
     // Towards the quad's inside along x and z, from which end of the face's
     // tile axes this vertex sits on (see AddGreedyFaceToMeshBuilder).

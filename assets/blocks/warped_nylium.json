@@ -6,5 +6,6 @@
   "texTop": "warped_nylium",
   "texBottom": "netherrack",
   "texSide": "warped_nylium_side",
+  "sideCap": true,
   "isTransparent": false
 }
