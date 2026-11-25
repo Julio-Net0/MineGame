@@ -44,8 +44,10 @@ typedef struct {
   bool Cull;
   // Two-phase Hi-Z occlusion (--lod-hiz).
   bool HiZ;
-  // Fog toward FogColor (the sky) over the last quarter of FogEnd, the
-  // horizontal distance in blocks (--lod-fog, --lod-fog-end).
+  // Atmospheric haze growing over the whole of FogEnd, the horizontal
+  // distance in blocks, plus a fade to FogColor (the sky) over its last
+  // quarter (--lod-fog, --lod-fog-end). The 1:1 chunks share it while the LOD
+  // draws (see ApplyFog in chunk_opaque.frag).
   bool Fog;
   float FogEnd;
   float FogColor[3];
@@ -60,6 +62,9 @@ typedef struct {
 bool GlLodInit(GLuint SharedIndexBuffer, const GlLodOptions *Options);
 void GlLodShutdown(void);
 bool GlLodActive(void);
+
+// Fraction of the fog end where the edge fade toward the sky starts.
+#define LOD_FOG_START_FRACTION 0.75F
 
 // Once per presented frame: recycles arena pages freed three frames ago.
 void GlLodEndFrame(void);

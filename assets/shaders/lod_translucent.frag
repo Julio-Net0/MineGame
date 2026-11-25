@@ -8,10 +8,10 @@
 // left to the chunks). Must change with those three.
 
 in vec2 fragTexCoord;
-in vec4 fragColor;
+in vec3 fragTint;
+in vec3 fragLight;
 in float fragLayer;
 in float fragOverlayLayer;
-in vec3 fragProbe;
 in vec3 fragCutProbe;
 
 uniform sampler2DArray uBlockArray;
@@ -24,9 +24,9 @@ in vec3 fragRelative;
 
 out vec4 finalColor;
 
+// Aerial perspective plus the edge fade, verbatim from chunk_opaque.frag:
+// both measure fragRelative.xz, so the haze is continuous across the hand-off.
 uniform bool uFogEnabled;
-// Horizontal distance in blocks where the fog starts and where it reaches
-// uFogColor, the sky's clear colour.
 uniform vec2 uFogRange;
 uniform vec3 uFogColor;
 
@@ -34,12 +34,13 @@ vec3 ApplyFog(vec3 rgb) {
     if (!uFogEnabled) {
         return rgb;
     }
-    float fog = clamp((length(fragProbe.xz) - uFogRange.x) / (uFogRange.y - uFogRange.x),
-                      0.0, 1.0);
-    if (fog <= 0.0) {
-        return rgb;
-    }
-    return mix(rgb, uFogColor, fog);
+    float dist = length(fragRelative.xz);
+    float t = clamp(dist / max(uFogRange.y, 1.0), 0.0, 1.0);
+    float aerial = (1.0 - exp(-2.2 * t * sqrt(t))) * 0.48;
+    float edge = smoothstep(uFogRange.x, uFogRange.y, dist);
+    float fog = max(aerial, edge);
+    vec3 hazeColor = mix(uFogColor, vec3(0.76, 0.87, 0.98), 0.35 * (1.0 - edge));
+    return mix(rgb, hazeColor, fog);
 }
 
 bool CoveredByChunks() {
@@ -62,7 +63,7 @@ void main() {
         discard;
     }
     vec4 base = texture(uBlockArray, vec3(fragTexCoord, fragLayer));
-    vec3 tint = fragColor.rgb;
+    vec3 tint = fragTint;
     vec3 rgb;
     if (fragOverlayLayer >= 0.0) {
         vec4 overlay = texture(uBlockArray, vec3(fragTexCoord, fragOverlayLayer));
@@ -73,5 +74,5 @@ void main() {
     if (base.a < 0.1) {
         discard;
     }
-    finalColor = vec4(ApplyFog(rgb * fragColor.a), base.a);
+    finalColor = vec4(ApplyFog(rgb * fragLight), base.a);
 }

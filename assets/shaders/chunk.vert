@@ -24,10 +24,44 @@ uniform vec3 uCameraPos;
 uniform float uClipRadius;
 
 out vec2 fragTexCoord;
-out vec4 fragColor;
+// Biome tint (white when the block declares none) and the face's light
+// (directional face light times ambient occlusion) travel apart: on an
+// overlaid face the tint colours only the overlay, while the light falls on
+// the base and the overlay alike.
+out vec3 fragTint;
+out vec3 fragLight;
 out float fragLayer;
 out float fragOverlayLayer;
 out vec3 fragRelative;
+
+// Fixed sun and sky, kept identical to lod.vert so the 1:1-to-LOD hand-off
+// shows no brightness step. Constants rather than uniforms for now; a day
+// cycle would turn them into uniforms.
+const vec3 SUN_DIR = normalize(vec3(0.55, 0.78, 0.30));
+const vec3 SKY_AMBIENT = vec3(0.71, 0.73, 0.78);
+const vec3 GND_AMBIENT = vec3(0.58, 0.61, 0.68);
+const vec3 SUN_COLOR = vec3(0.37, 0.35, 0.28);
+const vec3 CROSS_LIGHT = vec3(0.94);
+const uint NORMAL_CROSS = 6u;
+
+const vec3 FACE_NORMALS[6] = vec3[6](
+    vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(-1.0, 0.0, 0.0),
+    vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0));
+
+// Hemisphere ambient (sky above, ground below) plus a warm sun term; faces
+// turned from the sun lose a little ambient so the shaded side reads cool.
+// Cross billboards have no single facing: they take an even, sunlit level
+// so flowers and tall grass sit naturally on the block beneath them.
+vec3 FaceLight(uint normal) {
+    if (normal >= NORMAL_CROSS) {
+        return CROSS_LIGHT;
+    }
+    vec3 n = FACE_NORMALS[normal];
+    float ndl = dot(n, SUN_DIR);
+    vec3 hemi = mix(GND_AMBIENT, SKY_AMBIENT, n.y * 0.5 + 0.5);
+    float shadowShade = 1.0 + 0.12 * min(ndl, 0.0);
+    return hemi * shadowShade + max(ndl, 0.0) * SUN_COLOR;
+}
 
 void main() {
     uint w0 = aPackedVertex.x;
@@ -47,12 +81,12 @@ void main() {
     uint aoLevel = (w0 >> 25u) & 3u;
     float ao = float(255u - (aoLevel * 45u)) * (1.0 / 255.0);
 
-    vec3 tint = vec3(
+    fragTint = vec3(
         float((w1 >> 27u) & 31u) * (1.0 / 31.0),
         float((w1 >> 21u) & 63u) * (1.0 / 63.0),
         float((w1 >> 16u) & 31u) * (1.0 / 31.0)
     );
-    fragColor = vec4(tint, ao);
+    fragLight = FaceLight((w0 >> 27u) & 7u) * ao;
 
     fragLayer = float(w1 & 4095u);
     uint overlaySlot = (w1 >> 12u) & 15u;

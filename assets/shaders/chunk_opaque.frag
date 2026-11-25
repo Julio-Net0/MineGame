@@ -1,8 +1,9 @@
 #version 330
 
 // Shared with the cutout variant: only the alpha test differs. Any change to the
-// sampling, tint, overlay composite or ambient-occlusion handling has to be made
-// in both, or opaque and cutout geometry will stop matching.
+// sampling, tint, overlay composite, lighting or fog has to be made in both, or
+// opaque and cutout geometry will stop matching. ApplyFog is also shared,
+// verbatim, with the three LOD fragment shaders.
 
 // OPAQUE variant: no `discard`.
 //
@@ -14,18 +15,43 @@
 // shader could do.
 
 in vec2 fragTexCoord;
-in vec4 fragColor;
+in vec3 fragTint;
+in vec3 fragLight;
 in float fragLayer;
 in float fragOverlayLayer;
+in vec3 fragRelative;
 
 uniform sampler2DArray uBlockArray;
 
 out vec4 finalColor;
 
-// Tint applies per texel while ambient occlusion applies per vertex, so the two
-// travel separately rather than pre-multiplied: fragColor.rgb carries the biome
-// tint (white when the block declares none) and fragColor.a carries AO
-// brightness.
+// Aerial perspective plus the edge fade. Distances are horizontal and
+// camera-relative (fragRelative.xz) in every chunk and LOD shader alike, so
+// the haze is continuous across the 1:1-to-LOD hand-off. A light haze builds
+// over the whole range (aerial), then the far edge fades into uFogColor, the
+// sky's clear colour, between uFogRange.x and uFogRange.y; until the edge
+// takes over the haze is a little bluer than the sky.
+uniform bool uFogEnabled;
+uniform vec2 uFogRange;
+uniform vec3 uFogColor;
+
+vec3 ApplyFog(vec3 rgb) {
+    if (!uFogEnabled) {
+        return rgb;
+    }
+    float dist = length(fragRelative.xz);
+    float t = clamp(dist / max(uFogRange.y, 1.0), 0.0, 1.0);
+    float aerial = (1.0 - exp(-2.2 * t * sqrt(t))) * 0.48;
+    float edge = smoothstep(uFogRange.x, uFogRange.y, dist);
+    float fog = max(aerial, edge);
+    vec3 hazeColor = mix(uFogColor, vec3(0.76, 0.87, 0.98), 0.35 * (1.0 - edge));
+    return mix(rgb, hazeColor, fog);
+}
+
+// Tint applies per texel while light applies per vertex, so the two travel
+// separately rather than pre-multiplied: fragTint carries the biome tint (white
+// when the block declares none) and fragLight the face's directional light
+// times its ambient occlusion.
 //
 // Which texels are tintable is decided by the artist, not guessed from colour.
 // A face may name an overlay layer whose alpha marks the tintable region: the
@@ -33,22 +59,19 @@ out vec4 finalColor;
 // grass block tints its grass fringe while the dirt behind it — debris specks
 // and all — keeps its own colour. No overlay means the whole texel is tintable,
 // which is what the grass top and leaves want; untinted blocks carry a white
-// tint, making that a no-op for everything else.
+// tint, making that a no-op for everything else. The light falls on the
+// composite, so base and overlay are lit alike.
 void main() {
     vec4 base = texture(uBlockArray, vec3(fragTexCoord, fragLayer));
-
-    vec3 tint = fragColor.rgb;
-    float ao = fragColor.a;
     vec3 rgb;
 
     if (fragOverlayLayer >= 0.0) {
         vec4 overlay = texture(uBlockArray, vec3(fragTexCoord, fragOverlayLayer));
-        rgb = mix(base.rgb, overlay.rgb * tint, overlay.a);
+        rgb = mix(base.rgb, overlay.rgb * fragTint, overlay.a);
     } else {
-        rgb = base.rgb * tint;
+        rgb = base.rgb * fragTint;
     }
 
-    // Alpha comes from the base texture alone. AO lives in the vertex alpha and
-    // must not reach the blend, or occluded faces would fade out.
-    finalColor = vec4(rgb * ao, base.a);
+    // Alpha comes from the base texture alone: light must not reach the blend.
+    finalColor = vec4(ApplyFog(rgb * fragLight), base.a);
 }

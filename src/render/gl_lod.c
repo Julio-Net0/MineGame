@@ -116,7 +116,6 @@ enum {
 // reversed-Z the far plane is at infinity instead.
 #define LOD_NEAR_PLANE 8.0
 #define LOD_FAR_PLANE 40000.0
-#define LOD_FOG_START_FRACTION 0.75F
 // The hand-off sphere sits just inside the 1:1 far plane, so the plane never
 // cuts 1:1 geometry the sphere keeps.
 #define LOD_NEAR_FAR_CLIP_OFFSET 1.0

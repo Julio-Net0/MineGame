@@ -39,7 +39,10 @@ uniform int uSideCapCount;
 // In blocks, not voxels, so textures keep the 1:1 world's scale at every
 // level (the sampler repeats).
 out vec2 fragTexCoord;
-out vec4 fragColor;
+// Biome tint and face light (directional light times ambient occlusion),
+// apart as in chunk.vert.
+out vec3 fragTint;
+out vec3 fragLight;
 out float fragLayer;
 out float fragOverlayLayer;
 // Side-capped faces only, else all -1: x the top layer, y the bottom layer,
@@ -47,12 +50,9 @@ out float fragOverlayLayer;
 // side texture's own proportion: the cap (top band plus the side texture's
 // quarter-block fringe) is a quarter of the voxel, 0.25 * 2^L blocks.
 flat out vec3 fragCap;
-// Camera-relative point half a block inside the face's voxel, for the border
-// variant's coverage lookup: a face on a chunk boundary belongs to the chunk
-// its voxel is in.
-out vec3 fragProbe;
-// fragProbe moved PROBE_INSET into the quad along its two edges' axes, for
-// the 1:1 cut: a quad edge on a chunk column plane puts its probes on the
+// The camera-relative point half a block inside the face's voxel (a face on a
+// chunk boundary belongs to the chunk its voxel is in), moved PROBE_INSET
+// into the quad along its two edges' axes, for the 1:1 cut: a quad edge on a chunk column plane puts its probes on the
 // plane, where interpolation can carry a fragment's probe a hair into the
 // next column, so the cut would take or keep a row of pixels by rounding.
 // Inset, every fragment is judged by its own quad's side.
@@ -69,6 +69,22 @@ const float PROBE_INSET = 1.0 / 64.0;
 const vec3 FACE_NORMALS[6] = vec3[6](
     vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(-1.0, 0.0, 0.0),
     vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0));
+
+// Fixed sun and sky: must match chunk.vert, or the 1:1-to-LOD hand-off shows
+// a brightness step. LOD faces are always cubes (no cross billboards).
+const vec3 SUN_DIR = normalize(vec3(0.55, 0.78, 0.30));
+const vec3 SKY_AMBIENT = vec3(0.71, 0.73, 0.78);
+const vec3 GND_AMBIENT = vec3(0.58, 0.61, 0.68);
+const vec3 SUN_COLOR = vec3(0.37, 0.35, 0.28);
+
+// Hemisphere ambient plus a warm sun term: see chunk.vert.
+vec3 FaceLight(uint normal) {
+    vec3 n = FACE_NORMALS[normal];
+    float ndl = dot(n, SUN_DIR);
+    vec3 hemi = mix(GND_AMBIENT, SKY_AMBIENT, n.y * 0.5 + 0.5);
+    float shadowShade = 1.0 + 0.12 * min(ndl, 0.0);
+    return hemi * shadowShade + max(ndl, 0.0) * SUN_COLOR;
+}
 
 void main() {
     ivec4 meta = Sections[aSectionIndex];
@@ -104,18 +120,18 @@ void main() {
         float strength = clamp(1.0 - 0.2 * (log2(float(meta.w)) - 1.0), 0.3, 1.0);
         ao = 1.0 - (1.0 - ao) * strength;
     }
-    vec3 tint = vec3(
+    fragTint = vec3(
         float((w1 >> 27u) & 31u) * (1.0 / 31.0),
         float((w1 >> 21u) & 63u) * (1.0 / 63.0),
         float((w1 >> 16u) & 31u) * (1.0 / 31.0)
     );
-    fragColor = vec4(tint, ao);
     fragLayer = float(w1 & 4095u);
     uint overlaySlot = (w1 >> 12u) & 15u;
     fragOverlayLayer = (overlaySlot == 0u) ? -1.0
                                            : float(uOverlayLayers[overlaySlot]);
 
     uint normal = min((w0 >> 27u) & 7u, 5u);
+    fragLight = FaceLight(normal) * ao;
     fragCap = vec3(-1.0);
     if (normal >= 2u) {
         int layer = int(w1 & 4095u);
@@ -139,7 +155,7 @@ void main() {
             relative.y -= float(seaVoxelTop - (uSeaLevel + 1));
         }
     }
-    fragProbe = relative - (FACE_NORMALS[normal] * 0.5);
+    vec3 probe = relative - (FACE_NORMALS[normal] * 0.5);
     // Towards the quad's inside along x and z, from which end of the face's
     // tile axes this vertex sits on (see AddGreedyFaceToMeshBuilder).
     float alongU = (((w0 >> 15u) & 31u) == 0u) ? 1.0 : -1.0;
@@ -153,7 +169,7 @@ void main() {
         case 4u: inward = vec3(alongU, 0.0, 0.0); break;
         default: inward = vec3(-alongU, 0.0, 0.0); break;
     }
-    fragCutProbe = fragProbe + (inward * PROBE_INSET);
+    fragCutProbe = probe + (inward * PROBE_INSET);
     fragSkirtProbe = relative + (FACE_NORMALS[normal] * 0.5) + (inward * PROBE_INSET);
     fragRelative = relative;
     gl_Position = uViewProj * vec4(relative, 1.0);

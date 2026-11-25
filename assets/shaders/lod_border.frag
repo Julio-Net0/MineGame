@@ -13,11 +13,11 @@
 // every 1:1 chunk is far closer than that.
 
 in vec2 fragTexCoord;
-in vec4 fragColor;
+in vec3 fragTint;
+in vec3 fragLight;
 in float fragLayer;
 in float fragOverlayLayer;
 flat in vec3 fragCap;
-in vec3 fragProbe;
 in vec3 fragCutProbe;
 in vec3 fragSkirtProbe;
 flat in uint fragSkirt;
@@ -34,9 +34,9 @@ in vec3 fragRelative;
 
 out vec4 finalColor;
 
+// Aerial perspective plus the edge fade, verbatim from chunk_opaque.frag:
+// both measure fragRelative.xz, so the haze is continuous across the hand-off.
 uniform bool uFogEnabled;
-// Horizontal distance in blocks where the fog starts and where it reaches
-// uFogColor, the sky's clear colour.
 uniform vec2 uFogRange;
 uniform vec3 uFogColor;
 
@@ -44,12 +44,13 @@ vec3 ApplyFog(vec3 rgb) {
     if (!uFogEnabled) {
         return rgb;
     }
-    float fog = clamp((length(fragProbe.xz) - uFogRange.x) / (uFogRange.y - uFogRange.x),
-                      0.0, 1.0);
-    if (fog <= 0.0) {
-        return rgb;
-    }
-    return mix(rgb, uFogColor, fog);
+    float dist = length(fragRelative.xz);
+    float t = clamp(dist / max(uFogRange.y, 1.0), 0.0, 1.0);
+    float aerial = (1.0 - exp(-2.2 * t * sqrt(t))) * 0.48;
+    float edge = smoothstep(uFogRange.x, uFogRange.y, dist);
+    float fog = max(aerial, edge);
+    vec3 hazeColor = mix(uFogColor, vec3(0.76, 0.87, 0.98), 0.35 * (1.0 - edge));
+    return mix(rgb, hazeColor, fog);
 }
 
 // Cut-out textures (leaves) are drawn solid at LOD distances: a transparent
@@ -75,7 +76,7 @@ vec4 SampleBase(vec2 uv, vec2 uvDx, vec2 uvDy) {
 vec3 Shade() {
     vec2 uvDx = dFdx(fragTexCoord);
     vec2 uvDy = dFdy(fragTexCoord);
-    vec3 tint = fragColor.rgb;
+    vec3 tint = fragTint;
     vec2 uv = fragTexCoord;
     if (fragCap.y >= 0.0) {
         if (uv.y < fragCap.z) {
@@ -120,5 +121,5 @@ void main() {
     if (fragSkirt != 0u && !CoveredByChunks(fragSkirtProbe)) {
         discard;
     }
-    finalColor = vec4(ApplyFog(Shade() * fragColor.a), 1.0);
+    finalColor = vec4(ApplyFog(Shade() * fragLight), 1.0);
 }

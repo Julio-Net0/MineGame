@@ -71,6 +71,8 @@ typedef struct {
   GLint HandOffLoc;
   GLint CameraPosLoc;
   GLint ClipRadiusLoc;
+  GLint FogEnabledLoc;
+  GLint FogRangeLoc;
 } ChunkProgram;
 
 // How recorded chunk draws reach the GPU. Every tier draws the same meshes with
@@ -173,6 +175,13 @@ typedef struct {
   bool InTranslucentPass;
   // RenderSetLodHandOff's radius for this frame; 0 keeps the 1:1 whole.
   float HandOffRadius;
+  // The fog setting (RenderLodSetFog) and what the chunk programs hold now:
+  // they fog only while the LOD draws, so the haze continues across the
+  // hand-off and never shows on a 1:1-only frame.
+  float FogEnd;
+  float ChunkFogEnd;
+  bool FogEnabled;
+  bool ChunkFogActive;
   bool ExactChunkOrder;
   bool PassOrdered;
   PassDraw PassDraws[PASS_CAPACITY];
@@ -365,6 +374,8 @@ static ChunkProgram LoadChunkProgram(const char *FragmentPath) {
   Result.HandOffLoc = glGetUniformLocation(Result.Program, "uLodHandOff");
   Result.CameraPosLoc = glGetUniformLocation(Result.Program, "uCameraPos");
   Result.ClipRadiusLoc = glGetUniformLocation(Result.Program, "uClipRadius");
+  Result.FogEnabledLoc = glGetUniformLocation(Result.Program, "uFogEnabled");
+  Result.FogRangeLoc = glGetUniformLocation(Result.Program, "uFogRange");
 
   glUseProgram(Result.Program);
   glUniform1i(glGetUniformLocation(Result.Program, "uBlockArray"),
@@ -374,6 +385,13 @@ static ChunkProgram LoadChunkProgram(const char *FragmentPath) {
   glUniform1i(Result.DrawPageBaseLoc, 0);
   glUniform1iv(glGetUniformLocation(Result.Program, "uOverlayLayers"),
                OVERLAY_SLOT_COUNT, GetOverlaySlotLayers());
+  // Fog starts off; SyncChunkFog turns it on while the LOD draws.
+  glUniform1i(Result.FogEnabledLoc, 0);
+  glUniform2f(Result.FogRangeLoc, 0.0F, 1.0F);
+  glUniform3f(glGetUniformLocation(Result.Program, "uFogColor"),
+              (float)COLOR_CLEAR.R / COLOR8_CHANNEL_MAX,
+              (float)COLOR_CLEAR.G / COLOR8_CHANNEL_MAX,
+              (float)COLOR_CLEAR.B / COLOR8_CHANNEL_MAX);
   glUseProgram(0);
   return Result;
 }
@@ -1014,6 +1032,9 @@ void RenderBackendInit(void) {
   State->ChunkOpaque = LoadChunkProgram("assets/shaders/chunk_opaque.frag");
   State->ChunkCutout = LoadChunkProgram("assets/shaders/chunk_cutout.frag");
   State->ActiveChunk = NULL;
+  State->FogEnabled = !GetLaunchOptions()->LodNoFog;
+  State->FogEnd = (float)LaunchLodFogEnd();
+  State->ChunkFogActive = false;
 
   static const AttribBinding UI_BINDINGS[] = {
       {UI_ATTRIB_POSITION, "vertexPosition"},
@@ -1824,12 +1845,41 @@ void RenderGetLodStats(RenderLodStats *Out) { GlLodGetStats(Out); }
 
 void RenderLodReadCullStats(void) { GlLodReadCullStats(); }
 
-void RenderLodSetFog(bool Enabled, float End) { GlLodSetFog(Enabled, End); }
+static void SetChunkProgramFog(const ChunkProgram *Program, bool Active, float End) {
+  glUseProgram(Program->Program);
+  glUniform1i(Program->FogEnabledLoc, Active ? 1 : 0);
+  glUniform2f(Program->FogRangeLoc, End * LOD_FOG_START_FRACTION, End);
+}
+
+// The chunk programs fog exactly when the LOD does and is drawn, so the haze
+// is continuous across the hand-off; uniforms change only with that state.
+static void SyncChunkFog(BackendState *State) {
+  bool Active = State->FogEnabled && (State->HandOffRadius > 0.0F);
+  float End = Active ? State->FogEnd : State->ChunkFogEnd;
+  if (Active == State->ChunkFogActive && End == State->ChunkFogEnd) {
+    return;
+  }
+  SetChunkProgramFog(&State->ChunkOpaque, Active, End);
+  SetChunkProgramFog(&State->ChunkCutout, Active, End);
+  glUseProgram(0);
+  State->ChunkFogActive = Active;
+  State->ChunkFogEnd = End;
+}
+
+void RenderLodSetFog(bool Enabled, float End) {
+  BackendState *State = GetBackendState();
+  State->FogEnabled = Enabled;
+  State->FogEnd = End;
+  GlLodSetFog(Enabled, End);
+  SyncChunkFog(State);
+}
 
 float RenderGetNearFarPlane(void) { return (float)GL_MATH_CULL_FAR; }
 
 void RenderSetLodHandOff(bool LodDrawn) {
-  GetBackendState()->HandOffRadius = (LodDrawn && GlLodActive()) ? GlLodHandOffRadius() : 0.0F;
+  BackendState *State = GetBackendState();
+  State->HandOffRadius = (LodDrawn && GlLodActive()) ? GlLodHandOffRadius() : 0.0F;
+  SyncChunkFog(State);
 }
 
 void RenderBeginTranslucentPass(void) {
