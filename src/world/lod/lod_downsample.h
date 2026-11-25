@@ -14,8 +14,10 @@
 // ingesting many chunks does not depend on their order. Thread-safe once
 // LodDownsampleInit has run.
 
-// Visibility classes, in priority order: a group containing any voxel of a
-// higher class is represented by a voxel of that class. Cross-shaped plants
+// Visibility classes. The rule ranks them in tiers: solid cubes (OPAQUE and
+// LEAVES) over WATER over AIR, and a group with any voxel of a higher tier is
+// represented by a voxel of that tier; inside the tier the distinct values
+// vote by the surface they expose (see lod_downsample.c). Cross-shaped plants
 // fall to AIR, since a 2^L block cube of flowers would only add noise.
 typedef enum {
   LOD_CLASS_AIR = 0,

@@ -29,6 +29,16 @@ enum {
   GROUP_MEMBERS = 8,
   TOP_GROUP_BASE = 14,
   TOP_GROUP_OUT = 7,
+  // Tree and structure cases: the last grid row, a canopy filling rows
+  // 0..TREE_CANOPY_TOP pierced by a trunk up to TREE_TRUNK_TOP, a canopy
+  // TREE_LEAVES_LOW..TREE_LEAVES_HIGH rows above a tree's ground, and the
+  // height of the wooden test structures.
+  GRID_LAST = LOD_SECTION_SIZE - 1,
+  TREE_CANOPY_TOP = 11,
+  TREE_TRUNK_TOP = 10,
+  TREE_LEAVES_LOW = 4,
+  TREE_LEAVES_HIGH = 6,
+  STRUCTURE_HEIGHT = 5,
   // Synthetic terrain: heights GROUND_BASE..GROUND_BASE+GROUND_RANGE-1 over a
   // 32-block tall pair of chunk layers, with water up to SYN_SEA.
   GROUND_BASE = 8,
@@ -60,7 +70,7 @@ enum {
 // Combined hash of levels 1-3 of the synthetic 2x2x2 chunk block. Changes only
 // when the downsampling rule, the storage hash or the block ids change; update
 // it deliberately in the same change.
-#define LOD_EXPECTED_SYNTHETIC_HASH 0xC03B63FDD1E8CC1BULL
+#define LOD_EXPECTED_SYNTHETIC_HASH 0x0F1DE3A7DB583680ULL
 
 #define LCG_MULTIPLIER 6364136223846793005ULL
 #define LCG_INCREMENT 1442695040888963407ULL
@@ -80,6 +90,9 @@ typedef struct {
   BlockID Glass;
   BlockID Flower;
   BlockID TallGrass;
+  BlockID Log;
+  BlockID Planks;
+  BlockID Ice;
 } TestBlocks;
 
 typedef struct {
@@ -118,7 +131,9 @@ static bool ResolveBlocks(TestBlocks *Out) {
          ResolveOne("Leaves", &Out->Leaves) &&
          ResolveOne("Glass", &Out->Glass) &&
          ResolveOne("allium", &Out->Flower) &&
-         ResolveOne("TallGrass", &Out->TallGrass);
+         ResolveOne("TallGrass", &Out->TallGrass) &&
+         ResolveOne("Oak", &Out->Log) && ResolveOne("oak_planks", &Out->Planks) &&
+         ResolveOne("ice", &Out->Ice);
 }
 
 static LodVoxel Solid(BlockID Id) { return LodCanonicalVoxel(Id, 0); }
@@ -172,8 +187,12 @@ static bool TestClasses(const TestBlocks *B) {
                 LodClassifyBlock(B->Grass) == LOD_CLASS_OPAQUE,
             "opaque class") &&
       Check(LodClassifyBlock(B->Water) == LOD_CLASS_WATER, "water class") &&
+      Check(LodClassifyBlock(B->Log) == LOD_CLASS_OPAQUE &&
+                LodClassifyBlock(B->Planks) == LOD_CLASS_OPAQUE,
+            "wood is opaque") &&
       Check(LodClassifyBlock(B->Leaves) == LOD_CLASS_LEAVES &&
-                LodClassifyBlock(B->Glass) == LOD_CLASS_LEAVES,
+                LodClassifyBlock(B->Glass) == LOD_CLASS_LEAVES &&
+                LodClassifyBlock(B->Ice) == LOD_CLASS_LEAVES,
             "see-through solid class") &&
       Check(LodClassifyBlock(B->Flower) == LOD_CLASS_AIR &&
                 LodClassifyBlock(B->TallGrass) == LOD_CLASS_AIR &&
@@ -205,7 +224,15 @@ static bool TestClassPriority(const TestBlocks *B, LodVoxel *Grid) {
     SetMember(Grid, GROUP_BASE, M, Solid(B->Leaves));
   }
   SetMember(Grid, GROUP_BASE, GROUP_MEMBERS - 1, Solid(B->Water));
-  if (!ExpectGroup(Grid, Solid(B->Water), "1 water + 7 leaves gives water")) {
+  if (!ExpectGroup(Grid, Solid(B->Leaves), "1 water + 7 leaves gives leaves")) {
+    return false;
+  }
+
+  for (int M = 0; M < GROUP_MEMBERS; M++) {
+    SetMember(Grid, GROUP_BASE, M, Solid(B->Water));
+  }
+  SetMember(Grid, GROUP_BASE, 0, Solid(B->Glass));
+  if (!ExpectGroup(Grid, Solid(B->Glass), "1 glass + 7 water gives glass")) {
     return false;
   }
 
@@ -223,7 +250,7 @@ static bool TestClassPriority(const TestBlocks *B, LodVoxel *Grid) {
   if (!ExpectGroup(Grid, LOD_VOXEL_AIR, "a group of cross plants gives air")) {
     return false;
   }
-  Ok("class priority opaque > water > leaves > air");
+  Ok("tier priority solid (opaque, leaves) > water > air");
   return true;
 }
 
@@ -277,6 +304,128 @@ static bool TestThinSurface(const TestBlocks *B, LodVoxel *Grid) {
     return false;
   }
   Ok("thin surface layers survive (grass over dirt, sand over stone)");
+  return true;
+}
+
+// Fills the box [Lo, Hi] (inclusive, per axis) with Value.
+static void FillBox(LodVoxel *Grid, const int Lo[3], const int Hi[3], LodVoxel Value) {
+  for (int X = Lo[0]; X <= Hi[0]; X++) {
+    for (int Y = Lo[1]; Y <= Hi[1]; Y++) {
+      for (int Z = Lo[2]; Z <= Hi[2]; Z++) {
+        Grid[LodVoxelIndex(X, Y, Z)] = Value;
+      }
+    }
+  }
+}
+
+static bool TestCanopy(const TestBlocks *B, LodVoxel *Grid) {
+  // A canopy edge: 6 leaves + 1 log + 1 air, open air around the group.
+  FillGrid(Grid, LOD_VOXEL_AIR);
+  for (int M = 0; M < GROUP_MEMBERS; M++) {
+    SetMember(Grid, GROUP_BASE, M, Solid(B->Leaves));
+  }
+  SetMember(Grid, GROUP_BASE, 0, Solid(B->Log));
+  SetMember(Grid, GROUP_BASE, GROUP_MEMBERS - 1, LOD_VOXEL_AIR);
+  if (!ExpectGroup(Grid, Solid(B->Leaves), "6 leaves + 1 log + 1 air gives leaves")) {
+    return false;
+  }
+
+  // Deep inside a canopy nothing is exposed: the log scores 0 against the
+  // leaves around it and the leaves outnumber it.
+  FillGrid(Grid, Solid(B->Leaves));
+  SetMember(Grid, GROUP_BASE, 0, Solid(B->Log));
+  if (!ExpectGroup(Grid, Solid(B->Leaves), "1 log buried in leaves gives leaves")) {
+    return false;
+  }
+
+  // A trunk through the canopy: a log column with leaves all around it, the
+  // canopy topped by air. Every group the trunk crosses stays leaves.
+  FillGrid(Grid, LOD_VOXEL_AIR);
+  FillBox(Grid, (const int[3]){0, 0, 0}, (const int[3]){GRID_LAST, TREE_CANOPY_TOP, GRID_LAST},
+          Solid(B->Leaves));
+  FillBox(Grid, (const int[3]){GROUP_BASE, 0, GROUP_BASE},
+          (const int[3]){GROUP_BASE, TREE_TRUNK_TOP, GROUP_BASE}, Solid(B->Log));
+  for (int OutY = 0; OutY < LOD_PATCH_SIZE; OutY++) {
+    LodVoxel Got = ReduceAt(Grid, GROUP_OUT, OutY, GROUP_OUT);
+    if (Got == Solid(B->Log)) {
+      char What[CHECK_TEXT_CHARS];
+      (void)snprintf(What, sizeof(What), "trunk inside the canopy stays leaves (y %d)",
+                     OutY);
+      return Check(false, What);
+    }
+  }
+  Ok("canopy leaves outvote the log inside them");
+  return true;
+}
+
+static bool TestTreeBase(const TestBlocks *B, LodVoxel *Grid) {
+  // Grass floor at y = GROUP_BASE over dirt, a log rising from the group's
+  // member 2 position into a canopy above: 4 grass (y=0) + 1 log (y=1) + 3 air.
+  FillLayered(Grid, Solid(B->Dirt), Solid(B->Grass), GROUP_BASE);
+  FillBox(Grid, (const int[3]){0, GROUP_BASE + TREE_LEAVES_LOW, 0},
+          (const int[3]){GRID_LAST, GROUP_BASE + TREE_LEAVES_HIGH, GRID_LAST},
+          Solid(B->Leaves));
+  FillBox(Grid, (const int[3]){GROUP_BASE, GROUP_BASE + 1, GROUP_BASE},
+          (const int[3]){GROUP_BASE, GROUP_BASE + TREE_LEAVES_LOW, GROUP_BASE},
+          Solid(B->Log));
+  if (!ExpectGroup(Grid, Solid(B->Grass), "4 grass + 1 tree-base log + 3 air gives grass")) {
+    return false;
+  }
+
+  // The same on a beach where the trunk ends right under the leaves: the log's
+  // top face touches leaves, which no longer counts as exposed.
+  FillLayered(Grid, Solid(B->Stone), Solid(B->Sand), GROUP_BASE);
+  FillBox(Grid, (const int[3]){0, GROUP_BASE + 2, 0}, (const int[3]){GRID_LAST, GROUP_BASE + 3, GRID_LAST},
+          Solid(B->Leaves));
+  FillBox(Grid, (const int[3]){GROUP_BASE, GROUP_BASE + 1, GROUP_BASE},
+          (const int[3]){GROUP_BASE, GROUP_BASE + 1, GROUP_BASE}, Solid(B->Log));
+  if (!ExpectGroup(Grid, Solid(B->Sand), "4 sand + 1 log under leaves + 3 air gives sand")) {
+    return false;
+  }
+  Ok("ground outvotes a tree-base log");
+  return true;
+}
+
+static bool TestSeaIce(const TestBlocks *B, LodVoxel *Grid) {
+  // Water up to y = GROUP_BASE, an ice sheet on y = GROUP_BASE + 1, air above.
+  FillLayered(Grid, Solid(B->Water), Solid(B->Ice), GROUP_BASE + 1);
+  if (!ExpectGroup(Grid, Solid(B->Ice), "4 water + 4 ice on top gives ice") ||
+      !Check(ReduceAt(Grid, GROUP_OUT, 1, GROUP_OUT) == Solid(B->Water),
+             "water under the ice stays water")) {
+    return false;
+  }
+  Ok("surface ice survives over water");
+  return true;
+}
+
+static bool TestWoodenStructures(const TestBlocks *B, LodVoxel *Grid) {
+  // A 2x2 planks pillar standing on grass, through the whole group above it.
+  FillLayered(Grid, Solid(B->Dirt), Solid(B->Grass), GROUP_BASE - 1);
+  FillBox(Grid, (const int[3]){GROUP_BASE, GROUP_BASE, GROUP_BASE},
+          (const int[3]){GROUP_BASE + 1, GROUP_BASE + STRUCTURE_HEIGHT, GROUP_BASE + 1},
+          Solid(B->Planks));
+  if (!ExpectGroup(Grid, Solid(B->Planks), "2x2 planks pillar gives planks")) {
+    return false;
+  }
+
+  // A one-block planks wall: half of every group it crosses is planks, the
+  // other half air.
+  FillLayered(Grid, Solid(B->Dirt), Solid(B->Grass), GROUP_BASE - 1);
+  FillBox(Grid, (const int[3]){0, GROUP_BASE, GROUP_BASE},
+          (const int[3]){GRID_LAST, GROUP_BASE + STRUCTURE_HEIGHT, GROUP_BASE},
+          Solid(B->Planks));
+  if (!ExpectGroup(Grid, Solid(B->Planks), "planks wall over air gives planks")) {
+    return false;
+  }
+
+  // A cabin in a forest: a planks wall beside leaves keeps its own groups.
+  FillGrid(Grid, Solid(B->Leaves));
+  FillBox(Grid, (const int[3]){0, 0, GROUP_BASE}, (const int[3]){GRID_LAST, GRID_LAST, GROUP_BASE + 1},
+          Solid(B->Planks));
+  if (!ExpectGroup(Grid, Solid(B->Planks), "planks inside a canopy keep planks")) {
+    return false;
+  }
+  Ok("solid wooden structures survive");
   return true;
 }
 
@@ -1207,7 +1356,9 @@ bool RunLodSelfTest(void) {
 
   Passed = Passed && TestVoxelFormat() && TestClasses(&S.Blocks) &&
            TestClassPriority(&S.Blocks, S.Grid) &&
-           TestThinSurface(&S.Blocks, S.Grid) && TestStorage(S.Grid) &&
+           TestThinSurface(&S.Blocks, S.Grid) && TestCanopy(&S.Blocks, S.Grid) &&
+           TestTreeBase(&S.Blocks, S.Grid) && TestSeaIce(&S.Blocks, S.Grid) &&
+           TestWoodenStructures(&S.Blocks, S.Grid) && TestStorage(S.Grid) &&
            TestSyntheticHash(&S) && BuildRealPatches(&S) && TestRealOrder(&S) &&
            TestUniformFastPath(&S) && TestFusedSnapshotPath(&S) &&
            TestDeferredEqualsImmediate(&S) && TestHotSections(&S) &&

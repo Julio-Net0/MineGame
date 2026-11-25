@@ -31,7 +31,9 @@
 enum {
   // 2: the block registry hash joined the identity.
   // 3: generated seas fill the voxel holding the sea block row.
-  LOD_CACHE_FORMAT_VERSION = 3,
+  // 4: downsampling ranks solid cubes (opaque and see-through) as one tier and
+  //    votes by summed exposure, so trees no longer collapse into log blocks.
+  LOD_CACHE_FORMAT_VERSION = 4,
   LOD_CACHE_REGION_SHIFT = 3,
   LOD_CACHE_REGION_COLUMNS = 1 << LOD_CACHE_REGION_SHIFT,
   // Sections one column may hold: the world's height range spans 36 level-1
