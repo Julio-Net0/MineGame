@@ -4,6 +4,7 @@
 #include "core/vecmath.h"
 #include "world/block_id.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 struct World;
 struct Chunk;
@@ -27,6 +28,29 @@ typedef struct {
   BlockID BlockId;
 } PrefabCell;
 
+// Leaf envelope of a prefab, measured once at load time so far-away terrain can
+// stand in a tree for its canopy without walking its cells. Leaves are the
+// see-through solid cubes. Heights are relative to the stamp anchor's cell,
+// distances to the anchor column; all fields are 0 unless HasCanopy.
+//
+// The canopy is drawn as a stack of discs: CanopyRadiusSq (the largest squared
+// column distance of any leaf) on the CanopyWideY layer, the one with the most
+// leaves, narrowing linearly toward CanopyMinY and CanopyMaxY.
+typedef struct {
+  // Most frequent leaf block.
+  BlockID CanopyBlock;
+  int16_t CanopyMinY;
+  int16_t CanopyMaxY;
+  int16_t CanopyWideY;
+  // Farthest leaf column, rounded up: the reach of the canopy around the anchor.
+  int16_t CanopyRadius;
+  int16_t CanopyRadiusSq;
+  // Distinct leaf columns: the ground area the canopy shades.
+  int16_t CanopyColumns;
+  int16_t CanopyLeafCount;
+  bool HasCanopy;
+} PrefabCanopy;
+
 // Compiled, renderer-free prefab: dimensions plus a flat heap array of occupied
 // cells. No palette strings or cJSON nodes are retained after load.
 typedef struct {
@@ -47,6 +71,7 @@ typedef struct {
   // rotation; when AllowMirror is false it is never horizontally mirrored.
   bool AllowRotation;
   bool AllowMirror;
+  PrefabCanopy Canopy;
 } Prefab;
 
 void InitPrefabRegistry(void);

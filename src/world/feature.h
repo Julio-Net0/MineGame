@@ -1,8 +1,11 @@
 #ifndef FEATURE_H
 #define FEATURE_H
 
+#include "world/biome.h"
 #include "world/chunk.h"
+#include "world/prefab.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 // Deterministic, renderer-free pass that stamps prefab structures into a freshly
 // generated chunk. The prefab for each candidate column is drawn from the
@@ -31,6 +34,25 @@ typedef struct {
 } PrefabReach;
 
 PrefabReach MaxPrefabReach(void);
+
+enum {
+  // World space is tiled into FEATURE_GRID_CELL_SIZE^2 columns; each cell
+  // yields at most one structure candidate.
+  FEATURE_GRID_CELL_SIZE = 6
+};
+
+// The candidate column of grid cell (CellX, CellZ): a hash-jittered column
+// inside the cell. Pure and thread-safe.
+void FeatureCellCandidate(int CellX, int CellZ, uint64_t Seed, int *OutX,
+                          int *OutZ);
+
+// The structure the feature pass would stamp at candidate column (WorldX,
+// WorldZ) if Biome is the column's surface biome and its terrain qualifies:
+// the pass's own density and weighted prefab rolls. NULL when the density roll
+// misses or the biome places nothing. Terrain checks (sea level, ground
+// thickness) are the caller's. Pure and thread-safe.
+const Prefab *FeatureRollStructure(int WorldX, int WorldZ,
+                                   const BiomeType *Biome, uint64_t Seed);
 
 struct ColumnCache;
 void PlaceChunkFeatures(Chunk *ChunkVal, struct ColumnCache *Cache,

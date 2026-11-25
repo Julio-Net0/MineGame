@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "persistence/world_save.h"
 #include "platform/os_time.h"
+#include "world/biome.h"
 #include "world/chunk.h"
 #include "world/feature.h"
 #include "world/lod/lod_downsample.h"
@@ -40,7 +41,17 @@ enum {
   SYNTH_CHUNK = SYNTH_SECTION * 2,
   OCTANTS = 8,
   PERCENT = 100,
-  CHECK_TEXT_CHARS = 160
+  CHECK_TEXT_CHARS = 160,
+  // Canopy check: how far from spawn to look for a forest and an open sea,
+  // and how far past the biome's nearest edge to step into it.
+  CANOPY_SEARCH_RADIUS = 8192,
+  CANOPY_INSET_BLOCKS = 96,
+  // Blocks above a column's top that hold the tallest canopy.
+  CANOPY_BAND_BLOCKS = 24,
+  // Levels the generator stamps tree by tree; beyond, it tints top voxels.
+  CANOPY_STAMPED_LEVELS = 3,
+  // Levels whose whole column over a deep ocean holds no land.
+  OPEN_SEA_LEVELS = 2
 };
 
 #define FNV_OFFSET 0xCBF29CE484222325ULL
@@ -55,6 +66,11 @@ static const double MIN_OCCUPANCY[AGREEMENT_LEVELS + 1] = {0.0, 95.0, 95.0, 95.0
 static const double MIN_TOP_EXACT[AGREEMENT_LEVELS + 1] = {0.0, 95.0, 95.0, 90.0};
 static const double MIN_TOP_NEAR[AGREEMENT_LEVELS + 1] = {0.0, 98.0, 98.0, 98.0};
 static const double MIN_SURFACE[AGREEMENT_LEVELS + 1] = {0.0, 88.0, 88.0, 82.0};
+// Against the real chunks with trees and flora: class of every voxel in the
+// band (as above, synthetic canopies included) and the overlap of the leaf
+// voxels over each column (intersection over union, in the canopy band).
+static const double MIN_TREE_OCCUPANCY[AGREEMENT_LEVELS + 1] = {0.0, 98.0, 96.5, 96.0};
+static const double MIN_CANOPY_IOU[AGREEMENT_LEVELS + 1] = {0.0, 50.0, 40.0, 25.0};
 // Present parent octants whose child section the child level also emits.
 static const double MIN_HIERARCHY = 98.0;
 
@@ -415,6 +431,11 @@ typedef struct {
   int64_t SurfaceSame;
   int64_t Voxels;
   int64_t VoxelsSame;
+  // Leaf voxels in the canopy band over each compared column: the real
+  // chunks', the generator's and both.
+  int64_t RealLeaves;
+  int64_t SynLeaves;
+  int64_t BothLeaves;
 } Agreement;
 
 static double Pct(int64_t Part, int64_t Whole) {
@@ -441,9 +462,16 @@ static int SyntheticTop(const Collected *In, int I, int K, int Low, int High) {
   return INT_MIN;
 }
 
+// Against bare terrain the synthetic canopies have nothing to match: they count
+// as the air they stand in, so terrain fidelity is measured on its own.
+static LodClass SyntheticClass(LodVoxel Voxel, bool IgnoreLeaves) {
+  LodClass Class = VoxelClass(Voxel);
+  return (IgnoreLeaves && Class == LOD_CLASS_LEAVES) ? LOD_CLASS_AIR : Class;
+}
+
 static void CompareColumn(const LodStore *Store, const Collected *Synth, int Level,
                           int SectionX, int SectionZ, int Low, int High,
-                          Agreement *Out) {
+                          bool IgnoreLeaves, Agreement *Out) {
   int SeaVoxel = LodFloorShift(SEA_LEVEL, Level);
   for (int I = 0; I < LOD_SECTION_SIZE; I++) {
     for (int K = 0; K < LOD_SECTION_SIZE; K++) {
@@ -466,6 +494,17 @@ static void CompareColumn(const LodStore *Store, const Collected *Synth, int Lev
                 ? 1
                 : 0;
       }
+      int CanopyHigh = ((Real > Syn) ? Real : Syn) + 1 + (CANOPY_BAND_BLOCKS >> Level);
+      CanopyHigh = (CanopyHigh < High) ? CanopyHigh : High;
+      for (int Y = ((Real < Syn) ? Real : Syn) + 1; Y <= CanopyHigh; Y++) {
+        LodVoxel SynVoxel = LOD_VOXEL_AIR;
+        (void)CollectedVoxel(Synth, I, Y, K, &SynVoxel);
+        bool RealLeaf = VoxelClass(RealVoxel(Store, Level, X, Y, Z)) == LOD_CLASS_LEAVES;
+        bool SynLeaf = VoxelClass(SynVoxel) == LOD_CLASS_LEAVES;
+        Out->RealLeaves += RealLeaf ? 1 : 0;
+        Out->SynLeaves += SynLeaf ? 1 : 0;
+        Out->BothLeaves += (RealLeaf && SynLeaf) ? 1 : 0;
+      }
       int BandLow = ((Real < Syn) ? Real : Syn) - BAND_VOXELS;
       int BandHigh = ((Real > Syn) ? Real : Syn);
       BandHigh = ((BandHigh > SeaVoxel) ? BandHigh : SeaVoxel) + BAND_VOXELS;
@@ -480,8 +519,10 @@ static void CompareColumn(const LodStore *Store, const Collected *Synth, int Lev
           continue;
         }
         Out->Voxels++;
-        Out->VoxelsSame +=
-            (VoxelClass(RealVoxel(Store, Level, X, Y, Z)) == VoxelClass(SynVoxel)) ? 1 : 0;
+        Out->VoxelsSame += (VoxelClass(RealVoxel(Store, Level, X, Y, Z)) ==
+                            SyntheticClass(SynVoxel, IgnoreLeaves))
+                               ? 1
+                               : 0;
       }
     }
   }
@@ -489,7 +530,7 @@ static void CompareColumn(const LodStore *Store, const Collected *Synth, int Lev
 
 static void CompareRegion(const LodStore *Store, LodGenScratch *Scratch,
                           Collected *Synth, const Region *R, uint64_t Seed,
-                          Agreement Out[AGREEMENT_LEVELS + 1]) {
+                          bool IgnoreLeaves, Agreement Out[AGREEMENT_LEVELS + 1]) {
   for (int Level = 1; Level <= AGREEMENT_LEVELS; Level++) {
     int Step = 1 << Level;
     // Voxels wholly inside the ingested chunk rows, one voxel in from each end
@@ -503,7 +544,7 @@ static void CompareRegion(const LodStore *Store, LodGenScratch *Scratch,
       for (int B = 0; B < Columns; B++) {
         Generate(Scratch, Synth, Level, BaseX + A, BaseZ + B, Seed);
         CompareColumn(Store, Synth, Level, BaseX + A, BaseZ + B, Low, High,
-                      &Out[Level]);
+                      IgnoreLeaves, &Out[Level]);
       }
     }
   }
@@ -529,7 +570,7 @@ static bool MeasureAgreement(LodGenScratch *Scratch, Collected *Synth,
     Passed = Check(IngestRegion(&Store, &R, Work, Grid, Seed, Features),
                    "agreement region ingestion");
     if (Passed) {
-      CompareRegion(&Store, Scratch, Synth, &R, Seed, Out);
+      CompareRegion(&Store, Scratch, Synth, &R, Seed, !Features, Out);
     }
     LodStoreFree(&Store);
   }
@@ -556,24 +597,157 @@ static bool TestAgreement(LodGenScratch *Scratch, Collected *Synth,
     double Exact = Pct(T->TopExact, T->Columns);
     double Near = Pct(T->TopNear, T->Columns);
     double Surface = Pct(T->SurfaceSame, T->TopExact);
-    LogInfo("LOD_TEST: ok agreement L%d vs real terrain: occupancy %.1f%% of %lld "
-            "voxels, top exact %.1f%% / +-1 %.1f%% of %lld columns, surface block "
-            "%.1f%% (minimums %.0f/%.0f/%.0f/%.0f)",
+    LogInfo("LOD_TEST: ok agreement L%d vs real terrain (synthetic leaves as air): "
+            "occupancy %.1f%% of %lld voxels, top exact %.1f%% / +-1 %.1f%% of %lld "
+            "columns, surface block %.1f%% (minimums %.0f/%.0f/%.0f/%.0f)",
             Level, Occupancy, (long long)T->Voxels, Exact, Near, (long long)T->Columns,
             Surface, MIN_OCCUPANCY[Level], MIN_TOP_EXACT[Level], MIN_TOP_NEAR[Level],
             MIN_SURFACE[Level]);
     LogInfo("LOD_TEST: ok agreement L%d vs real chunks with trees and flora: "
-            "occupancy %.1f%%, top exact %.1f%% / +-1 %.1f%%, surface block %.1f%%",
-            Level, Pct(F->VoxelsSame, F->Voxels), Pct(F->TopExact, F->Columns),
-            Pct(F->TopNear, F->Columns), Pct(F->SurfaceSame, F->TopExact));
+            "occupancy %.1f%% of %lld voxels, top exact %.1f%% / +-1 %.1f%% of %lld "
+            "columns, surface block %.1f%%",
+            Level, Pct(F->VoxelsSame, F->Voxels), (long long)F->Voxels,
+            Pct(F->TopExact, F->Columns), Pct(F->TopNear, F->Columns),
+            (long long)F->Columns, Pct(F->SurfaceSame, F->TopExact));
+    LogInfo("LOD_TEST: ok canopy L%d vs real trees: %lld real / %lld synthetic leaf "
+            "voxels, %lld shared (recall %.1f%%, precision %.1f%%, IoU %.1f%%)",
+            Level, (long long)F->RealLeaves, (long long)F->SynLeaves,
+            (long long)F->BothLeaves, Pct(F->BothLeaves, F->RealLeaves),
+            Pct(F->BothLeaves, F->SynLeaves),
+            Pct(F->BothLeaves, F->RealLeaves + F->SynLeaves - F->BothLeaves));
     char What[CHECK_TEXT_CHARS];
     (void)snprintf(What, sizeof(What), "level %d agreement above its minimums", Level);
     Passed = Check(Occupancy >= MIN_OCCUPANCY[Level] && Exact >= MIN_TOP_EXACT[Level] &&
                        Near >= MIN_TOP_NEAR[Level] && Surface >= MIN_SURFACE[Level],
                    What) &&
              Passed;
+    double TreeOccupancy = Pct(F->VoxelsSame, F->Voxels);
+    double CanopyIou = Pct(F->BothLeaves, F->RealLeaves + F->SynLeaves - F->BothLeaves);
+    (void)snprintf(What, sizeof(What),
+                   "level %d agreement with trees above its minimums (%.0f/%.0f)", Level,
+                   MIN_TREE_OCCUPANCY[Level], MIN_CANOPY_IOU[Level]);
+    Passed = Check(TreeOccupancy >= MIN_TREE_OCCUPANCY[Level] &&
+                       CanopyIou >= MIN_CANOPY_IOU[Level],
+                   What) &&
+             Passed;
   }
   return Passed;
+}
+
+// --- synthetic canopies -------------------------------------------------------
+
+typedef struct {
+  int Leaves;
+  // Leaf voxels in a voxel column whose terrain lies under water.
+  int OverWater;
+  // Leaf voxels with a non-opaque voxel under them or a leaf over them: only
+  // possible where a canopy stands above the terrain top.
+  int Raised;
+} CanopyCount;
+
+static void CountCanopy(const Collected *In, CanopyCount *Out) {
+  *Out = (CanopyCount){0};
+  if (In->Count == 0) {
+    return;
+  }
+  int Low = In->Y[0] * LOD_SECTION_SIZE;
+  int High = (In->Y[In->Count - 1] * LOD_SECTION_SIZE) + LOD_SECTION_SIZE - 1;
+  BlockID Ice = TerrainIceBlockId();
+  for (int I = 0; I < LOD_SECTION_SIZE; I++) {
+    for (int K = 0; K < LOD_SECTION_SIZE; K++) {
+      bool Wet = false;
+      int Leaves = 0;
+      LodClass Below = LOD_CLASS_AIR;
+      for (int Y = Low; Y <= High; Y++) {
+        LodVoxel Voxel = LOD_VOXEL_AIR;
+        (void)CollectedVoxel(In, I, Y, K, &Voxel);
+        LodClass Class = VoxelClass(Voxel);
+        // Sea ice is see-through and solid too, but it is the sea's surface.
+        if (Class == LOD_CLASS_WATER || LodVoxelBlock(Voxel) == Ice) {
+          Wet = true;
+          Class = LOD_CLASS_WATER;
+        }
+        if (Class == LOD_CLASS_LEAVES) {
+          Leaves++;
+          Out->Raised += (Below != LOD_CLASS_OPAQUE && Y > Low) ? 1 : 0;
+        }
+        if (Class == LOD_CLASS_LEAVES && Below == LOD_CLASS_LEAVES) {
+          Out->Raised++;
+        }
+        Below = Class;
+      }
+      Out->Leaves += Leaves;
+      Out->OverWater += Wet ? Leaves : 0;
+    }
+  }
+}
+
+// A column of the named biome, CANOPY_INSET_BLOCKS past its nearest edge as
+// seen from the spawn; false when the biome is not within reach.
+static bool FindBiomeInterior(const char *Name, const SpawnPoint *Spawn, uint64_t Seed,
+                              int *OutX, int *OutZ) {
+  int BiomeId = FindBiomeByName(Name);
+  float Distance = 0.0F;
+  if (BiomeId < 0 || !FindBiomeLocation(BiomeId, Spawn->X, Spawn->Z, CANOPY_SEARCH_RADIUS,
+                                        Seed, OutX, OutZ, &Distance)) {
+    return false;
+  }
+  if (Distance > 0.0F) {
+    float Scale = (float)CANOPY_INSET_BLOCKS / Distance;
+    *OutX += (int)((float)(*OutX - Spawn->X) * Scale);
+    *OutZ += (int)((float)(*OutZ - Spawn->Z) * Scale);
+  }
+  return true;
+}
+
+// Synthetic generation grows leaves over a forest on every level, none over
+// the open sea, and from level 4 on only in place of the top voxel: a canopy
+// never stands a whole coarse voxel above the ground.
+static bool TestSyntheticCanopies(LodGenScratch *Scratch, Collected *Work,
+                                  const SpawnPoint *Spawn, uint64_t Seed) {
+  int ForestX = 0;
+  int ForestZ = 0;
+  int SeaX = 0;
+  int SeaZ = 0;
+  bool Found = FindBiomeInterior("Taiga", Spawn, Seed, &ForestX, &ForestZ) &&
+               FindBiomeInterior("Deep Ocean", Spawn, Seed, &SeaX, &SeaZ);
+  if (!Check(Found, "a taiga and a deep ocean near spawn")) {
+    return false;
+  }
+  bool Passed = true;
+  int OverWater = 0;
+  int Raised = 0;
+  for (int Level = 1; Level <= LOD_MAX_LEVEL; Level++) {
+    CanopyCount Forest;
+    CanopyCount Sea;
+    Generate(Scratch, Work, Level, LodFloorShift(ForestX, 4 + Level),
+             LodFloorShift(ForestZ, 4 + Level), Seed);
+    CountCanopy(Work, &Forest);
+    Generate(Scratch, Work, Level, LodFloorShift(SeaX, 4 + Level),
+             LodFloorShift(SeaZ, 4 + Level), Seed);
+    CountCanopy(Work, &Sea);
+    LogInfo("LOD_TEST: canopy L%d: forest column %d leaf voxels (%d over water, %d "
+            "raised), sea column %d leaf voxels (%d over water)",
+            Level, Forest.Leaves, Forest.OverWater, Forest.Raised, Sea.Leaves,
+            Sea.OverWater);
+    Passed = Passed && Forest.Leaves > 0;
+    if (Level <= OPEN_SEA_LEVELS) {
+      Passed = Passed && Sea.Leaves == 0;
+    }
+    if (Level > CANOPY_STAMPED_LEVELS) {
+      OverWater += Forest.OverWater + Sea.OverWater;
+      Raised += Forest.Raised + Sea.Raised;
+    }
+  }
+  if (!Check(Passed, "forests grow leaves on every level and the open sea none") ||
+      !Check(OverWater == 0, "no tinted canopy over water") ||
+      !Check(Raised == 0, "levels 4+ only turn the top voxel to leaves")) {
+    return false;
+  }
+  LogInfo("LOD_TEST: ok synthetic canopies over a forest on levels 1-%d, none over "
+          "the sea, none raised from level 4",
+          LOD_MAX_LEVEL);
+  return true;
 }
 
 // --- precedence ---------------------------------------------------------------
@@ -711,6 +885,7 @@ bool RunLodGenSelfTest(void) {
                 TestDeterminism(Scratch, &Work, &Spawn, Seed) &&
                 TestHierarchy(Scratch, &Work, Children, &Spawn, Seed) &&
                 TestSyntheticPrecedence(&Spawn, Seed) &&
+                TestSyntheticCanopies(Scratch, &Work, &Spawn, Seed) &&
                 TestAgreement(Scratch, &Work, &Spawn, Seed);
   free(Work.Voxels);
   for (int Idx = 0; Idx < 4; Idx++) {

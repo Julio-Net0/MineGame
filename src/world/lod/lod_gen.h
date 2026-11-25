@@ -24,17 +24,23 @@
 //     downsample (any water member wins), this keeps the sea surface at one
 //     height on every level, so levels meet over water without a crack.
 //
-// No caves beyond the top, no structures, trees or flora. Everything is a pure
-// function of (level, position, seed), so a column is the same whichever
-// thread generates it and in whatever order.
+//   - Trees come from the structure pass's own grid and rolls as their
+//     prefabs' leaf envelopes: stamped tree by tree above the top up to level
+//     3, and from level 4 on turning the top voxel itself to leaves, with the
+//     chance a level-3 voxel shows a canopy, so no canopy stands a coarse voxel
+//     above the ground (see lod_gen.c).
+//
+// No caves beyond the top, no other structures, trunks or flora. Everything is
+// a pure function of (level, position, seed), so a column is the same
+// whichever thread generates it and in whatever order.
 //
 // A column is the 16 x 16 voxel footprint of one section across every height
 // that holds something visible: from just below its lowest exposed voxel
 // (neighbouring columns included, so cliff walls are whole) to its highest
-// solid or water voxel. Air-only sections are never emitted.
+// solid, leaf or water voxel. Air-only sections are never emitted.
 //
 // Each emitted section carries the 4^3 cells worth drawing as present: cells
-// holding water or a solid voxel with a non-solid neighbour. Buried rock is
+// holding water, leaves or a solid voxel with a non-solid neighbour. Buried rock is
 // stored but not present, so nothing refines into it or draws it.
 //
 // Thread-safe given one scratch per thread, once the block registry, the

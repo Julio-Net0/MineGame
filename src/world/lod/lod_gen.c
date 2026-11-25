@@ -1,7 +1,9 @@
 #include "world/lod/lod_gen.h"
 
+#include "core/hash.h"
 #include "world/biome.h"
 #include "world/chunk.h"
+#include "world/feature.h"
 #include "world/lod/lod_downsample.h"
 #include "world/lod/lod_store.h"
 #include "world/stone_filler.h"
@@ -28,8 +30,21 @@ enum {
   FLOOR_MARGIN_VOXELS = LOD_CELL_SIZE,
   SECTION_SHIFT = 4,
   // Below any overworld floor: the stand-in top of a column with no terrain.
-  NO_TOP = -(1 << 20)
+  NO_TOP = -(1 << 20),
+  // Levels whose canopies are stamped tree by tree from the feature grid;
+  // coarser levels turn top voxels to leaves instead.
+  CANOPY_STAMP_MAX_LEVEL = 3,
+  // Canopy voxels a column can hold above its top voxel.
+  CANOPY_MASK_BITS = 64
 };
+
+// Salt of the per-voxel canopy rolls of the tinted levels, independent of the
+// structure grid's own salts.
+#define CANOPY_TINT_SALT 0xC4A0B7F0E5700001ULL
+#define CANOPY_ROLL_MASK 0xFFFFULL
+#define CANOPY_ROLL_SCALE 65536.0F
+#define CANOPY_ROLL_BITS 16U
+#define CANOPY_PI 3.14159265F
 
 typedef struct {
   // Terrain top (block Y) of the column, the highest of its four corners.
@@ -40,12 +55,19 @@ typedef struct {
 
 typedef struct {
   const BiomeType *Surface;
+  // Synthetic canopy: bit N stands for voxel TopVoxel + 1 + N.
+  uint64_t CanopyMask;
   int SurfaceBiome;
   int SeaBiome;
-  bool Frozen;
-  bool Steep;
   // Lowest voxel index whose solid voxel has a non-solid side neighbour.
   int SideExposedAbove;
+  // Highest voxel the column holds: its top, or the top of its canopy.
+  int HighVoxel;
+  // The leaf voxel of the canopy bits, or of the top voxel when CanopyTop.
+  LodVoxel CanopyLeaf;
+  bool Frozen;
+  bool Steep;
+  bool CanopyTop;
 } ColumnInfo;
 
 struct LodGenScratch {
@@ -174,8 +196,316 @@ static void ResolveColumns(LodGenScratch *S, int Level, int OriginX,
   }
 }
 
+// --- synthetic canopies -----------------------------------------------------
+//
+// Trees come from the structure pass's own grid and rolls (feature.h), placed
+// on the terrain this generator already sampled: no extra terrain or biome
+// probe. A tree stands for its prefab's leaf envelope (PrefabCanopy).
+//
+//   - Levels 1-3: every grid candidate whose canopy reaches the section is
+//     rolled like the structure pass rolls it, anchored on the nearest
+//     terrain-top sample, and its envelope is stamped with the downsample's
+//     "any member" rule: a voxel above the top turns to leaves when any block
+//     of it lies inside the envelope. Leaves inside the top voxel itself stay
+//     terrain, the way the ground outvotes them there.
+//   - Levels 4+: a canopy is no taller than a voxel, so instead of standing a
+//     leaf voxel over the ground (a tower 16-128 blocks tall) the top voxel
+//     itself turns to leaves, with the chance a level-3 voxel over the same
+//     biome shows a canopy (a Poisson draw from the biome's density and
+//     canopy sizes, rolled per voxel). Heights stay the terrain's.
+//
+// Stamped canopies fill air only, never terrain, water or ice; a tinted top
+// voxel is the one terrain voxel a canopy takes.
+
+static int FloorDivInt(int Numerator, int Denominator) {
+  int Quotient = Numerator / Denominator;
+  if ((Numerator % Denominator != 0) && ((Numerator < 0) != (Denominator < 0))) {
+    Quotient--;
+  }
+  return Quotient;
+}
+
+static int ClampInt(int Value, int Low, int High) {
+  return MinInt(MaxInt(Value, Low), High);
+}
+
+// Widest canopy of any loaded prefab, the scan margin around a section.
+static int MaxCanopyRadius(void) {
+  int Radius = 0;
+  int Count = GetLoadedPrefabsCount();
+  for (int Idx = 0; Idx < Count; Idx++) {
+    const Prefab *PrefabVal = GetPrefabByIndex(Idx);
+    if (PrefabVal != NULL && PrefabVal->Canopy.HasCanopy) {
+      Radius = MaxInt(Radius, PrefabVal->Canopy.CanopyRadius);
+    }
+  }
+  return Radius;
+}
+
+// Squared disc radius of the canopy on layer Y (relative to the anchor cell):
+// the full radius on the widest layer, narrowing linearly to one block past
+// the lowest and highest leaf layers.
+static float CanopyRadiusSqAt(const PrefabCanopy *Canopy, int Y) {
+  float Full = sqrtf((float)Canopy->CanopyRadiusSq);
+  if (Full <= 1.0F) {
+    return Full * Full;
+  }
+  int Wide = Canopy->CanopyWideY;
+  int Span = (Y > Wide) ? Canopy->CanopyMaxY - Wide : Wide - Canopy->CanopyMinY;
+  float Taper = (float)abs(Y - Wide) / (float)(Span + 1);
+  float Radius = 1.0F + ((Full - 1.0F) * (1.0F - Taper));
+  return Radius * Radius;
+}
+
+static void SetCanopyVoxel(ColumnInfo *Info, int Bit, LodVoxel Leaf) {
+  if (Bit < 0 || Bit >= CANOPY_MASK_BITS) {
+    return;
+  }
+  if (Info->CanopyMask == 0U) {
+    Info->CanopyLeaf = Leaf;
+  }
+  Info->CanopyMask |= (uint64_t)1U << (unsigned)Bit;
+}
+
+// Stamps one tree's envelope, anchored on the terrain top Base at column
+// (WorldX, WorldZ), into the section's columns.
+static void StampCanopy(LodGenScratch *S, int Level, int OriginX, int OriginZ,
+                        int WorldX, int WorldZ, int Base,
+                        const PrefabCanopy *Canopy, LodVoxel Leaf) {
+  int Step = 1 << Level;
+  int Reach = Canopy->CanopyRadius;
+  int Low = Base + 1 + Canopy->CanopyMinY;
+  int High = Base + 1 + Canopy->CanopyMaxY;
+  int Wide = Base + 1 + Canopy->CanopyWideY;
+  int MinI = MaxInt(0, LodFloorShift(WorldX - Reach - OriginX, Level));
+  int MaxI = MinInt(LOD_SECTION_SIZE - 1, LodFloorShift(WorldX + Reach - OriginX, Level));
+  int MinK = MaxInt(0, LodFloorShift(WorldZ - Reach - OriginZ, Level));
+  int MaxK = MinInt(LOD_SECTION_SIZE - 1, LodFloorShift(WorldZ + Reach - OriginZ, Level));
+  int LowVoxel = LodFloorShift(Low, Level);
+  int HighVoxel = LodFloorShift(High, Level);
+  for (int I = MinI; I <= MaxI; I++) {
+    int CellX = OriginX + (I * Step);
+    int Dx = ClampInt(WorldX, CellX, CellX + Step - 1) - WorldX;
+    for (int K = MinK; K <= MaxK; K++) {
+      int CellZ = OriginZ + (K * Step);
+      int Dz = ClampInt(WorldZ, CellZ, CellZ + Step - 1) - WorldZ;
+      int DistSq = (Dx * Dx) + (Dz * Dz);
+      if (DistSq > Canopy->CanopyRadiusSq) {
+        continue;
+      }
+      int TopVoxel = S->Columns[I + 1][K + 1].TopVoxel;
+      ColumnInfo *Info = &S->Info[I][K];
+      for (int Voxel = MaxInt(LowVoxel, TopVoxel + 1); Voxel <= HighVoxel; Voxel++) {
+        // The voxel's widest member row: the one nearest the widest layer.
+        int Row = ClampInt(ClampInt(Wide, Voxel * Step, (Voxel * Step) + Step - 1), Low, High);
+        if ((float)DistSq <= CanopyRadiusSqAt(Canopy, Row - Base - 1)) {
+          SetCanopyVoxel(Info, Voxel - TopVoxel - 1, Leaf);
+        }
+      }
+    }
+  }
+}
+
+// The terrain top a tree anchored at (DeltaX, DeltaZ) from the origin stands
+// on: the corner sample of its voxel column nearest to it, which is its own
+// column at level 1.
+static int AnchorTop(const LodGenScratch *S, int Level, int A, int B, int DeltaX,
+                     int DeltaZ) {
+  if (Level > OWN_CORNER_MAX_LEVEL) {
+    return S->Columns[A][B].Top;
+  }
+  int Step = 1 << Level;
+  int OffsetX = DeltaX - ((A - 1) * Step);
+  int OffsetZ = DeltaZ - ((B - 1) * Step);
+  int Far = (2 * OffsetX >= Step) ? 1 : 0;
+  int Right = (2 * OffsetZ >= Step) ? 1 : 0;
+  return S->CornerTops[(2 * A) + Far][(2 * B) + Right];
+}
+
+static void StampCanopies(LodGenScratch *S, int Level, int OriginX, int OriginZ,
+                          uint64_t Seed) {
+  int Reach = MaxCanopyRadius();
+  if (Reach == 0) {
+    return;
+  }
+  int Width = LOD_SECTION_SIZE << Level;
+  int MinX = OriginX - Reach;
+  int MaxX = OriginX + Width - 1 + Reach;
+  int MinZ = OriginZ - Reach;
+  int MaxZ = OriginZ + Width - 1 + Reach;
+  int CellMinX = FloorDivInt(MinX, FEATURE_GRID_CELL_SIZE);
+  int CellMaxX = FloorDivInt(MaxX, FEATURE_GRID_CELL_SIZE);
+  int CellMinZ = FloorDivInt(MinZ, FEATURE_GRID_CELL_SIZE);
+  int CellMaxZ = FloorDivInt(MaxZ, FEATURE_GRID_CELL_SIZE);
+  for (int CellX = CellMinX; CellX <= CellMaxX; CellX++) {
+    for (int CellZ = CellMinZ; CellZ <= CellMaxZ; CellZ++) {
+      int WorldX = 0;
+      int WorldZ = 0;
+      FeatureCellCandidate(CellX, CellZ, Seed, &WorldX, &WorldZ);
+      if (WorldX < MinX || WorldX > MaxX || WorldZ < MinZ || WorldZ > MaxZ) {
+        continue;
+      }
+      // Its own voxel column, or the nearest one sampled when it stands
+      // beyond the one-column ring.
+      int A = ClampInt(LodFloorShift(WorldX - OriginX, Level) + 1, 0, RING_COLUMNS - 1);
+      int B = ClampInt(LodFloorShift(WorldZ - OriginZ, Level) + 1, 0, RING_COLUMNS - 1);
+      int Base = AnchorTop(S, Level, A, B, WorldX - OriginX, WorldZ - OriginZ);
+      if (Base <= SEA_LEVEL) {
+        continue;
+      }
+      const ColumnInfo *Home =
+          &S->Info[ClampInt(A - 1, 0, LOD_SECTION_SIZE - 1)][ClampInt(B - 1, 0, LOD_SECTION_SIZE - 1)];
+      const Prefab *Tree = FeatureRollStructure(WorldX, WorldZ, Home->Surface, Seed);
+      if (Tree == NULL || !Tree->Canopy.HasCanopy) {
+        continue;
+      }
+      StampCanopy(S, Level, OriginX, OriginZ, WorldX, WorldZ, Base, &Tree->Canopy,
+                  LodCanonicalVoxel(Tree->Canopy.CanopyBlock, (unsigned)Home->SurfaceBiome));
+    }
+  }
+}
+
+// A biome's canopy-bearing share of its structure set.
+typedef struct {
+  const BiomeType *Biome;
+  // Canopy anchors per block of ground.
+  float AnchorsPerBlock;
+  // Weighted mean leaf columns and equivalent disc radius of one canopy.
+  float Columns;
+  float Radius;
+  // Weighted share of canopies that stand past a stamped level's top voxel,
+  // over every height the top can have inside it.
+  float ReachShare;
+  int Weight;
+} BiomeCanopy;
+
+static void MeasureBiomeCanopy(const BiomeType *Biome, BiomeCanopy *Out) {
+  *Out = (BiomeCanopy){.Biome = Biome};
+  if (Biome->StructureCount <= 0 || Biome->StructureTotalWeight <= 0) {
+    return;
+  }
+  int Count = MinInt(Biome->StructureCount, MAX_BIOME_STRUCTURES);
+  int Step = 1 << CANOPY_STAMP_MAX_LEVEL;
+  float Columns = 0.0F;
+  float Radius = 0.0F;
+  float Reach = 0.0F;
+  for (int Idx = 0; Idx < Count; Idx++) {
+    const Prefab *PrefabVal = GetPrefabByIndex(Biome->Structures[Idx].PrefabIndex);
+    int Weight = Biome->Structures[Idx].Weight;
+    if (PrefabVal == NULL || !PrefabVal->Canopy.HasCanopy || Weight <= 0) {
+      continue;
+    }
+    float Shaded = (float)PrefabVal->Canopy.CanopyColumns;
+    int Tall = MinInt(Step, PrefabVal->Canopy.CanopyMaxY + 1);
+    Out->Weight += Weight;
+    Columns += (float)Weight * Shaded;
+    Radius += (float)Weight * sqrtf(Shaded / CANOPY_PI);
+    Reach += (float)(Weight * Tall) / (float)Step;
+  }
+  if (Out->Weight == 0) {
+    return;
+  }
+  Out->Columns = Columns / (float)Out->Weight;
+  Out->Radius = Radius / (float)Out->Weight;
+  Out->ReachShare = Reach / (float)Out->Weight;
+  Out->AnchorsPerBlock = Biome->StructureDensity * (float)Out->Weight /
+                         (float)Biome->StructureTotalWeight /
+                         (float)(FEATURE_GRID_CELL_SIZE * FEATURE_GRID_CELL_SIZE);
+}
+
+// The chance that a voxel of the coarsest stamped level shows a canopy over
+// this biome: some canopy reaches into its footprint (a Poisson draw over the
+// footprint grown by the canopy radius) and stands past the top voxel. Tinting
+// coarser top voxels with it keeps the far land as leafy as the stamped ring
+// nearer in.
+static float CanopyChance(const BiomeCanopy *Stats) {
+  // The footprint grown by a disc: its area, a strip along each of its four
+  // sides and the disc itself.
+  const float SIDES = 4.0F;
+  float Step = (float)(1 << CANOPY_STAMP_MAX_LEVEL);
+  float Reaching = (Step * Step) + (SIDES * Step * Stats->Radius) + Stats->Columns;
+  return (1.0F - expf(-Stats->AnchorsPerBlock * Reaching)) * Stats->ReachShare;
+}
+
+// The canopy prefab drawn by Roll from the biome's canopy-bearing weights.
+static const Prefab *PickCanopyPrefab(const BiomeCanopy *Stats, uint64_t Roll) {
+  const BiomeType *Biome = Stats->Biome;
+  int Count = MinInt(Biome->StructureCount, MAX_BIOME_STRUCTURES);
+  int Left = (int)(Roll % (uint64_t)Stats->Weight);
+  for (int Idx = 0; Idx < Count; Idx++) {
+    const Prefab *PrefabVal = GetPrefabByIndex(Biome->Structures[Idx].PrefabIndex);
+    int Weight = Biome->Structures[Idx].Weight;
+    if (PrefabVal == NULL || !PrefabVal->Canopy.HasCanopy || Weight <= 0) {
+      continue;
+    }
+    Left -= Weight;
+    if (Left < 0) {
+      return PrefabVal;
+    }
+  }
+  return NULL;
+}
+
+static uint64_t CanopyHash(int Level, int VoxelX, int VoxelZ, uint64_t Seed) {
+  const uint64_t PRIME_X = 0x9E3779B97F4A7C15ULL;
+  const uint64_t PRIME_Z = 0xC2B2AE3D27D4EB4FULL;
+  uint64_t Hash = SplitMix64(Seed ^ CANOPY_TINT_SALT ^ (uint64_t)(uint32_t)Level);
+  Hash = SplitMix64(Hash ^ ((uint64_t)(uint32_t)VoxelX * PRIME_X));
+  return SplitMix64(Hash ^ ((uint64_t)(uint32_t)VoxelZ * PRIME_Z));
+}
+
+static void TintCanopies(LodGenScratch *S, int Level, int X, int Z, uint64_t Seed) {
+  BiomeCanopy Stats = {.Biome = NULL};
+  float Chance = 0.0F;
+  for (int I = 0; I < LOD_SECTION_SIZE; I++) {
+    for (int K = 0; K < LOD_SECTION_SIZE; K++) {
+      ColumnInfo *Info = &S->Info[I][K];
+      if (S->Columns[I + 1][K + 1].Top <= SEA_LEVEL) {
+        continue;
+      }
+      if (Info->Surface != Stats.Biome) {
+        MeasureBiomeCanopy(Info->Surface, &Stats);
+        Chance = CanopyChance(&Stats);
+      }
+      if (Stats.Weight == 0) {
+        continue;
+      }
+      uint64_t Hash = CanopyHash(Level, (X * LOD_SECTION_SIZE) + I,
+                                 (Z * LOD_SECTION_SIZE) + K, Seed);
+      if ((float)(Hash & CANOPY_ROLL_MASK) / CANOPY_ROLL_SCALE >= Chance) {
+        continue;
+      }
+      const Prefab *Tree = PickCanopyPrefab(&Stats, Hash >> CANOPY_ROLL_BITS);
+      if (Tree != NULL) {
+        Info->CanopyLeaf =
+            LodCanonicalVoxel(Tree->Canopy.CanopyBlock, (unsigned)Info->SurfaceBiome);
+        Info->CanopyTop = true;
+      }
+    }
+  }
+}
+
+static void PlaceCanopies(LodGenScratch *S, int Level, int X, int Z, int OriginX,
+                          int OriginZ, uint64_t Seed) {
+  if (Level <= CANOPY_STAMP_MAX_LEVEL) {
+    StampCanopies(S, Level, OriginX, OriginZ, Seed);
+  } else {
+    TintCanopies(S, Level, X, Z, Seed);
+  }
+  for (int I = 0; I < LOD_SECTION_SIZE; I++) {
+    for (int K = 0; K < LOD_SECTION_SIZE; K++) {
+      ColumnInfo *Info = &S->Info[I][K];
+      int High = S->Columns[I + 1][K + 1].TopVoxel;
+      for (uint64_t Mask = Info->CanopyMask; Mask != 0U; Mask >>= 1U) {
+        High++;
+      }
+      Info->HighVoxel = High;
+    }
+  }
+}
+
 // The section rows from just below the lowest exposed voxel to the highest
-// solid or water voxel.
+// solid, leaf or water voxel.
 static void ColumnRange(const LodGenScratch *S, int Level, int *OutFirst,
                         int *OutLast) {
   int SeaVoxel = SeaTopVoxel(Level);
@@ -185,7 +515,7 @@ static void ColumnRange(const LodGenScratch *S, int Level, int *OutFirst,
     for (int K = 0; K < LOD_SECTION_SIZE; K++) {
       int TopVoxel = S->Columns[I + 1][K + 1].TopVoxel;
       Low = MinInt(Low, MinInt(TopVoxel, S->Info[I][K].SideExposedAbove + 1));
-      High = MaxInt(High, MaxInt(TopVoxel, SeaVoxel));
+      High = MaxInt(High, MaxInt(S->Info[I][K].HighVoxel, SeaVoxel));
     }
   }
   int First = LodFloorShift(Low - FLOOR_MARGIN_VOXELS, SECTION_SHIFT);
@@ -271,7 +601,7 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
     for (int K = 0; K < LOD_SECTION_SIZE; K++) {
       const ColumnTop *Column = &S->Columns[I + 1][K + 1];
       const ColumnInfo *Info = &S->Info[I][K];
-      if (Column->TopVoxel < BaseVoxel && SeaVoxel < BaseVoxel) {
+      if (Info->HighVoxel < BaseVoxel && SeaVoxel < BaseVoxel) {
         for (int Row = 0; Row < LOD_SECTION_SIZE; Row++) {
           S->Voxels[LodVoxelIndex(I, Row, K)] = LOD_VOXEL_AIR;
         }
@@ -282,10 +612,18 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
         LodVoxel Value = LOD_VOXEL_AIR;
         bool Shown = false;
         if (Voxel > Column->TopVoxel) {
+          int Bit = Voxel - Column->TopVoxel - 1;
           if (Voxel <= SeaVoxel) {
             Value = FluidVoxel(Info, Voxel == SeaVoxel);
             Shown = true;
+          } else if (Bit < CANOPY_MASK_BITS &&
+                     ((Info->CanopyMask >> (unsigned)Bit) & 1U) != 0U) {
+            Value = Info->CanopyLeaf;
+            Shown = true;
           }
+        } else if (Voxel == Column->TopVoxel && Info->CanopyTop) {
+          Value = Info->CanopyLeaf;
+          Shown = true;
         } else {
           Value = SolidVoxel(S, Info, Column, Row, Voxel, Step);
           Shown = Voxel == Column->TopVoxel || Voxel > Info->SideExposedAbove;
@@ -318,6 +656,7 @@ void LodGenerateColumn(LodGenScratch *Scratch, int Level, int X, int Z,
 
   SampleColumnTops(Scratch, Level, OriginX, OriginZ, Seed, Out);
   ResolveColumns(Scratch, Level, OriginX, OriginZ, Seed, Out);
+  PlaceCanopies(Scratch, Level, X, Z, OriginX, OriginZ, Seed);
   ColumnRange(Scratch, Level, &Out->FirstY, &Out->LastY);
   for (int SectionY = Out->FirstY; SectionY <= Out->LastY; SectionY++) {
     uint64_t Present = 0;

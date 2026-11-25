@@ -16,10 +16,9 @@
 #include <string.h>
 
 enum {
-  // World space is tiled into GRID_CELL_SIZE^2 columns; each cell yields at most
-  // one structure candidate, which both spaces structures apart and bounds how
-  // many cells a chunk's scan has to visit.
-  GRID_CELL_SIZE = 6
+  // One candidate per cell both spaces structures apart and bounds how many
+  // cells a chunk's scan has to visit.
+  GRID_CELL_SIZE = FEATURE_GRID_CELL_SIZE
 };
 
 // Salts keep the structure grid statistically independent of the flora rolls
@@ -55,7 +54,7 @@ static int FloorDiv(int Numerator, int Denominator) {
 // One candidate per grid cell: the cell's hash picks a jittered column so
 // structures never land on a fixed lattice. Existence and prefab choice are
 // decided by the column's biome, not here.
-static void CellCandidate(int CellX, int CellZ, uint64_t Seed, int *OutX,
+void FeatureCellCandidate(int CellX, int CellZ, uint64_t Seed, int *OutX,
                           int *OutZ) {
   const unsigned int SHIFT_JITTER_X = 16U;
   const unsigned int SHIFT_JITTER_Z = 32U;
@@ -82,6 +81,36 @@ static int PickStructurePrefab(const BiomeType *Biome, uint64_t Hash) {
     }
   }
   return Biome->Structures[0].PrefabIndex;
+}
+
+// The density roll: whether the candidate column (WorldX, WorldZ) of a biome
+// that places structures gets one.
+static bool RollStructureExists(int WorldX, int WorldZ, const BiomeType *Biome,
+                                uint64_t Seed) {
+  const uint64_t MASK16 = 0xFFFFULL;
+  const float DENSITY_SCALE = 65536.0F;
+  uint64_t ExistHash = HashCell(WorldX, WorldZ, Seed ^ STRUCTURE_EXIST_SALT);
+  float Roll = (float)(ExistHash & MASK16) / DENSITY_SCALE;
+  return Roll < Biome->StructureDensity;
+}
+
+static const Prefab *RollStructureKind(int WorldX, int WorldZ,
+                                       const BiomeType *Biome, uint64_t Seed) {
+  uint64_t KindHash = HashCell(WorldX, WorldZ, Seed ^ STRUCTURE_KIND_SALT);
+  return GetPrefabByIndex(PickStructurePrefab(Biome, KindHash));
+}
+
+static bool BiomePlacesStructures(const BiomeType *Biome) {
+  return Biome->StructureCount > 0 && Biome->StructureTotalWeight > 0;
+}
+
+const Prefab *FeatureRollStructure(int WorldX, int WorldZ,
+                                   const BiomeType *Biome, uint64_t Seed) {
+  if (Biome == NULL || !BiomePlacesStructures(Biome) ||
+      !RollStructureExists(WorldX, WorldZ, Biome, Seed)) {
+    return NULL;
+  }
+  return RollStructureKind(WorldX, WorldZ, Biome, Seed);
 }
 
 // Draw a 0-7 orientation code from a hash, then clamp it to the orientations
@@ -259,10 +288,7 @@ typedef struct {
 // the same candidate.
 static bool ResolveCandidateFresh(int CellX, int CellZ, uint64_t Seed,
                                  ColumnCache *Cache, StructureCandidate *Out) {
-  const uint64_t MASK16 = 0xFFFFULL;
-  const float DENSITY_SCALE = 65536.0F;
-
-  CellCandidate(CellX, CellZ, Seed, &Out->WorldX, &Out->WorldZ);
+  FeatureCellCandidate(CellX, CellZ, Seed, &Out->WorldX, &Out->WorldZ);
   int WorldX = Out->WorldX;
   int WorldZ = Out->WorldZ;
 
@@ -278,13 +304,8 @@ static bool ResolveCandidateFresh(int CellX, int CellZ, uint64_t Seed,
                     : SampleBiomeAt(WorldX, Preliminary, WorldZ, Seed, NULL);
   const BiomeType *Biome = GetBiomeDef(BiomeId);
   Out->BiomeId = BiomeId;
-  if (Biome->StructureCount == 0 || Biome->StructureTotalWeight <= 0) {
-    return false;
-  }
-
-  uint64_t ExistHash = HashCell(WorldX, WorldZ, Seed ^ STRUCTURE_EXIST_SALT);
-  float Roll = (float)(ExistHash & MASK16) / DENSITY_SCALE;
-  if (Roll >= Biome->StructureDensity) {
+  if (!BiomePlacesStructures(Biome) ||
+      !RollStructureExists(WorldX, WorldZ, Biome, Seed)) {
     return false;
   }
 
@@ -296,8 +317,7 @@ static bool ResolveCandidateFresh(int CellX, int CellZ, uint64_t Seed,
     return false;
   }
 
-  uint64_t KindHash = HashCell(WorldX, WorldZ, Seed ^ STRUCTURE_KIND_SALT);
-  Out->Structure = GetPrefabByIndex(PickStructurePrefab(Biome, KindHash));
+  Out->Structure = RollStructureKind(WorldX, WorldZ, Biome, Seed);
   return Out->Structure != NULL;
 }
 
@@ -536,7 +556,7 @@ bool FindStructureByName(const char *PrefabName, int StartX, int StartZ,
     if (Ring == 0) {
       int CandX = 0;
       int CandZ = 0;
-      CellCandidate(CenterCellX, CenterCellZ, Seed, &CandX, &CandZ);
+      FeatureCellCandidate(CenterCellX, CenterCellZ, Seed, &CandX, &CandZ);
       int Prelim = GetPreliminarySurface(CandX, CandZ, Seed);
       int BId = SampleBiomeAt(CandX, Prelim, CandZ, Seed, NULL);
       const BiomeType *BiomeDef = GetBiomeDef(BId);
@@ -594,7 +614,7 @@ bool FindStructureByName(const char *PrefabName, int StartX, int StartZ,
 
         int CandX = 0;
         int CandZ = 0;
-        CellCandidate(CellX, CellZ, Seed, &CandX, &CandZ);
+        FeatureCellCandidate(CellX, CellZ, Seed, &CandX, &CandZ);
         int Prelim = GetPreliminarySurface(CandX, CandZ, Seed);
         int BId = SampleBiomeAt(CandX, Prelim, CandZ, Seed, NULL);
         const BiomeType *BiomeDef = GetBiomeDef(BId);

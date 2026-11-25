@@ -15,7 +15,9 @@ enum {
   MAX_FILES_LIMIT = 1024,
   MAX_PALETTE_SIZE = 256,
   MAX_AXIS_SIZE = 255,
-  CELL_FIELD_COUNT = 4
+  CELL_FIELD_COUNT = 4,
+  // Distinct leaf blocks a prefab's canopy tallies; more are ignored.
+  MAX_CANOPY_KINDS = 8
 };
 
 static Prefab *GetPrefabRegistry(void) {
@@ -46,6 +48,7 @@ void InitPrefabRegistry(void) {
     Registry[Idx].HasOrigin = false;
     Registry[Idx].AllowRotation = true;
     Registry[Idx].AllowMirror = true;
+    Registry[Idx].Canopy = (PrefabCanopy){0};
   }
   *GetPrefabCountPtr() = 0;
 }
@@ -221,6 +224,112 @@ static bool ParseOptionalBool(const cJSON *Item, const char *FieldName,
   return cJSON_IsTrue(Item) != 0;
 }
 
+// The prefab cell stamped at the anchor column: an explicit origin, otherwise
+// the horizontal center with the base at Y so the trunk lands on the chosen
+// column.
+static void PrefabAnchor(const Prefab *PrefabVal, int *OutX, int *OutY,
+                         int *OutZ) {
+  if (PrefabVal->HasOrigin) {
+    *OutX = PrefabVal->OriginX;
+    *OutY = PrefabVal->OriginY;
+    *OutZ = PrefabVal->OriginZ;
+    return;
+  }
+  *OutX = PrefabVal->SizeX / 2;
+  *OutY = 0;
+  *OutZ = PrefabVal->SizeZ / 2;
+}
+
+// Leaves are the see-through solid cubes: what the LOD keeps as foliage.
+static bool IsLeafBlock(BlockID Id) {
+  const BlockType *Def = GetBlockDef((int)Id);
+  return Id != BLOCK_ID_AIR && Def->RenderType == BLOCK_RENDER_CUBE &&
+         Def->IsTransparent && Def->IsSolid;
+}
+
+typedef struct {
+  BlockID Ids[MAX_CANOPY_KINDS];
+  int Counts[MAX_CANOPY_KINDS];
+  int Count;
+} LeafTally;
+
+static void TallyLeaf(LeafTally *Tally, BlockID Id) {
+  for (int Idx = 0; Idx < Tally->Count; Idx++) {
+    if (Tally->Ids[Idx] == Id) {
+      Tally->Counts[Idx]++;
+      return;
+    }
+  }
+  if (Tally->Count < MAX_CANOPY_KINDS) {
+    Tally->Ids[Tally->Count] = Id;
+    Tally->Counts[Tally->Count] = 1;
+    Tally->Count++;
+  }
+}
+
+static PrefabCanopy MeasureCanopy(const Prefab *PrefabVal) {
+  PrefabCanopy Out = {0};
+  int AnchorX = 0;
+  int AnchorY = 0;
+  int AnchorZ = 0;
+  PrefabAnchor(PrefabVal, &AnchorX, &AnchorY, &AnchorZ);
+
+  bool Shaded[MAX_PREFAB_FOOTPRINT][MAX_PREFAB_FOOTPRINT] = {{false}};
+  int LayerLeaves[MAX_AXIS_SIZE + 1] = {0};
+  LeafTally Tally = {.Count = 0};
+  int Leaves = 0;
+  int Columns = 0;
+  int RadiusSq = 0;
+  int Low = MAX_AXIS_SIZE;
+  int High = 0;
+  for (int Idx = 0; Idx < PrefabVal->CellCount; Idx++) {
+    PrefabCell Cell = PrefabVal->Cells[Idx];
+    if (!IsLeafBlock(Cell.BlockId)) {
+      continue;
+    }
+    int Dx = (int)Cell.X - AnchorX;
+    int Dz = (int)Cell.Z - AnchorZ;
+    int DistSq = (Dx * Dx) + (Dz * Dz);
+    RadiusSq = (DistSq > RadiusSq) ? DistSq : RadiusSq;
+    Low = ((int)Cell.Y < Low) ? (int)Cell.Y : Low;
+    High = ((int)Cell.Y > High) ? (int)Cell.Y : High;
+    LayerLeaves[Cell.Y]++;
+    if (!Shaded[Cell.X][Cell.Z]) {
+      Shaded[Cell.X][Cell.Z] = true;
+      Columns++;
+    }
+    TallyLeaf(&Tally, Cell.BlockId);
+    Leaves++;
+  }
+  if (Leaves == 0) {
+    return Out;
+  }
+
+  // Widest layer: the most leaves, the lowest on a tie.
+  int Wide = Low;
+  for (int Y = Low; Y <= High; Y++) {
+    Wide = (LayerLeaves[Y] > LayerLeaves[Wide]) ? Y : Wide;
+  }
+  int Kind = 0;
+  for (int Idx = 1; Idx < Tally.Count; Idx++) {
+    Kind = (Tally.Counts[Idx] > Tally.Counts[Kind]) ? Idx : Kind;
+  }
+  int Radius = 0;
+  while (Radius * Radius < RadiusSq) {
+    Radius++;
+  }
+  Out.CanopyBlock = Tally.Ids[Kind];
+  Out.CanopyMinY = (int16_t)(Low - AnchorY);
+  Out.CanopyMaxY = (int16_t)(High - AnchorY);
+  Out.CanopyWideY = (int16_t)(Wide - AnchorY);
+  Out.CanopyRadius = (int16_t)Radius;
+  Out.CanopyRadiusSq = (int16_t)RadiusSq;
+  Out.CanopyColumns = (int16_t)Columns;
+  Out.CanopyLeafCount = (int16_t)Leaves;
+  Out.HasCanopy = true;
+  return Out;
+}
+
 // Locate a registered prefab slot by name. Returns its index, or -1 if absent.
 static int FindPrefabSlot(const char *Name) {
   Prefab *Registry = GetPrefabRegistry();
@@ -378,6 +487,7 @@ bool RegisterPrefabFile(const char *FilePath) {
   Slot->AllowRotation =
       ParseOptionalBool(AllowRotationItem, "allowRotation", FilePath);
   Slot->AllowMirror = ParseOptionalBool(AllowMirrorItem, "allowMirror", FilePath);
+  Slot->Canopy = MeasureCanopy(Slot);
   if (Replacing == false) {
     (*CountPtr)++;
   }
@@ -444,22 +554,12 @@ void StampPrefabIntoChunk(struct Chunk *ChunkVal, const Prefab *PrefabVal,
     return;
   }
 
-  // Resolve the anchor cell inside the prefab: an explicit origin, otherwise the
-  // horizontal center with the base at Y so the trunk lands on the chosen
-  // column. The anchor maps to (WorldOriginX, WorldOriginZ) and is the pivot the
+  // The anchor maps to (WorldOriginX, WorldOriginZ) and is the pivot the
   // orientation rotates every other cell about.
   int AnchorX = 0;
   int AnchorY = 0;
   int AnchorZ = 0;
-  if (PrefabVal->HasOrigin) {
-    AnchorX = PrefabVal->OriginX;
-    AnchorY = PrefabVal->OriginY;
-    AnchorZ = PrefabVal->OriginZ;
-  } else {
-    AnchorX = PrefabVal->SizeX / 2;
-    AnchorY = 0;
-    AnchorZ = PrefabVal->SizeZ / 2;
-  }
+  PrefabAnchor(PrefabVal, &AnchorX, &AnchorY, &AnchorZ);
 
   int ChunkOriginX = ChunkVal->ChunkX * CHUNK_SIZE;
   int ChunkOriginY = ChunkVal->ChunkY * CHUNK_SIZE;
