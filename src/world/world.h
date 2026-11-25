@@ -136,6 +136,10 @@ typedef struct World {
   ChunkCreateCallback OnChunkCreate;
   BlockChangeCallback OnBlockChange;
   void *BlockChangeUserData;
+
+  // Sky light queues and caches (world/sky_light.c), created by InitWorld.
+  // NULL when they could not be allocated: chunks are then lit uniformly.
+  struct SkyLightEngine *SkyLight;
 } World;
 
 typedef struct {
@@ -181,6 +185,21 @@ void WorldGetChunkStorageCounts(const World *WorldVal, ChunkStorageCounts *Out);
 
 void UpdateWorld(World *WorldVal, Vec3 PlayerPos, int RenderDist);
 void UpdateNeighborsDirtyFlag(World *WorldVal, int Cx, int Cy, int Cz);
+
+// Marks one chunk for remeshing (NULL is ignored), the way an edit does.
+void WorldMarkChunkDirty(World *WorldVal, Chunk *ChunkVal);
+
+// A chunk that arrives whole instead of being generated (a chunk a client
+// receives, a test's hand-built chunk): Insert enters an empty slot for the
+// position (NULL when it is taken or the pool is full), the caller fills its
+// blocks and biome map, and Commit publishes it exactly as a generation
+// completion would, sky light included.
+Chunk *WorldInsertChunk(World *WorldVal, int ChunkX, int ChunkY, int ChunkZ);
+void WorldCommitChunk(World *WorldVal, Chunk *ChunkVal);
+
+// Evicts the chunk at the position, as moving away from it would; false when
+// there is none or work is still in flight on it.
+bool WorldEvictChunk(World *WorldVal, int ChunkX, int ChunkY, int ChunkZ);
 
 // Tick step: reacts to the chunks the workers finished generating since the
 // last call by marking their neighbours dirty. Costs nothing when none did.

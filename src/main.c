@@ -2,6 +2,7 @@
 #include "world/block_system.h"
 #include "world/biome.h"
 #include "world/prefab.h"
+#include "world/sky_light.h"
 #include "world/surface.h"
 #include "world/cave_fields.h"
 #include "world/shape_modifiers.h"
@@ -190,6 +191,7 @@ static bool InitGame(World **WorldVal, Player *PlayerVal, GameCamera *PlayerCame
   LoadStoneFiller("assets/worldgen/filler.json");
 
   InitTerrainGeneration();
+  SkyLightInit();
 
   // Before InitWorldSave, which creates the level metadata of a world that does
   // not exist yet: a scripted run must not write even that.

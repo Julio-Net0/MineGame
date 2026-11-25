@@ -12,6 +12,7 @@
 #include "world/lod/lod_section.h"
 #include "world/lod/lod_store.h"
 #include "world/lod/lod_voxel.h"
+#include "world/sky_light.h"
 #include "world/surface.h"
 #include "world/worldgen_column_cache.h"
 
@@ -64,8 +65,23 @@ enum {
   NOISE_BIOMES = 23,
   // Hot-set limit the bounded-hot check runs with.
   SMALL_HOT_LIMIT = 2,
-  BYTE_BITS = 8
+  BYTE_BITS = 8,
+  // Light checks: a group's members lit 12 and 13, a lit ground row, and the
+  // light under a shade that ingestion must carry up to level 3.
+  VOTE_LIGHT_LOW = 12,
+  VOTE_LIGHT_HIGH = 13,
+  VOTE_LIGHT_MEAN = 13,
+  VOTE_LOG_LIGHT = 15,
+  // The member at the group's top far corner.
+  TOP_CORNER_MEMBER = 7,
+  SHADED_LIGHT = 9,
+  GROUND_ROW = LOD_PATCH_SIZE - 1,
+  LIGHT_LEVELS = 3,
+  FACE_STEPS = 6
 };
+
+// The bits a 2x2x2 vote compares: block id and biome, no light.
+#define VOXEL_KEY_MASK 0x00FFFFFFU
 
 // Combined hash of levels 1-3 of the synthetic 2x2x2 chunk block. Changes only
 // when the downsampling rule, the storage hash or the block ids change; update
@@ -720,6 +736,16 @@ static void PatchFromChunk(const Chunk *Source, LodVoxel *Grid, LodPatch8 *Out) 
   LodDownsampleVoxels(Grid, Out);
 }
 
+// Block and biome of every voxel equal; light is left to the light checks.
+static bool PatchKeysEqual(const LodPatch8 *A, const LodPatch8 *B) {
+  for (int Idx = 0; Idx < LOD_PATCH_VOLUME; Idx++) {
+    if ((A->Voxels[Idx] & VOXEL_KEY_MASK) != (B->Voxels[Idx] & VOXEL_KEY_MASK)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // An odd base puts the 2x2x2 block across level-1 section borders, so the
 // order test covers writes into several sections and their parents.
 static int OddBaseCovering(int Coord) { return (LodFloorShift(Coord - 1, 1) * 2) + 1; }
@@ -745,8 +771,8 @@ static bool BuildRealPatches(LodTestScratch *S) {
     LodPatch8 ViaSnapshot;
     SnapshotFromChunk(S->Generated, S->Snapshot);
     LodDownsampleSnapshot(S->Snapshot, &ViaSnapshot);
-    if (!Check(memcmp(&ViaSnapshot, &S->Real[Idx], sizeof(LodPatch8)) == 0,
-               "snapshot path equals the chunk path")) {
+    if (!Check(PatchKeysEqual(&ViaSnapshot, &S->Real[Idx]),
+               "snapshot path equals the chunk path (block and biome)")) {
       return false;
     }
   }
@@ -913,29 +939,221 @@ static void ReferencePatch(const ChunkSnapshot *Snap, LodVoxel *Grid,
   LodDownsampleVoxels(Grid, Out);
 }
 
+// Noise sky light over the whole snapshot, margins included.
+static void FillSnapshotLight(ChunkSnapshot *Snap, unsigned Salt) {
+  for (int X = 0; X < SNAPSHOT_BLOCK_SPAN; X++) {
+    for (int Y = 0; Y < SNAPSHOT_BLOCK_SPAN; Y++) {
+      for (int Z = 0; Z < SNAPSHOT_BLOCK_SPAN; Z++) {
+        Snap->SkyLight[X][Y][Z] = (uint8_t)(ColumnNoise(X + (int)Salt, (Y * SNAPSHOT_BLOCK_SPAN) + Z) %
+                                            (uint32_t)(LOD_VOXEL_LIGHT_MAX + 1));
+      }
+    }
+  }
+}
+
+// The level-1 light rule written out directly: the members holding the
+// winning block that light can reach (the cell itself or a face neighbour not
+// opaque) give the brightest of those cells, and the voxel takes their
+// rounded mean, 0 when none is reached.
+static unsigned ReferenceGroupLight(const ChunkSnapshot *Snap, BlockID Winner,
+                                    int BaseX, int BaseY, int BaseZ) {
+  static const int STEPS[FACE_STEPS][3] = {{-1, 0, 0}, {1, 0, 0},  {0, -1, 0},
+                                           {0, 1, 0},  {0, 0, -1}, {0, 0, 1}};
+  unsigned Sum = 0;
+  unsigned Count = 0;
+  for (int Dx = 0; Dx < 2; Dx++) {
+    for (int Dy = 0; Dy < 2; Dy++) {
+      for (int Dz = 0; Dz < 2; Dz++) {
+        int X = BaseX + Dx + 1;
+        int Y = BaseY + Dy + 1;
+        int Z = BaseZ + Dz + 1;
+        if (Snap->Blocks[X][Y][Z] != Winner) {
+          continue;
+        }
+        bool Reached = SkyLightOpacity(Snap->Blocks[X][Y][Z]) < SKY_LIGHT_OPACITY_OPAQUE;
+        unsigned Best = Reached ? Snap->SkyLight[X][Y][Z] : 0U;
+        for (int Step = 0; Step < FACE_STEPS; Step++) {
+          int Nx = X + STEPS[Step][0];
+          int Ny = Y + STEPS[Step][1];
+          int Nz = Z + STEPS[Step][2];
+          if (SkyLightOpacity(Snap->Blocks[Nx][Ny][Nz]) < SKY_LIGHT_OPACITY_OPAQUE) {
+            Reached = true;
+            Best = (Snap->SkyLight[Nx][Ny][Nz] > Best) ? Snap->SkyLight[Nx][Ny][Nz] : Best;
+          }
+        }
+        if (Reached) {
+          Sum += Best;
+          Count++;
+        }
+      }
+    }
+  }
+  return (Count > 0U) ? (Sum + (Count / 2U)) / Count : 0U;
+}
+
 static bool TestFusedSnapshotPath(LodTestScratch *S) {
   int Checked = 0;
+  int LitVoxels = 0;
   for (int Kind = 0; Kind < 2; Kind++) {
     CellBlockFn Block = (Kind == 0) ? SyntheticBlock : NoiseBlock;
     int Count = (Kind == 0) ? TEST_CHUNKS : NOISE_CHUNKS;
     for (int Idx = 0; Idx < Count; Idx++) {
       FillSnapshot(S->Snapshot, &S->Blocks, Block, Idx & 1, (Idx >> 1) & 1,
                    (Idx >> 2) & 1, (unsigned)((Kind * TEST_CHUNKS) + Idx));
+      FillSnapshotLight(S->Snapshot, (unsigned)((Kind * TEST_CHUNKS) + Idx));
       LodPatch8 Fused;
       LodPatch8 Reference;
       LodDownsampleSnapshot(S->Snapshot, &Fused);
       ReferencePatch(S->Snapshot, S->Grid, &Reference);
-      if (!Check(memcmp(&Fused, &Reference, sizeof(LodPatch8)) == 0,
+      if (!Check(PatchKeysEqual(&Fused, &Reference),
                  "fused snapshot downsample equals the per-voxel rule")) {
         return false;
+      }
+      for (int X = 0; X < LOD_PATCH_SIZE; X++) {
+        for (int Y = 0; Y < LOD_PATCH_SIZE; Y++) {
+          for (int Z = 0; Z < LOD_PATCH_SIZE; Z++) {
+            LodVoxel Voxel = Fused.Voxels[LodPatchIndex(X, Y, Z)];
+            unsigned Expected = LOD_VOXEL_DEFAULT_SKY_LIGHT;
+            if (Voxel != LOD_VOXEL_AIR) {
+              Expected = ReferenceGroupLight(S->Snapshot, LodVoxelBlock(Voxel), X * 2,
+                                             Y * 2, Z * 2);
+              LitVoxels += (Expected > 0U) ? 1 : 0;
+            }
+            if (!Check(LodVoxelSkyLight(Voxel) == Expected &&
+                           LodVoxelBlockLight(Voxel) == LOD_VOXEL_DEFAULT_BLOCK_LIGHT,
+                       "level-1 light is the exposed members' mean surface light")) {
+              return false;
+            }
+          }
+        }
       }
       Checked++;
     }
   }
   LogInfo("LOD_TEST: ok fused snapshot downsample equals the per-voxel rule on "
-          "%d chunks (terrain and noise, varied biomes)",
-          Checked);
+          "%d chunks (terrain and noise, varied biomes); level-1 light matches the "
+          "reference on every voxel (%d lit)",
+          Checked, LitVoxels);
   return true;
+}
+
+// --- sky light through the levels -------------------------------------------
+
+static LodVoxel Lit(BlockID Id, unsigned Light) {
+  return LodVoxelPack(Id, 0, Light, LOD_VOXEL_DEFAULT_BLOCK_LIGHT);
+}
+
+// Two grass members lit 12 and 13 beside one log lit 15, every member equally
+// exposed: grass must vote as one value (two members against one) and take
+// their exposure-weighted mean, 12.5 rounded to 13. Split by light, the three
+// values would tie and the light would be one member's, not the mean.
+static bool TestLightVoting(const TestBlocks *B, LodVoxel *Grid) {
+  FillGrid(Grid, LOD_VOXEL_AIR);
+  SetMember(Grid, GROUP_BASE, 0, Lit(B->Grass, VOTE_LIGHT_LOW));
+  SetMember(Grid, GROUP_BASE, 1, Lit(B->Grass, VOTE_LIGHT_HIGH));
+  SetMember(Grid, GROUP_BASE, 4, Lit(B->Log, VOTE_LOG_LIGHT));
+  LodVoxel Won = ReduceAt(Grid, GROUP_OUT, GROUP_OUT, GROUP_OUT);
+  bool Passed = Check(LodVoxelBlock(Won) == B->Grass,
+                      "members differing only in light vote as one value") &&
+                Check(LodVoxelSkyLight(Won) == VOTE_LIGHT_MEAN,
+                      "the winner takes the exposure-weighted mean of its members");
+
+  // All one block, lit alike: unchanged; lit unevenly: still that block.
+  FillGrid(Grid, Lit(B->Stone, 0));
+  Passed = Passed && Check(ReduceAt(Grid, GROUP_OUT, GROUP_OUT, GROUP_OUT) == Lit(B->Stone, 0),
+                           "uniform dark rock stays uniform dark rock");
+  SetMember(Grid, GROUP_BASE, TOP_CORNER_MEMBER, Lit(B->Stone, SHADED_LIGHT));
+  Won = ReduceAt(Grid, GROUP_OUT, GROUP_OUT, GROUP_OUT);
+  Passed = Passed && Check(LodVoxelBlock(Won) == B->Stone && LodVoxelSkyLight(Won) <= SHADED_LIGHT,
+                           "one lit member does not split rock");
+  if (Passed) {
+    Ok("2x2x2 vote groups by (block, biome): light 12/13 grass beats a log as one "
+       "candidate and takes the weighted mean 13");
+  }
+  return Passed;
+}
+
+// Every air voxel of every section is the one canonical value.
+static bool AirIsCanonical(const LodStore *Store, LodVoxel *Grid) {
+  for (int Idx = 0; Idx < Store->Capacity; Idx++) {
+    const LodStoreSlot *Slot = &Store->Slots[Idx];
+    if (Slot->Level <= 0) {
+      continue;
+    }
+    LodSectionDecode(Slot->Section, Grid);
+    for (int Voxel = 0; Voxel < LOD_SECTION_VOLUME; Voxel++) {
+      if (LodClassifyBlock(LodVoxelBlock(Grid[Voxel])) == LOD_CLASS_AIR &&
+          Grid[Voxel] != LOD_VOXEL_AIR) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// A lit ground row under air, open on one half (15) and shaded on the other
+// (9), with dark rock under it: ingested, the light must reach levels 1-3
+// unchanged on the ground's top voxels, rock stay 0, air stay canonical.
+static bool TestLightPropagation(const TestBlocks *B, LodVoxel *Grid) {
+  LodPatch8 Ground;
+  LodPatch8 Air;
+  LodPatchFill(&Air, LOD_VOXEL_AIR);
+  LodStoreConfig Config;
+  LodStoreDefaultConfig(&Config);
+  LodStore Store;
+  if (!Check(LodStoreInit(&Store, &Config), "store allocation")) {
+    return false;
+  }
+  bool Passed = true;
+  for (int Idx = 0; Idx < TEST_CHUNKS && Passed; Idx++) {
+    int ChunkPos[3];
+    static const int ORIGIN[3] = {0, 0, 0};
+    ChunkOfIndex(ORIGIN, Idx, ChunkPos);
+    for (int X = 0; X < LOD_PATCH_SIZE; X++) {
+      for (int Y = 0; Y < LOD_PATCH_SIZE; Y++) {
+        for (int Z = 0; Z < LOD_PATCH_SIZE; Z++) {
+          // Level-1 x of the voxel within the 2x2x2 chunk block.
+          int SectionX = (ChunkPos[0] * LOD_PATCH_SIZE) + X;
+          unsigned Light = (SectionX < LOD_PATCH_SIZE) ? (unsigned)LOD_VOXEL_LIGHT_MAX
+                                                       : (unsigned)SHADED_LIGHT;
+          Ground.Voxels[LodPatchIndex(X, Y, Z)] =
+              (Y == GROUND_ROW) ? Lit(B->Grass, Light) : Lit(B->Stone, 0);
+        }
+      }
+    }
+    Passed = Check(LodStoreWriteChunk(&Store, ChunkPos[0], ChunkPos[1], ChunkPos[2],
+                                      (ChunkPos[1] == 0) ? &Ground : &Air,
+                                      LOD_ORIGIN_INGESTED) == LOD_WRITE_APPLIED,
+                   "lit ground write applied");
+  }
+  for (int Level = 1; Level <= LIGHT_LEVELS && Passed; Level++) {
+    const LodSection *Section = LodStoreFind(&Store, Level, 0, 0, 0);
+    // The 32-block block spans 32 >> Level voxels at this level; the ground's
+    // top voxel row is the highest one under the middle.
+    int Span = (2 * CHUNK_SIZE) >> Level;
+    int Top = (Span / 2) - 1;
+    LodVoxel Open = (Section != NULL) ? LodSectionGet(Section, 0, Top, 0) : 0U;
+    LodVoxel Shade = (Section != NULL) ? LodSectionGet(Section, Span - 1, Top, 0) : 0U;
+    LodVoxel Rock = (Section != NULL) ? LodSectionGet(Section, 0, 0, 0) : 0U;
+    LodVoxel Above = (Section != NULL) ? LodSectionGet(Section, 0, Top + 1, 0) : 0U;
+    Passed = Check(Section != NULL, "every level holds the lit ground") &&
+             Check(LodVoxelBlock(Open) == B->Grass &&
+                       LodVoxelSkyLight(Open) == LOD_VOXEL_LIGHT_MAX,
+                   "open ground keeps 15 up the levels") &&
+             Check(LodVoxelBlock(Shade) == B->Grass && LodVoxelSkyLight(Shade) == SHADED_LIGHT,
+                   "shaded ground keeps its light up the levels") &&
+             Check(LodVoxelBlock(Rock) == B->Stone && LodVoxelSkyLight(Rock) == 0U,
+                   "buried rock stays dark") &&
+             Check(Above == LOD_VOXEL_AIR, "air over the ground is canonical");
+  }
+  Passed = Passed && Check(AirIsCanonical(&Store, Grid),
+                           "every air voxel of every level is LOD_VOXEL_AIR");
+  LodStoreFree(&Store);
+  if (Passed) {
+    Ok("sky light carried through levels 1-3 (open 15, shade 9, rock 0), air "
+       "canonical everywhere");
+  }
+  return Passed;
 }
 
 // Sections stay DENSE while writes arrive and are compacted later: the content
@@ -1361,6 +1579,8 @@ bool RunLodSelfTest(void) {
            TestWoodenStructures(&S.Blocks, S.Grid) && TestStorage(S.Grid) &&
            TestSyntheticHash(&S) && BuildRealPatches(&S) && TestRealOrder(&S) &&
            TestUniformFastPath(&S) && TestFusedSnapshotPath(&S) &&
+           TestLightVoting(&S.Blocks, S.Grid) &&
+           TestLightPropagation(&S.Blocks, S.Grid) &&
            TestDeferredEqualsImmediate(&S) && TestHotSections(&S) &&
            TestEditPropagation(&S.Blocks, S.RealBase) &&
            TestIncrementalEqualsRebuild(&S) && TestPrecedence(&S) &&

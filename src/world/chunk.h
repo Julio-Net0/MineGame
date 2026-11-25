@@ -50,6 +50,21 @@ typedef struct {
   int PaletteCount;
 } PackedBlockBuffer;
 
+// Sky light, 0..15 per cell. Stored like PackedBlockBuffer: Z contiguous, two
+// cells per byte, the even Z in the low nibble, so the byte of a cell is its
+// flat index halved.
+#define CHUNK_SKY_LIGHT_BYTES (CHUNK_VOLUME / 2)
+
+enum {
+  CHUNK_SKY_LIGHT_MAX = 15,
+  CHUNK_SKY_LIGHT_BITS = 4,
+  CHUNK_SKY_LIGHT_MASK = 0xF,
+  // Flat cell index: X in bits 8-11, Y in bits 4-7, Z in bits 0-3.
+  CHUNK_CELL_X_SHIFT = 8,
+  CHUNK_CELL_Y_SHIFT = 4,
+  CHUNK_CELL_AXIS_MASK = 0xF
+};
+
 struct DenseBlockPool;
 
 typedef struct Chunk {
@@ -86,6 +101,11 @@ typedef struct Chunk {
   unsigned char BiomeMap[BIOME_CELLS_PER_CHUNK][BIOME_CELLS_PER_CHUNK]
                         [BIOME_CELLS_PER_CHUNK];
 
+  // Sky light of every cell while SkyLight is NULL, which is the case for
+  // the chunks lit all one value (open sky 15, buried rock 0). Placed here, in
+  // what was padding before ChunkX, to keep the struct at one pointer's growth.
+  uint8_t UniformSkyLight;
+
   int ChunkX;
   int ChunkY;
   int ChunkZ;
@@ -112,10 +132,23 @@ typedef struct Chunk {
   // again rather than the edit staying invisible.
   atomic_bool DirtiedWhileMeshing;
 
+  // Main thread only (world/sky_light.c). Set once the chunk's sky light has
+  // been computed, which needs the chunk above lit or absent; until then the
+  // light fields mean nothing and the mesher waits for it.
+  bool SkyLightReady;
+  // One bit per face (SkyLight direction order -X, +X, -Y, +Y, -Z, +Z) of a
+  // lit chunk whose neighbour there is not lit: set when that neighbour's cells
+  // were taken as open sky, clear when as darkness.
+  uint8_t SkyLightSkyFaces;
+
   // Owned by the chunk workers, under their queue lock: the next chunk in the
   // generation queue this one waits in. A chunk waits in at most one queue at a
   // time, so a link per chunk replaces a ring per worker sized for every chunk.
   struct Chunk *GenNext;
+
+  // CHUNK_SKY_LIGHT_BYTES of packed nibbles, or NULL when every cell holds
+  // UniformSkyLight. Heap owned by the chunk: ChunkFreeSkyLight releases it.
+  uint8_t *SkyLight;
 } Chunk;
 
 // Resolve the base blocks that are not part of any biome palette (stone, water)
@@ -199,6 +232,85 @@ static inline BlockID ChunkGetLocal(const Chunk *ChunkVal, int LocalX,
   }
   return ChunkVal->UniformBlockId;
 }
+
+static inline unsigned ChunkCellIndex(int LocalX, int LocalY, int LocalZ) {
+  return ((unsigned)LocalX << CHUNK_CELL_X_SHIFT) |
+         ((unsigned)LocalY << CHUNK_CELL_Y_SHIFT) | (unsigned)LocalZ;
+}
+
+// Unchecked read of a cell by flat index (ChunkCellIndex): the flat order of
+// the dense buffer and the packed nibbles alike.
+static inline BlockID ChunkGetCell(const Chunk *ChunkVal, unsigned Cell) {
+  if (ChunkVal->Blocks != (DenseBlockBuffer *)0) {
+    return (&(*ChunkVal->Blocks)[0][0][0])[Cell];
+  }
+  const PackedBlockBuffer *Packed = ChunkVal->Packed;
+  if (Packed != (PackedBlockBuffer *)0) {
+    unsigned Byte = (&Packed->Indices[0][0][0])[Cell >> 1U];
+    unsigned Shift = (Cell & 1U) * PACKED_INDEX_BITS;
+    return Packed->Palette[(Byte >> Shift) & PACKED_INDEX_MASK];
+  }
+  return ChunkVal->UniformBlockId;
+}
+
+static inline unsigned ChunkGetSkyLightCell(const Chunk *ChunkVal,
+                                            unsigned Cell) {
+  const uint8_t *Light = ChunkVal->SkyLight;
+  if (Light == (const uint8_t *)0) {
+    return ChunkVal->UniformSkyLight;
+  }
+  unsigned Shift = (Cell & 1U) * CHUNK_SKY_LIGHT_BITS;
+  return ((unsigned)Light[Cell >> 1U] >> Shift) & CHUNK_SKY_LIGHT_MASK;
+}
+
+// Unchecked read of a chunk-local cell's sky light.
+static inline unsigned ChunkGetSkyLight(const Chunk *ChunkVal, int LocalX,
+                                        int LocalY, int LocalZ) {
+  return ChunkGetSkyLightCell(ChunkVal, ChunkCellIndex(LocalX, LocalY, LocalZ));
+}
+
+// The array a uniform chunk's writes expand into, filled with its uniform
+// value; NULL when it cannot be allocated.
+uint8_t *ChunkEnsureSkyLight(Chunk *ChunkVal);
+
+// Writes one cell's sky light, expanding a uniform chunk into its array when
+// the value differs. False only when that allocation failed (nothing written).
+static inline bool ChunkSetSkyLightCell(Chunk *ChunkVal, unsigned Cell,
+                                        unsigned Value) {
+  uint8_t *Light = ChunkVal->SkyLight;
+  if (Light == (uint8_t *)0) {
+    if (Value == ChunkVal->UniformSkyLight) {
+      return true;
+    }
+    Light = ChunkEnsureSkyLight(ChunkVal);
+    if (Light == (uint8_t *)0) {
+      return false;
+    }
+  }
+  unsigned Shift = (Cell & 1U) * CHUNK_SKY_LIGHT_BITS;
+  unsigned Keep = ~((unsigned)CHUNK_SKY_LIGHT_MASK << Shift);
+  unsigned Byte = Light[Cell >> 1U];
+  Light[Cell >> 1U] =
+      (uint8_t)((Byte & Keep) | ((Value & CHUNK_SKY_LIGHT_MASK) << Shift));
+  return true;
+}
+
+static inline bool ChunkSetSkyLight(Chunk *ChunkVal, int LocalX, int LocalY,
+                                    int LocalZ, unsigned Value) {
+  return ChunkSetSkyLightCell(ChunkVal, ChunkCellIndex(LocalX, LocalY, LocalZ),
+                              Value);
+}
+
+// Every cell to Value, releasing the array.
+void ChunkFillSkyLight(Chunk *ChunkVal, unsigned Value);
+
+// Releases the array when all its cells agree; true when the chunk is uniform
+// afterwards.
+bool ChunkCompactSkyLight(Chunk *ChunkVal);
+
+// Back to the unlit state a slot starts in: no array, uniform full sky light,
+// not ready, no sky faces. Main thread, on reset, eviction and teardown.
+void ChunkFreeSkyLight(Chunk *ChunkVal);
 
 // Gives a standalone chunk a caller-owned buffer; it is never compacted.
 void ChunkAttachBuffer(Chunk *ChunkVal, DenseBlockBuffer *Buffer);

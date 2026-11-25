@@ -3,6 +3,7 @@
 #include "persistence/world_save.h"
 #include "platform/os_limits.h"
 #include "platform/os_time.h"
+#include "server/light_selftest.h"
 #include "server/lod_selftest.h"
 #include "server/protocol_selftest.h"
 #include "server/worldgen_selftest.h"
@@ -35,6 +36,7 @@ typedef struct {
   bool TestProtocol;
   bool TestWorldgen;
   bool TestLod;
+  bool TestLight;
   bool ShowHelp;
   int CoreCount;
   double CpuSlowdown;
@@ -118,6 +120,7 @@ static ServerLaunchOptions ParseServerOptions(int Argc, char **Argv) {
       .TestProtocol = false,
       .TestWorldgen = false,
       .TestLod = false,
+      .TestLight = false,
       .ShowHelp = false,
       .CoreCount = 0,
       .CpuSlowdown = 1.0,
@@ -148,6 +151,10 @@ static ServerLaunchOptions ParseServerOptions(int Argc, char **Argv) {
     }
     if (strcmp(Arg, "--test-lod") == 0) {
       Options.TestLod = true;
+      continue;
+    }
+    if (strcmp(Arg, "--test-light") == 0) {
+      Options.TestLight = true;
       continue;
     }
 
@@ -248,7 +255,8 @@ static ServerLaunchOptions ParseServerOptions(int Argc, char **Argv) {
   // earlier runs or play left there and write their own edits back, so each
   // run would start from a different world. Read-only mode neither reads nor
   // writes the save and fixes the seed.
-  if (Options.TestProtocol || Options.TestWorldgen || Options.TestLod) {
+  if (Options.TestProtocol || Options.TestWorldgen || Options.TestLod ||
+      Options.TestLight) {
     Options.Config.ReadOnly = true;
   }
 
@@ -295,7 +303,8 @@ static void PrintServerHelp(const char *ProgramName) {
       "  --settle-timeout <seconds>   World settle wait timeout (default %.0f)\n"
       "  --test-protocol              Run protocol codec self-test\n"
       "  --test-worldgen              Run worldgen self-test\n"
-      "  --test-lod                   Run LOD self-test\n",
+      "  --test-lod                   Run LOD self-test\n"
+      "  --test-light                 Run sky light self-test\n",
       Name, MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE, CHUNK_WORKER_MAX_THREADS,
       MIN_CPU_SLOWDOWN, MAX_CPU_SLOWDOWN,
       SERVER_DEFAULT_SETTLE_TIMEOUT_SECONDS);
@@ -340,6 +349,16 @@ int main(int Argc, char **Argv) {
       return EXIT_FAILURE;
     }
     LogInfo("LOD_TEST: PASS");
+    return EXIT_SUCCESS;
+  }
+
+  if (Options.TestLight) {
+    bool Passed = RunLightSelfTest(&Server);
+    ServerShutdown(&Server);
+    if (!Passed) {
+      return EXIT_FAILURE;
+    }
+    LogInfo("LIGHT_TEST: PASS");
     return EXIT_SUCCESS;
   }
 

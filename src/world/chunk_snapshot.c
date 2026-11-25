@@ -1,5 +1,6 @@
 #include "world/chunk_snapshot.h"
 
+#include "world/sky_light.h"
 #include "world/world.h"
 
 #ifdef MINEGAME_SNAPSHOT_VERIFY
@@ -69,6 +70,35 @@ static const Chunk *UnloadedRockChunk(void) {
   return &Rock;
 }
 
+// Stands in for a neighbour whose light is unknown: present but not lit yet,
+// or absent outside a column's rock. Read as open sky, as GetSkyLightFromWorld
+// reads it.
+static const Chunk *UnlitLightChunk(void) {
+  static Chunk Unlit;
+  Unlit.UniformSkyLight = SKY_LIGHT_FULL;
+  return &Unlit;
+}
+
+static unsigned SampleLight(const Chunk *Source, int Ix, int Iy, int Iz) {
+  return ChunkGetSkyLight(Source, Ix, Iy, Iz);
+}
+
+// One Z row of a chunk's light: a broadcast for a uniform chunk, a decode of
+// CHUNK_SIZE / 2 sequential bytes otherwise.
+static void CopyLightRow(uint8_t *Out, const Chunk *Source, int Ix, int Iy) {
+  const uint8_t *Light = Source->SkyLight;
+  if (Light == (const uint8_t *)0) {
+    memset(Out, Source->UniformSkyLight, CHUNK_SIZE);
+    return;
+  }
+  const uint8_t *Row = Light + (ChunkCellIndex(Ix, Iy, 0) >> 1U);
+  for (size_t Byte = 0; Byte < (size_t)CHUNK_SIZE / 2; Byte++) {
+    unsigned Pair = Row[Byte];
+    Out[Byte * 2] = (uint8_t)(Pair & CHUNK_SKY_LIGHT_MASK);
+    Out[(Byte * 2) + 1] = (uint8_t)(Pair >> CHUNK_SKY_LIGHT_BITS);
+  }
+}
+
 static int BiomeNeighbourSlot(int Local) {
   if (Local < 0) {
     return 0;
@@ -99,6 +129,7 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
     memset(Out->Blocks, 0, sizeof(Out->Blocks));
     memset(Out->BiomeCells, 0, sizeof(Out->BiomeCells));
     memset(Out->BiomeCellPresent, 0, sizeof(Out->BiomeCellPresent));
+    memset(Out->SkyLight, SKY_LIGHT_FULL, sizeof(Out->SkyLight));
     return;
   }
 
@@ -110,6 +141,9 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
   // A neighbour still generating is read as unloaded, as GetBlockIDFromWorld
   // reads it: its worker may still swap the block storage underneath.
   const Chunk *BlockSources[3][3][3];
+  // Light comes only from lit chunks; the rest read as GetSkyLightFromWorld
+  // reads them.
+  const Chunk *LightSources[3][3][3];
   for (int Dx = -1; Dx <= 1; Dx++) {
     for (int Dy = -1; Dy <= 1; Dy++) {
       for (int Dz = -1; Dz <= 1; Dz++) {
@@ -120,10 +154,16 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
         Neighbourhood[Dx + 1][Dy + 1][Dz + 1] = Neighbour;
         const Chunk *Source =
             (Neighbour != NULL && Neighbour->IsGenerated) ? Neighbour : NULL;
+        const Chunk *LightSource = UnlitLightChunk();
+        if (Neighbour != NULL && Neighbour->SkyLightReady) {
+          LightSource = Neighbour;
+        }
         if (Neighbour == NULL && WorldIsUnloadedRock(WorldVal, X, Y, Z)) {
           Source = UnloadedRockChunk();
+          LightSource = Source;
         }
         BlockSources[Dx + 1][Dy + 1][Dz + 1] = Source;
+        LightSources[Dx + 1][Dy + 1][Dz + 1] = LightSource;
       }
     }
   }
@@ -140,6 +180,13 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
       Row[0] = SampleCell(BlockSources[Sx][Sy][0], Ix, Iy, CHUNK_SIZE - 1);
       CopyRow(&Row[1], BlockSources[Sx][Sy][1], Ix, Iy);
       Row[CHUNK_SIZE + 1] = SampleCell(BlockSources[Sx][Sy][2], Ix, Iy, 0);
+
+      uint8_t *LightRow = Out->SkyLight[LocalX + 1][LocalY + 1];
+      LightRow[0] = (uint8_t)SampleLight(LightSources[Sx][Sy][0], Ix, Iy,
+                                         CHUNK_SIZE - 1);
+      CopyLightRow(&LightRow[1], LightSources[Sx][Sy][1], Ix, Iy);
+      LightRow[CHUNK_SIZE + 1] =
+          (uint8_t)SampleLight(LightSources[Sx][Sy][2], Ix, Iy, 0);
     }
   }
 
@@ -181,6 +228,15 @@ BlockID SnapshotBlockAt(const ChunkSnapshot *Snap, int LocalX, int LocalY,
     return 0;
   }
   return Snap->Blocks[LocalX + 1][LocalY + 1][LocalZ + 1];
+}
+
+unsigned SnapshotSkyLightAt(const ChunkSnapshot *Snap, int LocalX, int LocalY,
+                            int LocalZ) {
+  if (LocalX < -1 || LocalX > CHUNK_SIZE || LocalY < -1 || LocalY > CHUNK_SIZE ||
+      LocalZ < -1 || LocalZ > CHUNK_SIZE) {
+    return SKY_LIGHT_FULL;
+  }
+  return Snap->SkyLight[LocalX + 1][LocalY + 1][LocalZ + 1];
 }
 
 // Mirrors GetChunkBiomeAtLocal, including its clamp: the caller passes block
@@ -237,6 +293,27 @@ int VerifyChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
                      ChunkVal->ChunkX, ChunkVal->ChunkY, ChunkVal->ChunkZ,
                      LocalX, LocalY, LocalZ, (unsigned)FromSnapshot,
                      (unsigned)FromWorld);
+          }
+          Mismatches++;
+        }
+      }
+    }
+  }
+
+  // Sky light of every cell, against the live reading.
+  for (int LocalX = -1; LocalX <= CHUNK_SIZE; LocalX++) {
+    for (int LocalY = -1; LocalY <= CHUNK_SIZE; LocalY++) {
+      for (int LocalZ = -1; LocalZ <= CHUNK_SIZE; LocalZ++) {
+        unsigned FromSnapshot = SnapshotSkyLightAt(Snap, LocalX, LocalY, LocalZ);
+        unsigned FromWorld = GetSkyLightFromWorld(
+            WorldVal, (ChunkVal->ChunkX * CHUNK_SIZE) + LocalX,
+            (ChunkVal->ChunkY * CHUNK_SIZE) + LocalY,
+            (ChunkVal->ChunkZ * CHUNK_SIZE) + LocalZ);
+        if (FromSnapshot != FromWorld) {
+          if (Mismatches < VERIFY_MAX_REPORTED) {
+            LogError("SNAPSHOT: sky light (%d,%d,%d) local (%d,%d,%d): snapshot %u, world %u",
+                     ChunkVal->ChunkX, ChunkVal->ChunkY, ChunkVal->ChunkZ,
+                     LocalX, LocalY, LocalZ, FromSnapshot, FromWorld);
           }
           Mismatches++;
         }

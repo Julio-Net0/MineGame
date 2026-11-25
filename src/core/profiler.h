@@ -78,6 +78,9 @@ typedef enum {
   PROFILE_LOD_GEN,
   // Workers: meshing prepared LOD sections (lod_renderer.c).
   PROFILE_LOD_MESH_JOB,
+  // Main thread, nested inside Chunk events, World update or Player: sky
+  // light propagation for chunks lit, edited, created or evicted.
+  PROFILE_SKY_LIGHT,
   PROFILE_SCOPE_COUNT
 } ProfileScope;
 

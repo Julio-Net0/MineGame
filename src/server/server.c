@@ -19,6 +19,7 @@
 #include "world/chunk.h"
 #include "world/chunk_worker.h"
 #include "world/prefab.h"
+#include "world/sky_light.h"
 #include "world/world.h"
 
 #include <stdbool.h>
@@ -271,6 +272,7 @@ bool ServerInit(ServerState *Server, const ServerConfig *Config) {
   LoadStoneFiller("assets/worldgen/filler.json");
 
   InitTerrainGeneration();
+  SkyLightInit();
 
   if (Config->HasSeed) {
     WorldSaveSetSeedOverride(Config->Seed);

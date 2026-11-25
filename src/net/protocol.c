@@ -491,6 +491,10 @@ bool NetDecodeChunkData(Chunk *OutChunk, const uint8_t *Buf, int Size) {
   OutChunk->ChunkY = Parsed.Header.ChunkY;
   OutChunk->ChunkZ = Parsed.Header.ChunkZ;
   memcpy(OutChunk->BiomeMap, Parsed.BiomeMap, NET_BIOME_MAP_BYTES);
+  // Sky light is not on the wire: whatever the chunk held is stale, and the
+  // receiving world lights it from its neighbours once it is committed
+  // (WorldCommitChunk), exactly as the sending world lit it.
+  ChunkFreeSkyLight(OutChunk);
   OutChunk->IsGenerated = true;
   OutChunk->IsDirty = true;
   return true;

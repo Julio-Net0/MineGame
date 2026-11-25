@@ -10,11 +10,11 @@
 //   bits 24-27  sky light (0-15)
 //   bits 28-31  block light (0-15)
 //
-// The engine has no light propagation yet, so every voxel carries the defaults
-// (full sky light, no block light); the bits are reserved so adding lighting
-// later does not change the format. Air is canonical: every air voxel is the
-// same value, whatever biome the cells it replaces had, so empty regions
-// compact to a single uniform value.
+// A solid, fluid or see-through voxel carries the sky light its faces show
+// (world/sky_light.c for real chunks, lod_gen.c for synthetic terrain); block
+// light is not propagated yet and stays 0. Air is canonical: every air voxel
+// is the same value (full sky light, biome 0), whatever the cells it replaces
+// held, so empty regions compact to a single uniform value.
 
 typedef uint32_t LodVoxel;
 
@@ -66,6 +66,12 @@ static inline unsigned LodVoxelSkyLight(LodVoxel Voxel) {
 
 static inline unsigned LodVoxelBlockLight(LodVoxel Voxel) {
   return (Voxel >> LOD_VOXEL_BLOCK_LIGHT_SHIFT) & LOD_VOXEL_LIGHT_MASK;
+}
+
+// The voxel with its sky light replaced. Never for air, which stays canonical.
+static inline LodVoxel LodVoxelWithSkyLight(LodVoxel Voxel, unsigned SkyLight) {
+  return (Voxel & ~((LodVoxel)LOD_VOXEL_LIGHT_MASK << LOD_VOXEL_SKY_SHIFT)) |
+         ((LodVoxel)(SkyLight & LOD_VOXEL_LIGHT_MASK) << LOD_VOXEL_SKY_SHIFT);
 }
 
 #endif

@@ -1,6 +1,7 @@
 #include "world/world.h"
 #include "world/chunk.h"
 #include "world/chunk_worker.h"
+#include "world/sky_light.h"
 #include "persistence/world_save.h"
 #include "core/profiler.h"
 #include "core/log.h"
@@ -676,16 +677,20 @@ void InitWorld(World *WorldVal){
   WorldVal->OnChunkCreate = (ChunkCreateCallback)0;
   WorldVal->OnBlockChange = (BlockChangeCallback)0;
   WorldVal->BlockChangeUserData = NULL;
+  WorldVal->SkyLight = SkyLightCreate();
 }
 
 void DestroyWorld(World *WorldVal) {
   for (int IdxI = 0; IdxI < WorldVal->ChunkCount; IdxI++) {
     if (WorldVal->SlotInUse[IdxI]) {
       ChunkResetStorage(&WorldVal->Chunks[IdxI], BLOCK_ID_AIR);
+      ChunkFreeSkyLight(&WorldVal->Chunks[IdxI]);
     }
   }
   DensePoolDestroy(&WorldVal->DensePool);
   RaisedTopsFree(&WorldVal->RaisedTops);
+  SkyLightDestroy(WorldVal->SkyLight);
+  WorldVal->SkyLight = (struct SkyLightEngine *)0;
 }
 
 void WorldSetChunkEvictCallback(World *WorldVal, ChunkEvictCallback Callback) {
@@ -1049,6 +1054,10 @@ static void MarkChunkDirty(World *WorldVal, Chunk *ChunkVal) {
   AddMeshCandidate(WorldVal, ChunkVal);
 }
 
+void WorldMarkChunkDirty(World *WorldVal, Chunk *ChunkVal) {
+  MarkChunkDirty(WorldVal, ChunkVal);
+}
+
 // The mesh snapshot reads all 26 surrounding chunks, not only the six sharing a
 // face: ambient occlusion reaches diagonally across chunk edges and corners,
 // and tint samples the neighbouring biome cells. Every chunk whose mesh a
@@ -1107,14 +1116,18 @@ static bool TryEvictChunk(World *WorldVal, int IdxI, bool MarkNeighbours) {
     WorldVal->OnChunkEvict(Evicted);
   }
 
+  SkyLightOnChunkEvicting(WorldVal, Evicted);
   RemoveChunkFromMap(WorldVal, OldX, OldY, OldZ);
   if (MarkNeighbours) {
     UpdateNeighborsDirtyFlag(WorldVal, OldX, OldY, OldZ);
   }
   ChunkResetStorage(Evicted, BLOCK_ID_AIR);
+  ChunkFreeSkyLight(Evicted);
 
   WorldVal->SlotInUse[IdxI] = false;
   WorldVal->FreeList[WorldVal->FreeCount++] = IdxI;
+  // Once the slot is free: the neighbours now read the position as absent.
+  SkyLightOnChunkRemoved(WorldVal);
   return true;
 }
 
@@ -1144,10 +1157,12 @@ static void FlushGenerationBatch(GenerationBatch *Batch) {
   Batch->Count = 0;
 }
 
-static bool CreateOrRecycleChunk(World *WorldVal, GenerationBatch *Batch,
-                                 int ChunkX, int ChunkY, int ChunkZ){
+// Takes a free slot for position (ChunkX, ChunkY, ChunkZ) and enters it in the
+// map, empty and not generated. NULL when the pool is exhausted.
+static Chunk *ClaimChunkSlot(World *WorldVal, int ChunkX, int ChunkY,
+                             int ChunkZ) {
   if(WorldVal->FreeCount == 0){
-    return false;
+    return (Chunk *)0;
   }
 
   int IdxI = WorldVal->FreeList[--WorldVal->FreeCount];
@@ -1158,30 +1173,45 @@ static bool CreateOrRecycleChunk(World *WorldVal, GenerationBatch *Batch,
     memset(&WorldVal->Chunks[IdxI], 0, sizeof(WorldVal->Chunks[IdxI]));
   }
   WorldVal->SlotInUse[IdxI] = true;
+  Chunk *ChunkVal = &WorldVal->Chunks[IdxI];
 
   // Eviction already returned any buffer; a fresh slot has none to return.
-  WorldVal->Chunks[IdxI].Pool = &WorldVal->DensePool;
-  WorldVal->Chunks[IdxI].Blocks = (DenseBlockBuffer *)0;
-  WorldVal->Chunks[IdxI].Packed = (PackedBlockBuffer *)0;
-  WorldVal->Chunks[IdxI].UniformBlockId = BLOCK_ID_AIR;
-  WorldVal->Chunks[IdxI].IsUniform = true;
+  ChunkVal->Pool = &WorldVal->DensePool;
+  ChunkVal->Blocks = (DenseBlockBuffer *)0;
+  ChunkVal->Packed = (PackedBlockBuffer *)0;
+  ChunkVal->UniformBlockId = BLOCK_ID_AIR;
+  ChunkVal->IsUniform = true;
+  // Eviction released any sky light array as well.
+  ChunkFreeSkyLight(ChunkVal);
 
-  WorldVal->Chunks[IdxI].ChunkX = ChunkX;
-  WorldVal->Chunks[IdxI].ChunkY = ChunkY;
-  WorldVal->Chunks[IdxI].ChunkZ = ChunkZ;
+  ChunkVal->ChunkX = ChunkX;
+  ChunkVal->ChunkY = ChunkY;
+  ChunkVal->ChunkZ = ChunkZ;
 
-  WorldVal->PendingGeneration++;
-  Batch->Chunks[Batch->Count++] = &WorldVal->Chunks[IdxI];
-  if (Batch->Count == GENERATION_ENQUEUE_BATCH) {
-    FlushGenerationBatch(Batch);
-  }
+  int OldTop = 0;
+  bool HadColumn = WorldGetLoadedColumnTop(WorldVal, ChunkX, ChunkZ, &OldTop);
   InsertChunkIntoMap(WorldVal, IdxI);
+  SkyLightOnChunkCreated(WorldVal, ChunkVal, HadColumn, OldTop);
   if(WorldVal->OnChunkCreate != (ChunkCreateCallback)0){
-    WorldVal->OnChunkCreate(&WorldVal->Chunks[IdxI]);
+    WorldVal->OnChunkCreate(ChunkVal);
   }
 
   if(IdxI >= WorldVal->ChunkCount){
     WorldVal->ChunkCount = IdxI + 1;
+  }
+  return ChunkVal;
+}
+
+static bool CreateOrRecycleChunk(World *WorldVal, GenerationBatch *Batch,
+                                 int ChunkX, int ChunkY, int ChunkZ){
+  Chunk *ChunkVal = ClaimChunkSlot(WorldVal, ChunkX, ChunkY, ChunkZ);
+  if (ChunkVal == (Chunk *)0) {
+    return false;
+  }
+  WorldVal->PendingGeneration++;
+  Batch->Chunks[Batch->Count++] = ChunkVal;
+  if (Batch->Count == GENERATION_ENQUEUE_BATCH) {
+    FlushGenerationBatch(Batch);
   }
   return true;
 }
@@ -1526,15 +1556,20 @@ void UpdateWorld(World *WorldVal, Vec3 PlayerPos, int RenderDist){
       PrepareIncrementalLoad(WorldVal, Volume, NewMasks, Missing);
   bool EvictionDeferred = false;
   bool AllCreated = false;
+  // Sky light settles once for every chunk this load evicts, so a neighbour
+  // that leaves in the same pass is never relit.
+  SkyLightBeginEvictions(WorldVal);
   if (Incremental) {
     EvictionDeferred =
         EvictLeavingChunks(WorldVal, Volume, NewMasks, Missing);
+    SkyLightEndEvictions(WorldVal);
     AllCreated = CreateMissingChunks(WorldVal, Volume, Missing);
   } else {
     static bool KeepChunk[MAX_ACTIVE_CHUNKS];
     memset(KeepChunk, 0, sizeof(KeepChunk));
     MarkUsefulChunks(WorldVal, Volume, KeepChunk);
     EvictionDeferred = EvictUnneededChunks(WorldVal, KeepChunk);
+    SkyLightEndEvictions(WorldVal);
     AllCreated =
         CreateMissingChunks(WorldVal, Volume, (const LoadLayerMask *)0);
   }
@@ -1605,6 +1640,12 @@ void SetBlockInWorld(World *WorldVal, Vec3 Pos, BlockID BlockId){
   SetBlockInChunk(ChunkVal, (Vec3){(float)LocalX, (float)LocalY, (float)LocalZ}, BlockId);
   MarkChunkDirty(WorldVal, ChunkVal);
   RaiseEditedColumn(WorldVal, ChunkVal);
+  // Read back: an edit the chunk could not store changes no light.
+  BlockID StoredId = ChunkGetLocal(ChunkVal, LocalX, LocalY, LocalZ);
+  if (StoredId != PreviousId) {
+    SkyLightOnBlockChange(WorldVal, ChunkVal, LocalX, LocalY, LocalZ, PreviousId,
+                          StoredId);
+  }
 
   // A block on a face, edge or corner of its chunk is read by the face, edge
   // and corner neighbours across it: face culling by the first, ambient
@@ -1777,8 +1818,13 @@ RaycastResult RayCastToWorld(World *WorldVal, Vec3 RayOrigin, Vec3 RayDir, float
 // Covers the same 26 chunks the mesh snapshot reads. A loaded neighbour still
 // generating would be captured as air, and its completion would then have to
 // remesh this chunk; waiting for it instead meshes each chunk once. An absent
-// neighbour lies outside the load volume and counts as air for good.
+// neighbour lies outside the load volume and counts as air for good. The same
+// holds for sky light: the chunk and every loaded neighbour must be lit, or
+// their light would still change under the snapshot.
 bool AreNeighborsGenerated(World *WorldVal, Chunk *ChunkVal) {
+  if (!ChunkVal->SkyLightReady) {
+    return false;
+  }
   for (int Dx = -1; Dx <= 1; Dx++) {
     for (int Dy = -1; Dy <= 1; Dy++) {
       for (int Dz = -1; Dz <= 1; Dz++) {
@@ -1789,7 +1835,8 @@ bool AreNeighborsGenerated(World *WorldVal, Chunk *ChunkVal) {
             GetChunkFromWorld(WorldVal, ChunkVal->ChunkX + Dx,
                               ChunkVal->ChunkY + Dy, ChunkVal->ChunkZ + Dz);
         if (Neighbor != (Chunk *)0 &&
-            (!Neighbor->IsGenerated || Neighbor->IsGenerating)) {
+            (!Neighbor->IsGenerated || Neighbor->IsGenerating ||
+             !Neighbor->SkyLightReady)) {
           return false;
         }
       }
@@ -1909,6 +1956,33 @@ static void HandleGenerationEvent(World *WorldVal, Chunk *ChunkVal) {
   // Generation left the chunk itself dirty, and it was not a candidate while
   // generating.
   AddMeshCandidate(WorldVal, ChunkVal);
+  SkyLightOnChunkGenerated(WorldVal, ChunkVal);
+}
+
+Chunk *WorldInsertChunk(World *WorldVal, int ChunkX, int ChunkY, int ChunkZ) {
+  if (GetChunkFromWorld(WorldVal, ChunkX, ChunkY, ChunkZ) != (Chunk *)0) {
+    return (Chunk *)0;
+  }
+  return ClaimChunkSlot(WorldVal, ChunkX, ChunkY, ChunkZ);
+}
+
+void WorldCommitChunk(World *WorldVal, Chunk *ChunkVal) {
+  ChunkVal->IsGenerating = false;
+  ChunkVal->TerrainJustGenerated = false;
+  ChunkVal->IsGenerated = true;
+  ChunkVal->IsDirty = true;
+  UpdateNeighborsDirtyFlag(WorldVal, ChunkVal->ChunkX, ChunkVal->ChunkY,
+                           ChunkVal->ChunkZ);
+  AddMeshCandidate(WorldVal, ChunkVal);
+  SkyLightOnChunkGenerated(WorldVal, ChunkVal);
+}
+
+bool WorldEvictChunk(World *WorldVal, int ChunkX, int ChunkY, int ChunkZ) {
+  const Chunk *ChunkVal = GetChunkFromWorld(WorldVal, ChunkX, ChunkY, ChunkZ);
+  if (ChunkVal == (const Chunk *)0) {
+    return false;
+  }
+  return TryEvictChunk(WorldVal, (int)(ChunkVal - WorldVal->Chunks), true);
 }
 
 void WorldProcessGenerationEvents(World *WorldVal) {

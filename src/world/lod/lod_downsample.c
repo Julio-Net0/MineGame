@@ -2,11 +2,14 @@
 
 #include "world/block_system.h"
 
+#include <string.h>
+
 _Static_assert(CHUNK_SIZE == LOD_SECTION_SIZE,
                "a chunk downsamples through the section path");
 
 enum {
   GROUP_MEMBERS = 8,
+  FACE_NEIGHBOURS = 6,
   // Exposure score: a face toward a lower tier above the voxel weighs twice a
   // voxel's exposed side or bottom faces, so a surface layer seen from the sky
   // outvotes the rock beside it.
@@ -94,14 +97,25 @@ LodVoxel LodCanonicalVoxel(BlockID Id, unsigned Biome) {
   return LodVoxelMake(Id, Biome);
 }
 
-// One distinct value among a group's top-tier members, with the votes of
-// every member holding it.
+// One distinct (block, biome) among a group's top-tier members, with the votes
+// of every member holding it. Light never splits a candidate: two grass
+// voxels one light level apart are still one vote against a log.
 typedef struct {
   LodVoxel Voxel;
   int Exposure;
   int Frequency;
   int MaxY;
 } GroupCandidate;
+
+// The bits a group votes on; the light bits above them are averaged instead.
+#define LOD_VOXEL_KEY_MASK 0x00FFFFFFU
+
+static LodVoxel VoxelKey(LodVoxel Voxel) { return Voxel & LOD_VOXEL_KEY_MASK; }
+
+// Rounded to nearest, halves up, in integers so every platform agrees.
+static unsigned RoundedMean(unsigned Numerator, unsigned Denominator) {
+  return (Numerator + (Denominator / 2U)) / Denominator;
+}
 
 static int TierAt(const uint8_t *Tiers, int X, int Y, int Z) {
   return Tiers[LodVoxelIndex(X, Y, Z)];
@@ -148,19 +162,60 @@ static bool CandidateBeats(const GroupCandidate *A, const GroupCandidate *B) {
   return LodVoxelBiome(A->Voxel) < LodVoxelBiome(B->Voxel);
 }
 
-static LodVoxel ReduceGroup(const LodVoxel *In, const uint8_t *Tiers, int BaseX,
-                            int BaseY, int BaseZ) {
-  int Members[GROUP_MEMBERS];
+// The sky light a winning value takes from the members holding it: their mean
+// weighted by exposure (the faces a coarse voxel shows are the lit ones), or
+// their plain mean when none is exposed inside the grid. Members that agree
+// give their light unchanged, so uniform regions stay uniform.
+static unsigned GroupLight(const LodVoxel *In, const uint8_t *Tiers,
+                           const int Members[GROUP_MEMBERS], LodVoxel Key,
+                           int BaseX, int BaseY, int BaseZ, int Tier) {
+  unsigned Count = 0;
+  unsigned Sum = 0;
+  unsigned First = 0;
+  bool Mixed = false;
+  for (int M = 0; M < GROUP_MEMBERS; M++) {
+    LodVoxel Value = In[Members[M]];
+    if (Tiers[Members[M]] != Tier || VoxelKey(Value) != Key) {
+      continue;
+    }
+    unsigned Light = LodVoxelSkyLight(Value);
+    First = (Count == 0U) ? Light : First;
+    Mixed = Mixed || Light != First;
+    Sum += Light;
+    Count++;
+  }
+  if (!Mixed) {
+    return First;
+  }
+  unsigned WeightSum = 0;
+  unsigned Weighted = 0;
+  for (int M = 0; M < GROUP_MEMBERS; M++) {
+    LodVoxel Value = In[Members[M]];
+    if (Tiers[Members[M]] != Tier || VoxelKey(Value) != Key) {
+      continue;
+    }
+    unsigned Weight = (unsigned)ExposureScore(Tiers, BaseX + (M & 1),
+                                              BaseY + ((M >> 1) & 1),
+                                              BaseZ + ((M >> 2) & 1), Tier);
+    WeightSum += Weight;
+    Weighted += Weight * LodVoxelSkyLight(Value);
+  }
+  return (WeightSum > 0U) ? RoundedMean(Weighted, WeightSum)
+                          : RoundedMean(Sum, Count);
+}
+
+// The winning (block, biome) of a 2x2x2 group with its light bits clear, or
+// LOD_VOXEL_AIR. Tier receives the winner's tier.
+static LodVoxel ReduceGroupKey(const LodVoxel *In, const uint8_t *Tiers,
+                               const int Members[GROUP_MEMBERS], int BaseX,
+                               int BaseY, int BaseZ, int *OutTier) {
   int Best = TIER_AIR;
   for (int M = 0; M < GROUP_MEMBERS; M++) {
-    int X = BaseX + (M & 1);
-    int Y = BaseY + ((M >> 1) & 1);
-    int Z = BaseZ + ((M >> 2) & 1);
-    Members[M] = LodVoxelIndex(X, Y, Z);
     if (Tiers[Members[M]] > Best) {
       Best = Tiers[Members[M]];
     }
   }
+  *OutTier = Best;
   if (Best == TIER_AIR) {
     return LOD_VOXEL_AIR;
   }
@@ -175,9 +230,9 @@ static LodVoxel ReduceGroup(const LodVoxel *In, const uint8_t *Tiers, int BaseX,
       continue;
     }
     if (!HaveSingle) {
-      Single = In[Members[M]];
+      Single = VoxelKey(In[Members[M]]);
       HaveSingle = true;
-    } else if (In[Members[M]] != Single) {
+    } else if (VoxelKey(In[Members[M]]) != Single) {
       Mixed = true;
     }
   }
@@ -194,7 +249,7 @@ static LodVoxel ReduceGroup(const LodVoxel *In, const uint8_t *Tiers, int BaseX,
     int X = BaseX + (M & 1);
     int Y = BaseY + ((M >> 1) & 1);
     int Z = BaseZ + ((M >> 2) & 1);
-    LodVoxel Value = In[Members[M]];
+    LodVoxel Value = VoxelKey(In[Members[M]]);
     int Slot = 0;
     while (Slot < Count && Candidates[Slot].Voxel != Value) {
       Slot++;
@@ -218,6 +273,29 @@ static LodVoxel ReduceGroup(const LodVoxel *In, const uint8_t *Tiers, int BaseX,
   return Candidates[Winner].Voxel;
 }
 
+static void GroupMembers(int BaseX, int BaseY, int BaseZ,
+                         int Members[GROUP_MEMBERS]) {
+  for (int M = 0; M < GROUP_MEMBERS; M++) {
+    Members[M] = LodVoxelIndex(BaseX + (M & 1), BaseY + ((M >> 1) & 1),
+                               BaseZ + ((M >> 2) & 1));
+  }
+}
+
+// The voxel rule: the winning (block, biome) with the light of the members
+// holding it.
+static LodVoxel ReduceGroup(const LodVoxel *In, const uint8_t *Tiers, int BaseX,
+                            int BaseY, int BaseZ) {
+  int Members[GROUP_MEMBERS];
+  GroupMembers(BaseX, BaseY, BaseZ, Members);
+  int Tier = TIER_AIR;
+  LodVoxel Key = ReduceGroupKey(In, Tiers, Members, BaseX, BaseY, BaseZ, &Tier);
+  if (Key == LOD_VOXEL_AIR) {
+    return LOD_VOXEL_AIR;
+  }
+  unsigned Light = GroupLight(In, Tiers, Members, Key, BaseX, BaseY, BaseZ, Tier);
+  return Key | ((LodVoxel)Light << LOD_VOXEL_SKY_SHIFT);
+}
+
 void LodDownsampleVoxels(const LodVoxel In[LOD_SECTION_VOLUME], LodPatch8 *Out) {
   uint8_t Tiers[LOD_SECTION_VOLUME];
   for (int Idx = 0; Idx < LOD_SECTION_VOLUME; Idx++) {
@@ -233,6 +311,101 @@ void LodDownsampleVoxels(const LodVoxel In[LOD_SECTION_VOLUME], LodPatch8 *Out) 
   }
 }
 
+// Per snapshot cell, OPEN_CELL_BIT when light can stand in it (any class but
+// opaque cubes: the cells the sky light engine gives an opacity below
+// SKY_LIGHT_OPACITY_OPAQUE) and then its light in the low bits; 0 for an
+// opaque cell. Resolved once per snapshot instead of once per member and face,
+// with which snapshot layers hold any light: a group whose members and their
+// face neighbours all lie in dark layers gets 0 without being looked at.
+enum { OPEN_CELL_BIT = 0x10, CELL_LIGHT_MASK = 0x0F };
+
+typedef struct {
+  uint8_t Cell[SNAPSHOT_BLOCK_SPAN][SNAPSHOT_BLOCK_SPAN][SNAPSHOT_BLOCK_SPAN];
+  bool LitLayer[SNAPSHOT_BLOCK_SPAN];
+} SnapshotLightView;
+
+// One snapshot cell of the view (snapshot coordinates).
+static void SetViewCell(SnapshotLightView *View, const ChunkSnapshot *Snap, int X,
+                        int Y, int Z, bool Open) {
+  unsigned Light = Snap->SkyLight[X][Y][Z];
+  View->Cell[X][Y][Z] = Open ? (uint8_t)(OPEN_CELL_BIT | Light) : 0U;
+  View->LitLayer[Y] = View->LitLayer[Y] || (Open && Light != 0U);
+}
+
+// The six face margins; the interior is set while its tiers are taken, and
+// the edges and corners are never read (a member's face neighbours are).
+static void ResolveViewMargins(const ChunkSnapshot *Snap, SnapshotLightView *View) {
+  enum { LAST = SNAPSHOT_BLOCK_SPAN - 1 };
+  for (int A = 1; A < LAST; A++) {
+    for (int B = 1; B < LAST; B++) {
+      const int CELLS[FACE_NEIGHBOURS][3] = {{0, A, B}, {LAST, A, B}, {A, 0, B},
+                               {A, LAST, B}, {A, B, 0}, {A, B, LAST}};
+      for (int Face = 0; Face < FACE_NEIGHBOURS; Face++) {
+        int X = CELLS[Face][0];
+        int Y = CELLS[Face][1];
+        int Z = CELLS[Face][2];
+        SetViewCell(View, Snap, X, Y, Z,
+                    LodClassifyBlock(Snap->Blocks[X][Y][Z]) != LOD_CLASS_OPAQUE);
+      }
+    }
+  }
+}
+
+// The light the faces of block (X, Y, Z) of the snapshot show: the brightest of
+// the cell itself (when light can stand in it) and its six neighbours, the
+// margins included. Exposed when any of those can hold light at all; a block
+// buried among opaque ones is not.
+static unsigned BlockSurfaceLight(const SnapshotLightView *View, int X, int Y,
+                                  int Z, bool *OutExposed) {
+  int Sx = X + 1;
+  int Sy = Y + 1;
+  int Sz = Z + 1;
+  unsigned Cells[FACE_NEIGHBOURS + 1] = {
+      View->Cell[Sx][Sy][Sz],     View->Cell[Sx - 1][Sy][Sz], View->Cell[Sx + 1][Sy][Sz],
+      View->Cell[Sx][Sy - 1][Sz], View->Cell[Sx][Sy + 1][Sz], View->Cell[Sx][Sy][Sz - 1],
+      View->Cell[Sx][Sy][Sz + 1]};
+  unsigned Any = 0;
+  unsigned Best = 0;
+  for (int Idx = 0; Idx <= FACE_NEIGHBOURS; Idx++) {
+    Any |= Cells[Idx];
+    unsigned Light = Cells[Idx] & CELL_LIGHT_MASK;
+    Best = (Light > Best) ? Light : Best;
+  }
+  *OutExposed = (Any & OPEN_CELL_BIT) != 0U;
+  return Best;
+}
+
+// Level 0 -> 1 light of the winning block of the group at (BaseX, BaseY,
+// BaseZ): the rounded mean surface light of the members holding it that are
+// exposed, 0 when all of them are buried.
+static unsigned SnapshotGroupLight(const ChunkSnapshot *Snap,
+                                   const SnapshotLightView *View, BlockID Winner,
+                                   int BaseX, int BaseY, int BaseZ) {
+  // Snapshot layers BaseY .. BaseY + 3 hold the members (+1, +2) and the cells
+  // above and below them.
+  if (!View->LitLayer[BaseY] && !View->LitLayer[BaseY + 1] &&
+      !View->LitLayer[BaseY + 2] && !View->LitLayer[BaseY + 3]) {
+    return 0U;
+  }
+  unsigned Sum = 0;
+  unsigned Count = 0;
+  for (int M = 0; M < GROUP_MEMBERS; M++) {
+    int X = BaseX + (M & 1);
+    int Y = BaseY + ((M >> 1) & 1);
+    int Z = BaseZ + ((M >> 2) & 1);
+    if (Snap->Blocks[X + 1][Y + 1][Z + 1] != Winner) {
+      continue;
+    }
+    bool Exposed = false;
+    unsigned Light = BlockSurfaceLight(View, X, Y, Z, &Exposed);
+    if (Exposed) {
+      Sum += Light;
+      Count++;
+    }
+  }
+  return (Count > 0U) ? RoundedMean(Sum, Count) : 0U;
+}
+
 // The rule run on raw block ids instead of voxels. Every 2x2x2 group lies in
 // one 4^3 biome cell, so the members that can win share a biome and comparing
 // ids ranks them exactly as comparing their voxels would; an id is below 2^16,
@@ -242,6 +415,8 @@ void LodDownsampleSnapshot(const ChunkSnapshot *Snap, LodPatch8 *Out) {
   _Static_assert(BIOME_CELL_SIZE == 2 * 2, "a 2x2x2 group must fit a biome cell");
   LodVoxel Ids[LOD_SECTION_VOLUME];
   uint8_t Tiers[LOD_SECTION_VOLUME];
+  SnapshotLightView View;
+  memset(&View, 0, sizeof(View));
   for (int X = 0; X < CHUNK_SIZE; X++) {
     for (int Y = 0; Y < CHUNK_SIZE; Y++) {
       for (int Z = 0; Z < CHUNK_SIZE; Z++) {
@@ -249,19 +424,29 @@ void LodDownsampleSnapshot(const ChunkSnapshot *Snap, LodPatch8 *Out) {
         int Idx = LodVoxelIndex(X, Y, Z);
         Ids[Idx] = Id;
         Tiers[Idx] = TierOfBlock(Id);
+        SetViewCell(&View, Snap, X + 1, Y + 1, Z + 1,
+                    LodClassifyBlock(Id) != LOD_CLASS_OPAQUE);
       }
     }
   }
+  ResolveViewMargins(Snap, &View);
   for (int X = 0; X < LOD_PATCH_SIZE; X++) {
     for (int Y = 0; Y < LOD_PATCH_SIZE; Y++) {
       for (int Z = 0; Z < LOD_PATCH_SIZE; Z++) {
-        LodVoxel Winner = ReduceGroup(Ids, Tiers, X * 2, Y * 2, Z * 2);
+        int Members[GROUP_MEMBERS];
+        GroupMembers(X * 2, Y * 2, Z * 2, Members);
+        int Tier = TIER_AIR;
+        LodVoxel Winner =
+            ReduceGroupKey(Ids, Tiers, Members, X * 2, Y * 2, Z * 2, &Tier);
         LodVoxel Value = LOD_VOXEL_AIR;
         if (Winner != LOD_VOXEL_AIR) {
           // The chunk's own biome cells sit one in from the snapshot origin
           // on X and Z, exactly where SnapshotLocalBiome reads them.
           unsigned Biome = Snap->BiomeCells[(X / 2) + 1][Y / 2][(Z / 2) + 1];
-          Value = LodVoxelMake((BlockID)Winner, Biome);
+          unsigned Light = SnapshotGroupLight(Snap, &View, (BlockID)Winner,
+                                              X * 2, Y * 2, Z * 2);
+          Value = LodVoxelPack((BlockID)Winner, Biome, Light,
+                               LOD_VOXEL_DEFAULT_BLOCK_LIGHT);
         }
         Out->Voxels[LodPatchIndex(X, Y, Z)] = Value;
       }
@@ -276,7 +461,8 @@ void LodPatchFill(LodPatch8 *Out, LodVoxel Value) {
 }
 
 // Every 2x2x2 group lies inside one biome cell and holds one value, so the
-// rule returns that value: the cell's canonical voxel.
+// rule returns that value: the cell's canonical voxel, dark, since the only
+// solid chunks that come here are sealed rock with nothing lit around them.
 void LodDownsampleUniformChunk(
     BlockID Id,
     const unsigned char BiomeMap[BIOME_CELLS_PER_CHUNK][BIOME_CELLS_PER_CHUNK]
@@ -293,7 +479,8 @@ void LodDownsampleUniformChunk(
         unsigned Biome = BiomeMap[X / PATCH_PER_BIOME_CELL]
                                  [Y / PATCH_PER_BIOME_CELL]
                                  [Z / PATCH_PER_BIOME_CELL];
-        Out->Voxels[LodPatchIndex(X, Y, Z)] = LodVoxelMake(Id, Biome);
+        Out->Voxels[LodPatchIndex(X, Y, Z)] =
+            LodVoxelPack(Id, Biome, 0, LOD_VOXEL_DEFAULT_BLOCK_LIGHT);
       }
     }
   }

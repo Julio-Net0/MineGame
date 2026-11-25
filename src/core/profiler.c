@@ -17,7 +17,7 @@ static const char *const SCOPE_NAMES[PROFILE_SCOPE_COUNT] = {
     "Worker gen",  "Gen column", "Gen terrain", "Gen features", "Mesh vis",
     "Occlusion",   "Chunk submit", "Chunk events", "Mesh queue", "Script wait",
     "Col bounds",  "Cull sweep", "LOD ingest", "LOD sample", "LOD draw",
-    "LOD mesh",   "LOD gen",    "LOD mesh job"};
+    "LOD mesh",   "LOD gen",    "LOD mesh job", "Sky light"};
 
 // Kept beside the names so the two cannot drift: a scope that changes threads
 // has to be updated here, and the overlay and any analysis read it rather than
@@ -50,7 +50,8 @@ static const bool SCOPE_IS_WORKER_SIDE[PROFILE_SCOPE_COUNT] = {
     false, /* LOD draw     */
     false, /* LOD mesh     */
     true,  /* LOD gen      */
-    true   /* LOD mesh job */
+    true,  /* LOD mesh job */
+    false  /* Sky light    */
 };
 
 // Every scope is CPU-bound except Present, whose wall time is waiting on the
@@ -91,7 +92,9 @@ static const bool SCOPE_IS_CPU_BOUND[PROFILE_SCOPE_COUNT] = {
     false, /* LOD draw     */
     false, /* LOD mesh     */
     true,  /* LOD gen      */
-    true   /* LOD mesh job */
+    true,  /* LOD mesh job */
+    // Nested inside Chunk events, World update or Player.
+    false  /* Sky light    */
 };
 
 static const bool SCOPE_IS_NESTED[PROFILE_SCOPE_COUNT] = {
@@ -122,7 +125,8 @@ static const bool SCOPE_IS_NESTED[PROFILE_SCOPE_COUNT] = {
     true,  /* LOD draw     */
     true,  /* LOD mesh     */
     false, /* LOD gen      */
-    false  /* LOD mesh job */
+    false, /* LOD mesh job */
+    true   /* Sky light    */
 };
 
 bool IsProfileScopeWorkerSide(ProfileScope Scope) {

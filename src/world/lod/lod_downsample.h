@@ -9,10 +9,16 @@
 // group. The same rule turns a chunk into its level-1 patch and a level-L
 // section into its share of the level-(L+1) section above it.
 //
-// The rule reads nothing but the 16^3 input, never a neighbouring chunk or
-// section, so a patch is a pure function of its own source and the result of
-// ingesting many chunks does not depend on their order. Thread-safe once
-// LodDownsampleInit has run.
+// The rule reads nothing but the 16^3 input (for a chunk, its snapshot: the
+// light its border blocks show comes from the one-block margin), never a
+// neighbouring section, so a patch is a pure function of its own source and
+// the result of ingesting many chunks does not depend on their order.
+// Thread-safe once LodDownsampleInit and SkyLightInit have run.
+//
+// The 2x2x2 vote ranks (block, biome) values; sky light never splits a vote.
+// The winner takes the light of the members holding it: at level 0 -> 1 the
+// mean light the exposed ones show (the brightest of the cell and its six
+// neighbours), above that the exposure-weighted mean of their voxels' light.
 
 // Visibility classes. The rule ranks them in tiers: solid cubes (OPAQUE and
 // LEAVES) over WATER over AIR, and a group with any voxel of a higher tier is
@@ -52,7 +58,7 @@ LodClass LodClassifyBlock(BlockID Id);
 // The voxel a block becomes: air-class blocks collapse to LOD_VOXEL_AIR.
 LodVoxel LodCanonicalVoxel(BlockID Id, unsigned Biome);
 
-// Level 0 -> 1: the snapshot's own 16^3 cells, margins ignored.
+// Level 0 -> 1: the snapshot's own 16^3 cells; the margins only for light.
 void LodDownsampleSnapshot(const ChunkSnapshot *Snap, LodPatch8 *Out);
 
 // Level 0 -> 1 for a chunk held as one block id (all air, or uniform rock

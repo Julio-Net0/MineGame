@@ -35,7 +35,17 @@ enum {
   // coarser levels turn top voxels to leaves instead.
   CANOPY_STAMP_MAX_LEVEL = 3,
   // Canopy voxels a column can hold above its top voxel.
-  CANOPY_MASK_BITS = 64
+  CANOPY_MASK_BITS = 64,
+  // Synthetic sky light, the field the sky light engine gives the same
+  // terrain as the real downsample reads it (the light a voxel's faces show):
+  // open land and sea surface full, water dimming by two per block of depth,
+  // a stamped canopy by two per leaf voxel above down to a floor, a tinted
+  // canopy top slightly shaded, buried rock dark.
+  SYNTHETIC_LIGHT_FULL = 15,
+  SYNTHETIC_WATER_DIM = 2,
+  SYNTHETIC_LEAF_DIM = 2,
+  SYNTHETIC_CANOPY_FLOOR = 5,
+  SYNTHETIC_FOLIAGE_TOP = 14
 };
 
 // Salt of the per-voxel canopy rolls of the tinted levels, independent of the
@@ -549,6 +559,41 @@ static BlockID FillerAt(LodGenScratch *S, int CentreX, int Y, int CentreZ,
   return (Row != 0) ? Row : FillerBlockAt(&S->Filler, CentreX, Y, CentreZ);
 }
 
+// Light at DepthBlocks below the sea surface block (0 or less: at or above it).
+static unsigned DepthLight(int DepthBlocks) {
+  int Light = SYNTHETIC_LIGHT_FULL - (SYNTHETIC_WATER_DIM * MaxInt(DepthBlocks, 0));
+  return (unsigned)MaxInt(Light, 0);
+}
+
+// Light under LeavesAbove synthetic leaf voxels.
+static unsigned CanopyShade(int LeavesAbove) {
+  return (unsigned)MaxInt(SYNTHETIC_LIGHT_FULL - (SYNTHETIC_LEAF_DIM * LeavesAbove),
+                          SYNTHETIC_CANOPY_FLOOR);
+}
+
+// Canopy voxels of the mask above bit Bit.
+static int LeavesAbove(uint64_t Mask, int Bit) {
+  if (Bit + 1 >= CANOPY_MASK_BITS) {
+    return 0;
+  }
+  return __builtin_popcountll(Mask >> (unsigned)(Bit + 1));
+}
+
+// Light the faces of an exposed solid voxel show: the water in front of it
+// below the sea, the canopy over the top voxel, open sky otherwise.
+static unsigned SolidLight(const ColumnInfo *Info, const ColumnTop *Column,
+                           int Voxel, int Step) {
+  if (Voxel == Column->TopVoxel) {
+    if (Column->Top < SEA_LEVEL) {
+      return DepthLight(SEA_LEVEL - Column->Top);
+    }
+    return (Info->CanopyMask != 0U)
+               ? CanopyShade(__builtin_popcountll(Info->CanopyMask))
+               : (unsigned)SYNTHETIC_LIGHT_FULL;
+  }
+  return DepthLight(SEA_LEVEL - ((Voxel * Step) + Step - 1));
+}
+
 static LodVoxel FluidVoxel(const ColumnInfo *Info, bool SeaSurface) {
   BlockID Id = (Info->Frozen && SeaSurface)
                    ? TerrainIceBlockId()
@@ -611,22 +656,30 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
         int Voxel = BaseVoxel + Row;
         LodVoxel Value = LOD_VOXEL_AIR;
         bool Shown = false;
+        unsigned Light = 0;
         if (Voxel > Column->TopVoxel) {
           int Bit = Voxel - Column->TopVoxel - 1;
           if (Voxel <= SeaVoxel) {
             Value = FluidVoxel(Info, Voxel == SeaVoxel);
             Shown = true;
+            Light = DepthLight(SEA_LEVEL - ((Voxel * Step) + (Step / 2)));
           } else if (Bit < CANOPY_MASK_BITS &&
                      ((Info->CanopyMask >> (unsigned)Bit) & 1U) != 0U) {
             Value = Info->CanopyLeaf;
             Shown = true;
+            Light = CanopyShade(LeavesAbove(Info->CanopyMask, Bit));
           }
         } else if (Voxel == Column->TopVoxel && Info->CanopyTop) {
           Value = Info->CanopyLeaf;
           Shown = true;
+          Light = SYNTHETIC_FOLIAGE_TOP;
         } else {
           Value = SolidVoxel(S, Info, Column, Row, Voxel, Step);
           Shown = Voxel == Column->TopVoxel || Voxel > Info->SideExposedAbove;
+          Light = Shown ? SolidLight(Info, Column, Voxel, Step) : 0U;
+        }
+        if (Value != LOD_VOXEL_AIR) {
+          Value = LodVoxelWithSkyLight(Value, Light);
         }
         S->Voxels[LodVoxelIndex(I, Row, K)] = Value;
         if (Value != LOD_VOXEL_AIR) {

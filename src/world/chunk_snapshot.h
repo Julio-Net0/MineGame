@@ -55,6 +55,12 @@ typedef struct {
   // be resolved at capture time.
   unsigned char BiomeCellPresent[SNAPSHOT_BIOME_SPAN_XZ][SNAPSHOT_BIOME_SPAN_Y]
                                 [SNAPSHOT_BIOME_SPAN_XZ];
+
+  // Sky light, indexed like Blocks: GetSkyLightFromWorld's reading of every
+  // cell, so an absent neighbour the load left out as rock holds 0 and any
+  // other unloaded or unlit one the full 15.
+  uint8_t SkyLight[SNAPSHOT_BLOCK_SPAN][SNAPSHOT_BLOCK_SPAN]
+                  [SNAPSHOT_BLOCK_SPAN];
 } ChunkSnapshot;
 
 // Main thread only.
@@ -64,6 +70,11 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
 // Block at chunk-local coordinates, which may be -1 through CHUNK_SIZE.
 BlockID SnapshotBlockAt(const ChunkSnapshot *Snap, int LocalX, int LocalY,
                         int LocalZ);
+
+// Sky light at chunk-local coordinates, which may be -1 through CHUNK_SIZE;
+// the full 15 outside that span.
+unsigned SnapshotSkyLightAt(const ChunkSnapshot *Snap, int LocalX, int LocalY,
+                            int LocalZ);
 
 // Biome id of a chunk-local cell, clamped like GetChunkBiomeAtLocal.
 unsigned char SnapshotLocalBiome(const ChunkSnapshot *Snap, int LocalX,

@@ -51,7 +51,13 @@ enum {
   // Levels the generator stamps tree by tree; beyond, it tints top voxels.
   CANOPY_STAMPED_LEVELS = 3,
   // Levels whose whole column over a deep ocean holds no land.
-  OPEN_SEA_LEVELS = 2
+  OPEN_SEA_LEVELS = 2,
+  // Synthetic light: full, the floor a canopy shades down to, the tinted
+  // canopy top of the coarse levels, and how deep water reads as dark.
+  LIGHT_FULL = 15,
+  CANOPY_SHADE_FLOOR = 5,
+  TINTED_TOP_LIGHT = 14,
+  DARK_WATER_BLOCKS = 8
 };
 
 #define FNV_OFFSET 0xCBF29CE484222325ULL
@@ -750,6 +756,149 @@ static bool TestSyntheticCanopies(LodGenScratch *Scratch, Collected *Work,
   return true;
 }
 
+// --- synthetic light ----------------------------------------------------------
+
+typedef struct {
+  int OpenTops;
+  int ShadedTops;
+  int CanopyTops;
+  int TintedTops;
+  int BuriedChecked;
+  int WaterChecked;
+  int Bad;
+} LightCount;
+
+static void CountBad(LightCount *Out, bool Condition, const char *What, int Level,
+                     int I, int Voxel, int K, LodVoxel Value) {
+  if (Condition) {
+    return;
+  }
+  if (Out->Bad < 4) {
+    LogError("LOD_TEST: L%d column (%d, %d) voxel %d: %s (block %u, light %u)", Level,
+             I, K, Voxel, What, (unsigned)LodVoxelBlock(Value), LodVoxelSkyLight(Value));
+  }
+  Out->Bad++;
+}
+
+// Class for the light checks: sea ice is see-through and solid like leaves,
+// but it is the sea's surface and lit as water.
+static LodClass LightClass(LodVoxel Voxel) {
+  if (LodVoxelBlock(Voxel) == TerrainIceBlockId()) {
+    return LOD_CLASS_WATER;
+  }
+  return VoxelClass(Voxel);
+}
+
+// Highest voxel of the column of a class; INT_MIN when none.
+static int HighestOfClass(const Collected *In, int I, int K, LodClass Class) {
+  if (In->Count == 0) {
+    return INT_MIN;
+  }
+  int Low = In->Y[0] * LOD_SECTION_SIZE;
+  int High = (In->Y[In->Count - 1] * LOD_SECTION_SIZE) + LOD_SECTION_SIZE - 1;
+  for (int Y = High; Y >= Low; Y--) {
+    LodVoxel Voxel = LOD_VOXEL_AIR;
+    (void)CollectedVoxel(In, I, Y, K, &Voxel);
+    if (LightClass(Voxel) == Class) {
+      return Y;
+    }
+  }
+  return INT_MIN;
+}
+
+// The light the generator gives: canonical air, the top leaf 15 (the tinted
+// top of levels 4+ 14), ground under a canopy shaded but not below the floor,
+// open ground above the sea 15, water from 15 at the surface dimming to dark
+// eight blocks down, and rock buried below its neighbours' tops 0.
+static void CheckColumnLight(const Collected *In, int Level, LightCount *Out) {
+  int Step = 1 << Level;
+  int Low = In->Y[0] * LOD_SECTION_SIZE;
+  int High = (In->Y[In->Count - 1] * LOD_SECTION_SIZE) + LOD_SECTION_SIZE - 1;
+  for (int I = 1; I < LOD_SECTION_SIZE - 1; I++) {
+    for (int K = 1; K < LOD_SECTION_SIZE - 1; K++) {
+      int Ground = HighestOfClass(In, I, K, LOD_CLASS_OPAQUE);
+      int Leaf = HighestOfClass(In, I, K, LOD_CLASS_LEAVES);
+      int Lowest = Ground;
+      static const int SIDES[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+      for (int Side = 0; Side < 4; Side++) {
+        int Other = HighestOfClass(In, I + SIDES[Side][0], K + SIDES[Side][1],
+                                   LOD_CLASS_OPAQUE);
+        Lowest = (Other < Lowest) ? Other : Lowest;
+      }
+      for (int Y = Low; Y <= High; Y++) {
+        LodVoxel Voxel = LOD_VOXEL_AIR;
+        (void)CollectedVoxel(In, I, Y, K, &Voxel);
+        LodClass Class = LightClass(Voxel);
+        unsigned Light = LodVoxelSkyLight(Voxel);
+        if (Class == LOD_CLASS_AIR) {
+          CountBad(Out, Voxel == LOD_VOXEL_AIR, "air not canonical", Level, I, Y, K, Voxel);
+        } else if (Class == LOD_CLASS_WATER) {
+          int Depth = SEA_LEVEL - ((Y * Step) + (Step / 2));
+          Out->WaterChecked++;
+          CountBad(Out, (Depth > 0 || Light == LIGHT_FULL) &&
+                            (Depth < DARK_WATER_BLOCKS || Light == 0U),
+                   "water light off its depth", Level, I, Y, K, Voxel);
+        } else if (Class == LOD_CLASS_OPAQUE && Y == Ground && Ground > Leaf &&
+                   Ground * Step >= SEA_LEVEL) {
+          Out->OpenTops++;
+          CountBad(Out, Light == LIGHT_FULL, "open ground not 15", Level, I, Y, K, Voxel);
+        } else if (Class == LOD_CLASS_OPAQUE && Y == Ground && Leaf > Ground &&
+                   Level <= 3) {
+          Out->ShadedTops++;
+          CountBad(Out, Light < LIGHT_FULL && Light >= CANOPY_SHADE_FLOOR,
+                   "ground under a canopy not shaded", Level, I, Y, K, Voxel);
+        } else if (Class == LOD_CLASS_OPAQUE && Y < Ground && Y <= Lowest) {
+          Out->BuriedChecked++;
+          CountBad(Out, Light == 0U, "buried rock not dark", Level, I, Y, K, Voxel);
+        } else if (Class == LOD_CLASS_LEAVES && Y == Leaf && Leaf > Ground) {
+          bool Tinted = Level > 3;
+          Out->CanopyTops += Tinted ? 0 : 1;
+          Out->TintedTops += Tinted ? 1 : 0;
+          CountBad(Out, Light == (Tinted ? (unsigned)TINTED_TOP_LIGHT : (unsigned)LIGHT_FULL),
+                   "canopy top light", Level, I, Y, K, Voxel);
+        }
+      }
+    }
+  }
+}
+
+static bool TestSyntheticLight(LodGenScratch *Scratch, Collected *Work,
+                               const SpawnPoint *Spawn, uint64_t Seed) {
+  int ForestX = 0;
+  int ForestZ = 0;
+  int SeaX = 0;
+  int SeaZ = 0;
+  if (!Check(FindBiomeInterior("Taiga", Spawn, Seed, &ForestX, &ForestZ) &&
+                 FindBiomeInterior("Deep Ocean", Spawn, Seed, &SeaX, &SeaZ),
+             "a taiga and a deep ocean near spawn")) {
+    return false;
+  }
+  LightCount Count = {0};
+  for (int Level = 1; Level <= LOD_MAX_LEVEL; Level++) {
+    int Sites[3][2] = {{ForestX, ForestZ}, {SeaX, SeaZ}, {Spawn->X, Spawn->Z}};
+    for (int Site = 0; Site < 3; Site++) {
+      Generate(Scratch, Work, Level, LodFloorShift(Sites[Site][0], 4 + Level),
+               LodFloorShift(Sites[Site][1], 4 + Level), Seed);
+      if (Work->Count > 0) {
+        CheckColumnLight(Work, Level, &Count);
+      }
+    }
+  }
+  bool Passed = Check(Count.Bad == 0, "synthetic light follows the terrain") &&
+                Check(Count.OpenTops > 0 && Count.ShadedTops > 0 && Count.CanopyTops > 0 &&
+                          Count.TintedTops > 0 && Count.BuriedChecked > 0 &&
+                          Count.WaterChecked > 0,
+                      "every synthetic light case was seen");
+  if (Passed) {
+    LogInfo("LOD_TEST: ok synthetic light: %d open tops 15, %d shaded under canopies "
+            "(5..14), %d canopy tops 15, %d tinted tops 14, %d water voxels by depth, "
+            "%d buried voxels 0",
+            Count.OpenTops, Count.ShadedTops, Count.CanopyTops, Count.TintedTops,
+            Count.WaterChecked, Count.BuriedChecked);
+  }
+  return Passed;
+}
+
 // --- precedence ---------------------------------------------------------------
 
 static bool EncodeFilled(LodSection *Out, LodVoxel Value, LodVoxel *Grid) {
@@ -886,6 +1035,7 @@ bool RunLodGenSelfTest(void) {
                 TestHierarchy(Scratch, &Work, Children, &Spawn, Seed) &&
                 TestSyntheticPrecedence(&Spawn, Seed) &&
                 TestSyntheticCanopies(Scratch, &Work, &Spawn, Seed) &&
+                TestSyntheticLight(Scratch, &Work, &Spawn, Seed) &&
                 TestAgreement(Scratch, &Work, &Spawn, Seed);
   free(Work.Voxels);
   for (int Idx = 0; Idx < 4; Idx++) {

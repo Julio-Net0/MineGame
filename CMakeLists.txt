@@ -83,6 +83,7 @@ set(MINEGAME_SIM_SOURCES
   src/world/chunk.c
   src/world/chunk_worker.c
   src/world/chunk_snapshot.c
+  src/world/sky_light.c
   src/world/dense_pool.c
   src/world/block_system.c
   src/world/biome.c
@@ -125,6 +126,7 @@ add_executable(${PROJECT_NAME}
   src/main.c
   src/automation/script.c
   src/automation/worldgen_preview.c
+  src/automation/skylight_map.c
   ${MINEGAME_SIM_SOURCES}
   src/input/input.c
   src/input/glfw_input.c
@@ -164,6 +166,7 @@ add_executable(MineGameServer
   src/server/lod_selftest.c
   src/server/lod_gen_selftest.c
   src/server/lod_cache_selftest.c
+  src/server/light_selftest.c
   ${MINEGAME_SIM_SOURCES}
 )
 

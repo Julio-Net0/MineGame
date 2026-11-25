@@ -1,4 +1,5 @@
 #include "automation/script.h"
+#include "automation/skylight_map.h"
 #include "automation/worldgen_preview.h"
 
 #include "core/fileio.h"
@@ -20,6 +21,7 @@
 #include "persistence/world_save.h"
 #include "world/block_system.h"
 #include "world/chunk.h"
+#include "world/sky_light.h"
 #include "world/surface.h"
 #include "world/lod/lod_fill.h"
 #include "world/lod/lod_persist.h"
@@ -117,6 +119,7 @@ typedef enum {
   SCRIPT_OP_INVENTORY,
   SCRIPT_OP_WORLDGEN_PREVIEW,
   SCRIPT_OP_WORLDGEN_BIOME_MAP,
+  SCRIPT_OP_SKYLIGHT_MAP,
   SCRIPT_OP_QUIT
 } ScriptOpKind;
 
@@ -839,6 +842,21 @@ static bool ParseStatement(char *Statement, int LineNumber) {
     return ParseWorldgenBiomeMap(Tokens, TokenCount, LineNumber, LineText);
   }
 
+  // "skylight_map <name> [radius]": sky light heatmaps around the player.
+  if (CompareString(Tokens[0], "skylight_map") == 0) {
+    enum { DEFAULT_SKYLIGHT_MAP_RADIUS = 64 };
+    int Radius = DEFAULT_SKYLIGHT_MAP_RADIUS;
+    if ((TokenCount != 2 && TokenCount != 3) || !IsSafeOutputName(Tokens[1]) ||
+        (TokenCount == 3 && !ParsePositiveInt(Tokens[2], &Radius))) {
+      ParseError(LineNumber, "expected \"skylight_map <name> [radius]\"");
+      return false;
+    }
+    return AppendStatement((ScriptStatement){.Kind = SCRIPT_OP_SKYLIGHT_MAP,
+                                             .Line = LineNumber,
+                                             .Count = Radius},
+                           Tokens[1], LineText);
+  }
+
   bool IsScreenshot = CompareString(Tokens[0], "screenshot") == 0;
   bool IsLodCheck = CompareString(Tokens[0], "lod_mesh_check") == 0;
   if (IsScreenshot || IsLodCheck || CompareString(Tokens[0], "state") == 0) {
@@ -1523,6 +1541,29 @@ static void ScriptAddChunksJson(cJSON *Root, const ScriptContext *Ctx) {
   cJSON_AddNumberToObject(Node, "packedPoolCapacity", Pool.PackedCapacity);
   cJSON_AddNumberToObject(Node, "packedPoolSlabs", Pool.PackedSlabs);
 
+  SkyLightStats Light;
+  SkyLightGetStats(Ctx->WorldVal, &Light);
+  cJSON *LightNode = cJSON_CreateObject();
+  if (LightNode != (cJSON *)0) {
+    cJSON_AddNumberToObject(LightNode, "generated", Light.GeneratedChunks);
+    cJSON_AddNumberToObject(LightNode, "ready", Light.ReadyChunks);
+    cJSON_AddNumberToObject(LightNode, "arrays", Light.ArrayChunks);
+    cJSON_AddNumberToObject(LightNode, "heapBytes", (double)Light.HeapBytes);
+    cJSON_AddNumberToObject(LightNode, "chunksLit", (double)Light.ChunksLit);
+    cJSON_AddNumberToObject(LightNode, "msLit", Light.SecondsLit * SCRIPT_MS_PER_SECOND);
+    cJSON_AddNumberToObject(LightNode, "blockChanges", (double)Light.BlockChanges);
+    cJSON_AddNumberToObject(LightNode, "msEdits", Light.SecondsEdits * SCRIPT_MS_PER_SECOND);
+    cJSON_AddNumberToObject(LightNode, "evictions", (double)Light.Evictions);
+    cJSON_AddNumberToObject(LightNode, "msEvictions",
+                            Light.SecondsEvictions * SCRIPT_MS_PER_SECOND);
+    cJSON_AddNumberToObject(LightNode, "msCreations",
+                            Light.SecondsCreations * SCRIPT_MS_PER_SECOND);
+    cJSON_AddNumberToObject(LightNode, "cellsRaised", (double)Light.CellsRaised);
+    cJSON_AddNumberToObject(LightNode, "cellsCleared", (double)Light.CellsCleared);
+    cJSON_AddBoolToObject(LightNode, "failed", Light.Failed);
+    cJSON_AddItemToObject(Node, "skyLight", LightNode);
+  }
+
   RenderCullStats Cull = {0};
   GetLastCullStats(&Cull);
   cJSON_AddBoolToObject(Node, "occlusion", Cull.OcclusionEnabled);
@@ -2151,6 +2192,19 @@ void ScriptStep(ChatState *Chat, GameCamera *Camera, Player *PlayerVal,
       }
       ScriptLog("      | wrote %s_biomes.png and %s_biomes.json", Step->Name,
                 Step->Name);
+      break;
+    }
+    case SCRIPT_OP_SKYLIGHT_MAP: {
+      char Reason[SKYLIGHT_MAP_ERROR_CHARS];
+      Vec3 Feet = PlayerVal->Position;
+      if (!SkyLightMapWrite(WorldVal, State->OutDir, Step->Name, (int)floorf(Feet.x),
+                            (int)floorf(Feet.y), (int)floorf(Feet.z), Step->Count,
+                            Reason, (int)sizeof(Reason))) {
+        ScriptFail(Step->Line, Reason);
+        return;
+      }
+      ScriptLog("      | wrote %s_top.png, %s_section_x.png and %s_section_z.png",
+                Step->Name, Step->Name, Step->Name);
       break;
     }
     case SCRIPT_OP_SCREENSHOT:

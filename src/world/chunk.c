@@ -915,6 +915,7 @@ Chunk *ChunkCreateStandalone(void) {
     return (Chunk *)0;
   }
   ChunkAttachBuffer(ChunkVal, Buffer);
+  ChunkFreeSkyLight(ChunkVal);
   return ChunkVal;
 }
 
@@ -922,8 +923,66 @@ void ChunkFreeStandalone(Chunk *ChunkVal) {
   if (ChunkVal == (Chunk *)0) {
     return;
   }
+  ChunkFreeSkyLight(ChunkVal);
   free(ChunkVal->Blocks);
   free(ChunkVal);
+}
+
+// The byte two cells of one value pack into.
+static uint8_t SkyLightPair(unsigned Value) {
+  unsigned Nibble = Value & CHUNK_SKY_LIGHT_MASK;
+  return (uint8_t)(Nibble | (Nibble << CHUNK_SKY_LIGHT_BITS));
+}
+
+uint8_t *ChunkEnsureSkyLight(Chunk *ChunkVal) {
+  if (ChunkVal->SkyLight != (uint8_t *)0) {
+    return ChunkVal->SkyLight;
+  }
+  uint8_t *Light = (uint8_t *)malloc(CHUNK_SKY_LIGHT_BYTES);
+  if (Light == (uint8_t *)0) {
+    LogError("CHUNK: no memory for the sky light of (%d, %d, %d)",
+             ChunkVal->ChunkX, ChunkVal->ChunkY, ChunkVal->ChunkZ);
+    return (uint8_t *)0;
+  }
+  memset(Light, SkyLightPair(ChunkVal->UniformSkyLight), CHUNK_SKY_LIGHT_BYTES);
+  ChunkVal->SkyLight = Light;
+  return Light;
+}
+
+void ChunkFillSkyLight(Chunk *ChunkVal, unsigned Value) {
+  free(ChunkVal->SkyLight);
+  ChunkVal->SkyLight = (uint8_t *)0;
+  ChunkVal->UniformSkyLight = (uint8_t)(Value & CHUNK_SKY_LIGHT_MASK);
+}
+
+// Compared a machine word at a time: the 2 KB array is 256 words.
+bool ChunkCompactSkyLight(Chunk *ChunkVal) {
+  const uint8_t *Light = ChunkVal->SkyLight;
+  if (Light == (const uint8_t *)0) {
+    return true;
+  }
+  uint8_t Pair = Light[0];
+  if ((Pair >> CHUNK_SKY_LIGHT_BITS) != (Pair & CHUNK_SKY_LIGHT_MASK)) {
+    return false;
+  }
+  uint64_t Pattern = 0;
+  memset(&Pattern, Pair, sizeof(Pattern));
+  for (size_t Offset = 0; Offset < CHUNK_SKY_LIGHT_BYTES;
+       Offset += sizeof(Pattern)) {
+    uint64_t Word = 0;
+    memcpy(&Word, Light + Offset, sizeof(Word));
+    if (Word != Pattern) {
+      return false;
+    }
+  }
+  ChunkFillSkyLight(ChunkVal, Pair & CHUNK_SKY_LIGHT_MASK);
+  return true;
+}
+
+void ChunkFreeSkyLight(Chunk *ChunkVal) {
+  ChunkFillSkyLight(ChunkVal, CHUNK_SKY_LIGHT_MAX);
+  ChunkVal->SkyLightReady = false;
+  ChunkVal->SkyLightSkyFaces = 0;
 }
 
 void ChunkResetStorage(Chunk *ChunkVal, BlockID BlockId) {

@@ -35,7 +35,9 @@ enum {
   //    votes by summed exposure, so trees no longer collapse into log blocks.
   // 5: synthetic generation (lod_gen.c) grows forest canopies, so cached
   //    regions holding bare synthetic horizons are stale.
-  LOD_CACHE_FORMAT_VERSION = 5,
+  // 6: voxels carry real sky light (the 4-bit field was always 15), from the
+  //    sky light engine and from synthetic generation alike.
+  LOD_CACHE_FORMAT_VERSION = 6,
   LOD_CACHE_REGION_SHIFT = 3,
   LOD_CACHE_REGION_COLUMNS = 1 << LOD_CACHE_REGION_SHIFT,
   // Sections one column may hold: the world's height range spans 36 level-1
