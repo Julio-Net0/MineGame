@@ -305,6 +305,45 @@ static bool ReserveOne(LodStore *Store) {
   return Rehash(Store, Grow ? Store->Capacity * 2 : Store->Capacity);
 }
 
+static int SectionOctant(int X, int Y, int Z) {
+  int Ox = X - (LodFloorShift(X, 1) * 2);
+  int Oy = Y - (LodFloorShift(Y, 1) * 2);
+  int Oz = Z - (LodFloorShift(Z, 1) * 2);
+  return Ox | (Oy << 1) | (Oz << 2);
+}
+
+static void LinkSectionHierarchy(LodStore *Store, LodSection *Section, int Level,
+                                 int X, int Y, int Z) {
+  if (Level < LOD_MAX_LEVEL) {
+    int ParentSlot = FindSlot(Store, Level + 1, LodFloorShift(X, 1),
+                              LodFloorShift(Y, 1), LodFloorShift(Z, 1));
+    if (ParentSlot >= 0) {
+      Store->Slots[ParentSlot].Section->Children[SectionOctant(X, Y, Z)] = Section;
+    }
+  }
+  if (Level > 1) {
+    for (int Octant = 0; Octant < LOD_SECTION_CHILDREN; Octant++) {
+      int ChildSlot = FindSlot(Store, Level - 1, (X * 2) + (Octant & 1),
+                               (Y * 2) + ((Octant >> 1) & 1),
+                               (Z * 2) + ((Octant >> 2) & 1));
+      if (ChildSlot >= 0) {
+        Section->Children[Octant] = Store->Slots[ChildSlot].Section;
+      }
+    }
+  }
+}
+
+static void UnlinkFromParent(LodStore *Store, int Level, int X, int Y, int Z) {
+  if (Level >= LOD_MAX_LEVEL) {
+    return;
+  }
+  int ParentSlot = FindSlot(Store, Level + 1, LodFloorShift(X, 1),
+                            LodFloorShift(Y, 1), LodFloorShift(Z, 1));
+  if (ParentSlot >= 0) {
+    Store->Slots[ParentSlot].Section->Children[SectionOctant(X, Y, Z)] = NULL;
+  }
+}
+
 static LodSection *GetOrCreate(LodStore *Store, int Level, int X, int Y, int Z) {
   int Found = FindSlot(Store, Level, X, Y, Z);
   if (Found >= 0) {
@@ -337,6 +376,7 @@ static LodSection *GetOrCreate(LodStore *Store, int Level, int X, int Y, int Z) 
   Store->Slots[Idx] = (LodStoreSlot){
       .X = X, .Y = Y, .Z = Z, .Level = Level, .Section = Section};
   Store->Count++;
+  LinkSectionHierarchy(Store, Section, Level, X, Y, Z);
   return Section;
 }
 
@@ -431,6 +471,8 @@ static void EvictOutOfRange(LodStore *Store) {
       }
       if (Slot->Level == LOD_MAX_LEVEL) {
         EvictedRoot = true;
+      } else {
+        UnlinkFromParent(Store, Slot->Level, Slot->X, Slot->Y, Slot->Z);
       }
       if (Store->EvictHook != NULL && Slot->Section->Unsaved) {
         // The hook may take the storage, so the byte count follows what is

@@ -26,6 +26,7 @@ enum {
   LOD_SECTION_SIZE = 16,
   LOD_SECTION_VOLUME = LOD_SECTION_SIZE * LOD_SECTION_SIZE * LOD_SECTION_SIZE,
   LOD_MAX_LEVEL = 7,
+  LOD_SECTION_CHILDREN = 8,
   LOD_CELL_SIZE = 4,
   LOD_CELLS_PER_AXIS = LOD_SECTION_SIZE / LOD_CELL_SIZE,
   LOD_CELL_COUNT = LOD_CELLS_PER_AXIS * LOD_CELLS_PER_AXIS * LOD_CELLS_PER_AXIS,
@@ -46,13 +47,16 @@ typedef enum {
   LOD_ORIGIN_INGESTED
 } LodOrigin;
 
-typedef struct {
+typedef struct LodSection {
   // One allocation holding the palette followed by the indices (packed modes)
   // or the raw voxels (dense); NULL for a uniform section.
   void *Storage;
   size_t StorageBytes;
   uint64_t PresentCells;
   uint64_t IngestedCells;
+  // Store-owned links to resident level (L - 1) octant children, indexed by
+  // (ox | (oy << 1) | (oz << 2)). NULL when absent or outside a store.
+  struct LodSection *Children[LOD_SECTION_CHILDREN];
   LodStorageMode Mode;
   LodVoxel Uniform;
   int PaletteCount;

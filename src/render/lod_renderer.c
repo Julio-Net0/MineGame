@@ -75,12 +75,21 @@ enum {
   WALK_SET_INITIAL = 65536,
   WALK_LEVEL_SHIFT = 61,
   WALK_Y_SHIFT = 52,
-  WALK_X_SHIFT = 26,
+  WALK_X_SHIFT = 27,
+  WALK_Z_SHIFT = 2,
   WALK_Y_BITS = 9,
-  WALK_XZ_BITS = 26
+  WALK_XZ_BITS = 25,
+  WALK_KIND_MASK = 3,
+  // Above this walked section count, consecutive streaming updates without a
+  // camera chunk crossing pace full octree re-walks while continuing to collect
+  // and submit mesh jobs every frame.
+  WALK_PACE_THRESHOLD = 4096,
+  WALK_PACE_FRAMES = 6
 };
 
 typedef enum { WALK_NONE = 0, WALK_SELECTED, WALK_REFINED } WalkKind;
+
+#define WALK_KEY_MASK (~UINT64_C(3))
 
 // Main-thread time a pass spends taking finished mesh jobs into the arena and
 // preparing sections for new ones, together; each step always allows one, so
@@ -177,6 +186,7 @@ typedef struct {
 // nearest are meshed first.
 typedef struct {
   const LodSection *Section;
+  CacheEntry *Entry;
   int32_t Level;
   int32_t X;
   int32_t Y;
@@ -234,13 +244,16 @@ typedef struct {
   int *BlendOrder;
   int BlendCount;
   PendingMesh *PendingMeshes;
-  // The selection walk's sections, in walk order, and the set of every
-  // section it selected or refined.
+  int PendingCount;
+  int PendingCursor;
+  // The selection walk's sections, in walk order, and the packed set of every
+  // section it selected or refined (key in bits 2..63, WalkKind in bits 0..1).
   PendingMesh *Walked;
-  uint64_t *WalkKeys;
-  uint8_t *WalkKinds;
+  uint64_t *WalkSlots;
   int WalkCapacity;
   int WalkCount;
+  int LastWalkCount;
+  int FramesSinceWalk;
   uint64_t OctantMasks[OCTANTS];
   int64_t EvictedForRoom;
   uint64_t JournalRead;
@@ -289,6 +302,8 @@ typedef struct {
   bool PrefetchOwed;
   // Kept meshes still to refresh; they never hold back the idle state.
   bool RefreshOwed;
+  // Updates arrived since the last full selection walk while walks were paced.
+  bool WalkDeferred;
 } LodRendererState;
 
 typedef struct {
@@ -303,6 +318,11 @@ typedef struct {
   float RefineFactor;
   int CameraChunkX;
   int CameraChunkZ;
+  int CovMinX;
+  int CovMaxX;
+  int CovMinZ;
+  int CovMaxZ;
+  bool HasCoverage;
   int Meshed;
   int OpaqueCount;
   int BorderCount;
@@ -314,6 +334,7 @@ typedef struct {
   int Starved;
   int Selected;
   int PendingCount;
+  int NextPending;
   int WalkedCount;
   // Sections selected so far: the walk position the next one takes.
   uint32_t WalkIndex;
@@ -360,8 +381,7 @@ static void FreeRendererState(LodRendererState *State) {
   free(State->BlendOrder);
   free(State->PendingMeshes);
   free(State->Walked);
-  free(State->WalkKeys);
-  free(State->WalkKinds);
+  free(State->WalkSlots);
   *State = (LodRendererState){0};
 }
 
@@ -400,12 +420,11 @@ void LodRendererInit(void) {
   State->BlendOrder = (int *)malloc(sizeof(int) * MAX_DRAWS);
   State->PendingMeshes = (PendingMesh *)malloc(sizeof(PendingMesh) * MAX_DRAWS);
   State->Walked = (PendingMesh *)malloc(sizeof(PendingMesh) * MAX_DRAWS);
-  State->WalkKeys = (uint64_t *)calloc(WALK_SET_INITIAL, sizeof(uint64_t));
-  State->WalkKinds = (uint8_t *)calloc(WALK_SET_INITIAL, sizeof(uint8_t));
+  State->WalkSlots = (uint64_t *)calloc(WALK_SET_INITIAL, sizeof(uint64_t));
   State->WalkCapacity = WALK_SET_INITIAL;
   if (State->Coverage == NULL || State->Pending == NULL ||
       State->ColumnFlags == NULL || State->CellCounts == NULL ||
-      State->Walked == NULL || State->WalkKeys == NULL || State->WalkKinds == NULL ||
+      State->Walked == NULL || State->WalkSlots == NULL ||
       State->ColumnDirty == NULL ||
       State->DirtyColumns == NULL || State->Cache == NULL ||
       State->Jobs == NULL || State->Decoded == NULL ||
@@ -428,13 +447,21 @@ void LodRendererInit(void) {
   State->DrawOn = true;
 }
 
+static void ResetSelectionState(LodRendererState *State) {
+  State->HasSelection = false;
+  State->PendingCount = 0;
+  State->PendingCursor = 0;
+  State->FramesSinceWalk = 0;
+  State->WalkDeferred = false;
+}
+
 void LodRendererSetDrawOn(bool On) {
   LodRendererState *State = GetLodRendererState();
   if (!State->Enabled || State->DrawOn == On) {
     return;
   }
   State->DrawOn = On;
-  State->HasSelection = false;
+  ResetSelectionState(State);
   State->Stats = (LodRenderStats){0};
 }
 
@@ -445,7 +472,7 @@ void LodRendererSetRefineFactor(int Factor) {
   }
   State->RefineFactor = Factor;
   // Meshes stay cached; only the walk is redone, at the next draw.
-  State->HasSelection = false;
+  ResetSelectionState(State);
 }
 
 int LodRendererRefineFactor(void) { return GetLodRendererState()->RefineFactor; }
@@ -615,29 +642,79 @@ static bool FlushCoverage(LodRendererState *State) {
   return Changed;
 }
 
+static void InitCoverageBounds(const LodRendererState *State, SelectContext *Ctx) {
+  int MinX = Ctx->CameraChunkX - COVERAGE_RANGE;
+  int MaxX = Ctx->CameraChunkX + COVERAGE_RANGE;
+  int MinZ = Ctx->CameraChunkZ - COVERAGE_RANGE;
+  int MaxZ = Ctx->CameraChunkZ + COVERAGE_RANGE;
+  int FirstCellX = LodFloorShift(MinX, CELL_SHIFT) * CELL_COLUMNS;
+  int FirstCellZ = LodFloorShift(MinZ, CELL_SHIFT) * CELL_COLUMNS;
+  bool Any = false;
+  int BoundMinX = 0;
+  int BoundMaxX = 0;
+  int BoundMinZ = 0;
+  int BoundMaxZ = 0;
+  for (int CellX = FirstCellX; CellX <= MaxX; CellX += CELL_COLUMNS) {
+    int Cx0 = (CellX > MinX) ? CellX : MinX;
+    int Cx1 = (CellX + CELL_COLUMNS - 1 < MaxX) ? (CellX + CELL_COLUMNS - 1) : MaxX;
+    for (int CellZ = FirstCellZ; CellZ <= MaxZ; CellZ += CELL_COLUMNS) {
+      if (State->CellCounts[CellIndex(CellX, CellZ)] == 0U) {
+        continue;
+      }
+      int Cz0 = (CellZ > MinZ) ? CellZ : MinZ;
+      int Cz1 = (CellZ + CELL_COLUMNS - 1 < MaxZ) ? (CellZ + CELL_COLUMNS - 1) : MaxZ;
+      if (!Any) {
+        BoundMinX = Cx0;
+        BoundMaxX = Cx1;
+        BoundMinZ = Cz0;
+        BoundMaxZ = Cz1;
+        Any = true;
+      } else {
+        if (Cx0 < BoundMinX) {
+          BoundMinX = Cx0;
+        }
+        if (Cx1 > BoundMaxX) {
+          BoundMaxX = Cx1;
+        }
+        if (Cz0 < BoundMinZ) {
+          BoundMinZ = Cz0;
+        }
+        if (Cz1 > BoundMaxZ) {
+          BoundMaxZ = Cz1;
+        }
+      }
+    }
+  }
+  Ctx->HasCoverage = Any;
+  Ctx->CovMinX = BoundMinX;
+  Ctx->CovMaxX = BoundMaxX;
+  Ctx->CovMinZ = BoundMinZ;
+  Ctx->CovMaxZ = BoundMaxZ;
+}
+
 // The 1:1 area is a set of chunk columns: a column with any 1:1 chunk belongs
 // to it at every height, so the LOD is strictly the far field (see
 // lod_border.frag). A section is covered as far as its footprint is.
 static SectionCoverage CoverageOf(const LodRendererState *State,
                                   const SelectContext *Ctx, int Level, int X,
                                   int Z) {
+  if (!Ctx->HasCoverage) {
+    return COVERAGE_NONE;
+  }
   int Size = 1 << Level;
   int ChunkX0 = X * Size;
   int ChunkZ0 = Z * Size;
-  bool Gap = false;
-  int MinX = Ctx->CameraChunkX - COVERAGE_RANGE;
-  int MaxX = Ctx->CameraChunkX + COVERAGE_RANGE;
-  int MinZ = Ctx->CameraChunkZ - COVERAGE_RANGE;
-  int MaxZ = Ctx->CameraChunkZ + COVERAGE_RANGE;
-  int FromX = (ChunkX0 > MinX) ? ChunkX0 : MinX;
-  int ToX = (ChunkX0 + Size - 1 < MaxX) ? ChunkX0 + Size - 1 : MaxX;
-  int FromZ = (ChunkZ0 > MinZ) ? ChunkZ0 : MinZ;
-  int ToZ = (ChunkZ0 + Size - 1 < MaxZ) ? ChunkZ0 + Size - 1 : MaxZ;
-  if (FromX > ToX || FromZ > ToZ) {
+  int ChunkX1 = ChunkX0 + Size - 1;
+  int ChunkZ1 = ChunkZ0 + Size - 1;
+  if (ChunkX1 < Ctx->CovMinX || ChunkX0 > Ctx->CovMaxX ||
+      ChunkZ1 < Ctx->CovMinZ || ChunkZ0 > Ctx->CovMaxZ) {
     return COVERAGE_NONE;
   }
-  Gap = FromX != ChunkX0 || ToX != ChunkX0 + Size - 1 || FromZ != ChunkZ0 ||
-        ToZ != ChunkZ0 + Size - 1;
+  int FromX = (ChunkX0 > Ctx->CovMinX) ? ChunkX0 : Ctx->CovMinX;
+  int ToX = (ChunkX1 < Ctx->CovMaxX) ? ChunkX1 : Ctx->CovMaxX;
+  int FromZ = (ChunkZ0 > Ctx->CovMinZ) ? ChunkZ0 : Ctx->CovMinZ;
+  int ToZ = (ChunkZ1 < Ctx->CovMaxZ) ? ChunkZ1 : Ctx->CovMaxZ;
+  bool Gap = FromX != ChunkX0 || ToX != ChunkX1 || FromZ != ChunkZ0 || ToZ != ChunkZ1;
 
   // An empty or full cell settles its whole part of the footprint; only mixed
   // cells (the 1:1 area's rim) are read column by column.
@@ -687,12 +764,16 @@ static bool CoveredInRange(const LodRendererState *State, const SelectContext *C
 // Sections coarser than the last skirted level carry none.
 static bool BesideCoverage(const LodRendererState *State, const SelectContext *Ctx,
                            int Level, int X, int Z) {
-  if (Level > VOXEL_LOD_SKIRT_MAX_LEVEL) {
+  if (Level > VOXEL_LOD_SKIRT_MAX_LEVEL || !Ctx->HasCoverage) {
     return false;
   }
   int Size = 1 << Level;
   int ChunkX0 = X * Size;
   int ChunkZ0 = Z * Size;
+  if (ChunkX0 + Size < Ctx->CovMinX || ChunkX0 - 1 > Ctx->CovMaxX ||
+      ChunkZ0 + Size < Ctx->CovMinZ || ChunkZ0 - 1 > Ctx->CovMaxZ) {
+    return false;
+  }
   for (int Along = 0; Along < Size; Along++) {
     if (CoveredInRange(State, Ctx, ChunkX0 - 1, ChunkZ0 + Along) ||
         CoveredInRange(State, Ctx, ChunkX0 + Size, ChunkZ0 + Along) ||
@@ -1103,12 +1184,12 @@ static void CollectMeshJobs(LodRendererState *State, SelectContext *Ctx) {
 // --- walk set ----------------------------------------------------------------------
 
 static uint64_t WalkKey(int Level, int X, int Y, int Z) {
-  uint64_t HeightMask = (1ULL << WALK_Y_BITS) - 1ULL;
-  uint64_t PlaneMask = (1ULL << WALK_XZ_BITS) - 1ULL;
-  return ((uint64_t)Level << WALK_LEVEL_SHIFT) |
+  uint64_t HeightMask = (UINT64_C(1) << WALK_Y_BITS) - UINT64_C(1);
+  uint64_t PlaneMask = (UINT64_C(1) << WALK_XZ_BITS) - UINT64_C(1);
+  return ((uint64_t)(unsigned)Level << WALK_LEVEL_SHIFT) |
          (((uint64_t)(uint32_t)Y & HeightMask) << WALK_Y_SHIFT) |
          (((uint64_t)(uint32_t)X & PlaneMask) << WALK_X_SHIFT) |
-         ((uint64_t)(uint32_t)Z & PlaneMask);
+         (((uint64_t)(uint32_t)Z & PlaneMask) << WALK_Z_SHIFT);
 }
 
 static unsigned WalkSlot(uint64_t Key, int Capacity) {
@@ -1117,7 +1198,7 @@ static unsigned WalkSlot(uint64_t Key, int Capacity) {
 }
 
 static void WalkReset(LodRendererState *State) {
-  memset(State->WalkKinds, 0, (size_t)State->WalkCapacity);
+  memset(State->WalkSlots, 0, sizeof(uint64_t) * (size_t)State->WalkCapacity);
   State->WalkCount = 0;
 }
 
@@ -1126,24 +1207,23 @@ static WalkKind WalkFind(const LodRendererState *State, int Level, int X, int Y,
   uint64_t Key = WalkKey(Level, X, Y, Z);
   unsigned Mask = (unsigned)State->WalkCapacity - 1U;
   for (unsigned Idx = WalkSlot(Key, State->WalkCapacity);; Idx = (Idx + 1U) & Mask) {
-    if (State->WalkKinds[Idx] == WALK_NONE) {
+    uint64_t Entry = State->WalkSlots[Idx];
+    if (Entry == 0U) {
       return WALK_NONE;
     }
-    if (State->WalkKeys[Idx] == Key) {
-      return (WalkKind)State->WalkKinds[Idx];
+    if ((Entry & WALK_KEY_MASK) == Key) {
+      return (WalkKind)(Entry & (uint64_t)WALK_KIND_MASK);
     }
   }
 }
 
-static void WalkPlace(uint64_t *Keys, uint8_t *Kinds, int Capacity, uint64_t Key,
-                      uint8_t Kind) {
+static void WalkPlace(uint64_t *Slots, int Capacity, uint64_t Entry) {
   unsigned Mask = (unsigned)Capacity - 1U;
-  unsigned Idx = WalkSlot(Key, Capacity);
-  while (Kinds[Idx] != WALK_NONE) {
+  unsigned Idx = WalkSlot(Entry & WALK_KEY_MASK, Capacity);
+  while (Slots[Idx] != 0U) {
     Idx = (Idx + 1U) & Mask;
   }
-  Keys[Idx] = Key;
-  Kinds[Idx] = Kind;
+  Slots[Idx] = Entry;
 }
 
 // Records a walked section. When the set cannot grow, the section is left
@@ -1152,50 +1232,41 @@ static void WalkMark(LodRendererState *State, int Level, int X, int Y, int Z,
                      WalkKind Kind) {
   if ((State->WalkCount + 1) * 2 > State->WalkCapacity) {
     int Capacity = State->WalkCapacity * 2;
-    uint64_t *Keys = (uint64_t *)malloc((size_t)Capacity * sizeof(uint64_t));
-    uint8_t *Kinds = (uint8_t *)calloc((size_t)Capacity, sizeof(uint8_t));
-    if (Keys == NULL || Kinds == NULL) {
-      free(Keys);
-      free(Kinds);
+    uint64_t *Slots = (uint64_t *)calloc((size_t)Capacity, sizeof(uint64_t));
+    if (Slots == NULL) {
       return;
     }
     for (int Idx = 0; Idx < State->WalkCapacity; Idx++) {
-      if (State->WalkKinds[Idx] != WALK_NONE) {
-        WalkPlace(Keys, Kinds, Capacity, State->WalkKeys[Idx], State->WalkKinds[Idx]);
+      if (State->WalkSlots[Idx] != 0U) {
+        WalkPlace(Slots, Capacity, State->WalkSlots[Idx]);
       }
     }
-    free(State->WalkKeys);
-    free(State->WalkKinds);
-    State->WalkKeys = Keys;
-    State->WalkKinds = Kinds;
+    free(State->WalkSlots);
+    State->WalkSlots = Slots;
     State->WalkCapacity = Capacity;
   }
-  WalkPlace(State->WalkKeys, State->WalkKinds, State->WalkCapacity,
-            WalkKey(Level, X, Y, Z), (uint8_t)Kind);
+  WalkPlace(State->WalkSlots, State->WalkCapacity,
+            WalkKey(Level, X, Y, Z) | (uint64_t)(unsigned)Kind);
   State->WalkCount++;
 }
 
 // --- selection -------------------------------------------------------------------
 
 // Whether every child under the section's present cells can be drawn in its
-// place, caching each looked-up child so ChildrenMeshed and recursion do not
-// probe the store again.
+// place, following the store's direct octree child links.
 static bool ChildrenResident(const LodRendererState *State,
                              const LodStore *Store, const LodSection *Section,
-                             int Level, int X, int Y, int Z,
-                             const LodSection *OutChildren[OCTANTS]) {
+                             int Level, int X, int Z) {
   for (int Octant = 0; Octant < OCTANTS; Octant++) {
-    OutChildren[Octant] = NULL;
     if ((Section->PresentCells & State->OctantMasks[Octant]) == 0U) {
       continue;
     }
+    if (Section->Children[Octant] != NULL) {
+      continue;
+    }
     int ChildX = (X * 2) + (Octant & 1);
-    int ChildY = (Y * 2) + ((Octant >> 1) & 1);
     int ChildZ = (Z * 2) + ((Octant >> 2) & 1);
-    const LodSection *Child = LodStoreFind(Store, Level - 1, ChildX, ChildY, ChildZ);
-    OutChildren[Octant] = Child;
-    if (Child == NULL &&
-        !LodStoreHasGeneratedColumn(Store, Level - 1, ChildX, ChildZ)) {
+    if (!LodStoreHasGeneratedColumn(Store, Level - 1, ChildX, ChildZ)) {
       return false;
     }
   }
@@ -1444,22 +1515,23 @@ static void WalkAppend(LodRendererState *State, SelectContext *Ctx,
 // children without meshes then left it empty, sky showing through, for as
 // many frames as meshing them took.
 static bool ChildrenMeshed(LodRendererState *State, SelectContext *Ctx,
-                           const LodSection *Section,
-                           const LodSection *const Children[OCTANTS], int Level,
-                           int X, int Y, int Z) {
+                           const LodSection *Section, int Level, int X, int Y,
+                           int Z, CacheEntry *OutEntries[OCTANTS]) {
   bool Meshed = true;
   for (int Octant = 0; Octant < OCTANTS; Octant++) {
+    OutEntries[Octant] = NULL;
     if ((Section->PresentCells & State->OctantMasks[Octant]) == 0U) {
       continue;
     }
-    const LodSection *Child = Children[Octant];
+    const LodSection *Child = Section->Children[Octant];
     if (Child == NULL || Child->PresentCells == 0U) {
       continue;
     }
     int ChildX = (X * 2) + (Octant & 1);
     int ChildY = (Y * 2) + ((Octant >> 1) & 1);
     int ChildZ = (Z * 2) + ((Octant >> 2) & 1);
-    const CacheEntry *Entry = CacheFind(State, Level - 1, ChildX, ChildY, ChildZ);
+    CacheEntry *Entry = CacheFind(State, Level - 1, ChildX, ChildY, ChildZ);
+    OutEntries[Octant] = Entry;
     if (Entry != NULL && Entry->Built) {
       continue;
     }
@@ -1469,8 +1541,8 @@ static bool ChildrenMeshed(LodRendererState *State, SelectContext *Ctx,
     }
     Meshed = false;
     WalkAppend(State, Ctx,
-               (PendingMesh){.Section = Child, .Level = Level - 1, .X = ChildX,
-                             .Y = ChildY, .Z = ChildZ,
+               (PendingMesh){.Section = Child, .Entry = Entry, .Level = Level - 1,
+                             .X = ChildX, .Y = ChildY, .Z = ChildZ,
                              .DistSq = SectionDistSq(Ctx, Level - 1, ChildX, ChildY, ChildZ),
                              .Border = Role.Border, .Prefetch = true});
   }
@@ -1479,7 +1551,7 @@ static bool ChildrenMeshed(LodRendererState *State, SelectContext *Ctx,
 
 static void SelectSection(LodRendererState *State, SelectContext *Ctx,
                           const LodSection *Section, int Level, int X, int Y,
-                          int Z) {
+                          int Z, CacheEntry *KnownEntry, bool HasKnownEntry) {
   if (Section == NULL) {
     return;
   }
@@ -1490,40 +1562,51 @@ static void SelectSection(LodRendererState *State, SelectContext *Ctx,
   bool Refine = Role.Coverage == COVERAGE_PARTIAL || CameraIsNear(Ctx, Level, X, Z) ||
                 (Role.UnderChunks && NearHandOff(Ctx, Level, X, Z));
   bool StandIn = false;
-  const LodSection *Children[OCTANTS];
+  CacheEntry *Own = KnownEntry;
+  bool OwnResolved = HasKnownEntry;
   if (Level > 1 && Refine &&
-      ChildrenResident(State, Ctx->Store, Section, Level, X, Y, Z, Children)) {
+      ChildrenResident(State, Ctx->Store, Section, Level, X, Z)) {
     // A section with a mesh stands in for its children until they have
     // theirs, and keeps that mesh while refined for the next time. Only a
     // mesh of its current content: one kept from before the section filled
     // in would show holes of its own.
-    CacheEntry *Own = CacheFind(State, Level, X, Y, Z);
+    if (!OwnResolved) {
+      Own = CacheFind(State, Level, X, Y, Z);
+      OwnResolved = true;
+    }
     if (Own != NULL) {
       Own->LastFrame = State->Frame;
       Own->Retained = true;
     }
     bool OwnCurrent = Own != NULL && Own->Revision == Section->Revision;
-    StandIn = OwnCurrent && Own->Mesh != RENDER_LOD_MESH_INVALID &&
-              !ChildrenMeshed(State, Ctx, Section, Children, Level, X, Y, Z);
+    CacheEntry *ChildEntries[OCTANTS] = {0};
+    bool ChildrenChecked = false;
+    if (OwnCurrent && Own->Mesh != RENDER_LOD_MESH_INVALID) {
+      ChildrenChecked = true;
+      StandIn = !ChildrenMeshed(State, Ctx, Section, Level, X, Y, Z, ChildEntries);
+    }
     if (Own != NULL && !OwnCurrent && Section->PresentCells != 0U) {
       WalkAppend(State, Ctx,
-                 (PendingMesh){.Section = Section, .Level = Level, .X = X, .Y = Y,
-                               .Z = Z, .DistSq = SectionDistSq(Ctx, Level, X, Y, Z),
+                 (PendingMesh){.Section = Section, .Entry = Own, .Level = Level,
+                               .X = X, .Y = Y, .Z = Z,
+                               .DistSq = SectionDistSq(Ctx, Level, X, Y, Z),
                                .Border = Role.Border, .Refresh = true});
     }
     if (!StandIn) {
       WalkMark(State, Level, X, Y, Z, WALK_REFINED);
       for (int Octant = 0; Octant < OCTANTS; Octant++) {
-        int ChildX = (X * 2) + (Octant & 1);
-        int ChildY = (Y * 2) + ((Octant >> 1) & 1);
-        int ChildZ = (Z * 2) + ((Octant >> 2) & 1);
-        const LodSection *Child =
-            ((Section->PresentCells & State->OctantMasks[Octant]) != 0U)
-                ? Children[Octant]
-                : LodStoreFind(Ctx->Store, Level - 1, ChildX, ChildY, ChildZ);
-        if (Child != NULL) {
-          SelectSection(State, Ctx, Child, Level - 1, ChildX, ChildY, ChildZ);
+        const LodSection *Child = Section->Children[Octant];
+        if (Child == NULL) {
+          continue;
         }
+        bool HasChildEntry =
+            ChildrenChecked &&
+            ((Section->PresentCells & State->OctantMasks[Octant]) != 0U) &&
+            Child->PresentCells != 0U;
+        SelectSection(State, Ctx, Child, Level - 1, (X * 2) + (Octant & 1),
+                      (Y * 2) + ((Octant >> 1) & 1),
+                      (Z * 2) + ((Octant >> 2) & 1), ChildEntries[Octant],
+                      HasChildEntry);
       }
       return;
     }
@@ -1534,12 +1617,16 @@ static void SelectSection(LodRendererState *State, SelectContext *Ctx,
   if (Section->PresentCells == 0U) {
     return;
   }
+  if (!OwnResolved) {
+    Own = CacheFind(State, Level, X, Y, Z);
+  }
   Ctx->Selected++;
   uint32_t Key = Ctx->WalkIndex++;
   WalkMark(State, Level, X, Y, Z, WALK_SELECTED);
   WalkAppend(State, Ctx,
-             (PendingMesh){.Section = Section, .Level = Level, .X = X, .Y = Y,
-                           .Z = Z, .DistSq = SectionDistSq(Ctx, Level, X, Y, Z),
+             (PendingMesh){.Section = Section, .Entry = Own, .Level = Level,
+                           .X = X, .Y = Y, .Z = Z,
+                           .DistSq = SectionDistSq(Ctx, Level, X, Y, Z),
                            .Key = Key, .Border = Role.Border, .StandIn = StandIn});
 }
 
@@ -1588,7 +1675,7 @@ static void ResolveWalk(LodRendererState *State, SelectContext *Ctx) {
     if (!Walk.Prefetch && !Walk.Refresh) {
       Walk.WallSides = (uint8_t)TransitionWalls(State, &Walk);
     }
-    CacheEntry *Entry = CacheFind(State, Walk.Level, Walk.X, Walk.Y, Walk.Z);
+    CacheEntry *Entry = Walk.Entry;
     if (Entry != NULL && !Walk.Refresh) {
       Entry->LastFrame = State->Frame;
       Entry->DistSq = Walk.DistSq;
@@ -1636,6 +1723,7 @@ static void SubmitQueued(LodRendererState *State, SelectContext *Ctx, double Col
   PROFILE_BEGIN(PrepareStart);
   double Deadline = OsGetTimeSeconds() + MESH_BUDGET_SECONDS - CollectSeconds;
   bool SlotsLeft = true;
+  int NextPending = Ctx->PendingCount;
   for (int Idx = 0; Idx < Ctx->PendingCount; Idx++) {
     const PendingMesh *Pending = &State->PendingMeshes[Idx];
     CacheEntry *Entry =
@@ -1649,6 +1737,9 @@ static void SubmitQueued(LodRendererState *State, SelectContext *Ctx, double Col
       if (!Queued && !Ctx->ArenaFull &&
           (!CanSubmit || !SubmitMeshJob(State, Ctx, Pending, &Entry))) {
         Ctx->RefreshWaiting = Ctx->PendingCount - Idx;
+        if (NextPending == Ctx->PendingCount) {
+          NextPending = Idx;
+        }
         break;
       }
       continue;
@@ -1663,13 +1754,61 @@ static void SubmitQueued(LodRendererState *State, SelectContext *Ctx, double Col
       }
     } else {
       Ctx->Waiting++;
-      if (CanSubmit && !SubmitMeshJob(State, Ctx, Pending, &Entry)) {
-        SlotsLeft = false;
+      if (CanSubmit) {
+        if (!SubmitMeshJob(State, Ctx, Pending, &Entry)) {
+          SlotsLeft = false;
+          if (NextPending == Ctx->PendingCount) {
+            NextPending = Idx;
+          }
+        }
+      } else if (!Queued && NextPending == Ctx->PendingCount) {
+        NextPending = Idx;
       }
     }
     if (!Pending->Prefetch) {
       AddDraw(State, Ctx, Entry, Pending);
     }
+  }
+  Ctx->NextPending = NextPending;
+  PROFILE_END(PrepareStart, PROFILE_LOD_MESH);
+}
+
+// Continues feeding workers from the distance-sorted pending list on frames
+// between paced full selection walks, re-resolving sections from the store so
+// evicted pointers are never dereferenced.
+static void SubmitPendingSlice(LodRendererState *State, const LodStore *Store,
+                               double CollectSeconds) {
+  if (State->PendingCursor >= State->PendingCount) {
+    return;
+  }
+  PROFILE_BEGIN(PrepareStart);
+  double Deadline = OsGetTimeSeconds() + MESH_BUDGET_SECONDS - CollectSeconds;
+  SelectContext Ctx = {.Store = Store};
+  while (State->PendingCursor < State->PendingCount) {
+    if (Ctx.Submitted > 0 && OsGetTimeSeconds() > Deadline) {
+      break;
+    }
+    PendingMesh Pending = State->PendingMeshes[State->PendingCursor];
+    const LodSection *Section =
+        LodStoreFind(Store, Pending.Level, Pending.X, Pending.Y, Pending.Z);
+    if (Section == NULL || Section->PresentCells == 0U) {
+      State->PendingCursor++;
+      continue;
+    }
+    CacheEntry *Entry =
+        CacheFind(State, Pending.Level, Pending.X, Pending.Y, Pending.Z);
+    if (Entry != NULL &&
+        (Entry->Job >= 0 ||
+         (!Pending.Refresh && MeshCurrent(Entry, Section, Pending.Border)) ||
+         (Pending.Refresh && Entry->Revision == Section->Revision))) {
+      State->PendingCursor++;
+      continue;
+    }
+    Pending.Section = Section;
+    if (!SubmitMeshJob(State, &Ctx, &Pending, &Entry)) {
+      break;
+    }
+    State->PendingCursor++;
   }
   PROFILE_END(PrepareStart, PROFILE_LOD_MESH);
 }
@@ -1758,84 +1897,115 @@ void LodRendererDraw(RenderCamera Camera) {
   bool Owed = State->Stats.WaitingSections > 0 || State->PrefetchOwed ||
               (!State->StarvedParked && State->RefreshOwed) || JobsOwed ||
               (State->Stats.StarvedSections > 0 && !State->StarvedParked && ArenaMoved);
-  if (Anchored || Owed) {
-    State->Frame++;
-    State->ListRevision++;
-    if (State->Frame % EVICT_INTERVAL == 0U) {
-      (void)EvictStale(State, Store, (uint32_t)EVICT_AGE, false);
-    }
-    float Half = (float)HALF_SECTION;
-    SelectContext Ctx = {
-        .Store = Store,
-        .Camera = {((float)ChunkX * (float)LOD_SECTION_SIZE) + Half,
-                   ((float)ChunkY * (float)LOD_SECTION_SIZE) + Half,
-                   ((float)ChunkZ * (float)LOD_SECTION_SIZE) + Half},
-        .TerrainTop = (float)GetGenerationCeiling() - BLOCK_CENTRE_OFFSET,
-        .RefineFactor = (float)State->RefineFactor,
-        .CameraChunkX = ChunkX,
-        .CameraChunkZ = ChunkZ,
-        .NearestStarved = -1.0F};
-    if (State->DrawOn) {
-      float Radius = RenderGetNearFarPlane();
-      float Above = Ctx.Camera.y - Ctx.TerrainTop;
-      float Below = Ctx.Camera.y - HAND_OFF_TERRAIN_FLOOR;
-      float NearDy = fmaxf(fmaxf(Above, -Below), 0.0F);
-      float FarDy = fmaxf(fabsf(Above), fabsf(Below));
-      if (NearDy < Radius) {
-        Ctx.HandOffOuter = sqrtf((Radius * Radius) - (NearDy * NearDy));
-        Ctx.HandOffInner =
-            (FarDy < Radius) ? sqrtf((Radius * Radius) - (FarDy * FarDy)) : 0.0F;
+  if (Anchored || Owed || State->WalkDeferred) {
+    bool NeedFullWalk =
+        !State->HasSelection || Moved ||
+        State->LastWalkCount < WALK_PACE_THRESHOLD ||
+        State->FramesSinceWalk >= WALK_PACE_FRAMES ||
+        (State->Stats.StarvedSections > 0 && !State->StarvedParked && ArenaMoved) ||
+        (State->PendingCursor >= State->PendingCount && State->JobsInFlight == 0);
+    if (NeedFullWalk) {
+      State->Frame++;
+      State->ListRevision++;
+      State->FramesSinceWalk = 0;
+      State->WalkDeferred = false;
+      if (State->Frame % EVICT_INTERVAL == 0U) {
+        (void)EvictStale(State, Store, (uint32_t)EVICT_AGE, false);
       }
-    }
-    // Before the walk, so the sections finished since the last pass are
-    // drawn, and refined into, by this one.
-    double CollectStart = OsGetTimeSeconds();
-    Ctx.MeshDeadline = CollectStart + MESH_BUDGET_SECONDS;
-    CollectMeshJobs(State, &Ctx);
-    double CollectSeconds = OsGetTimeSeconds() - CollectStart;
-    WalkReset(State);
-    for (int Idx = 0; Idx < Store->RootCount; Idx++) {
-      LodStoreKey Root = Store->Roots[Idx];
-      const LodSection *Section = LodStoreFind(Store, Root.Level, Root.X, Root.Y, Root.Z);
-      if (Section != NULL) {
-        SelectSection(State, &Ctx, Section, Root.Level, Root.X, Root.Y, Root.Z);
+      float Half = (float)HALF_SECTION;
+      SelectContext Ctx = {
+          .Store = Store,
+          .Camera = {((float)ChunkX * (float)LOD_SECTION_SIZE) + Half,
+                     ((float)ChunkY * (float)LOD_SECTION_SIZE) + Half,
+                     ((float)ChunkZ * (float)LOD_SECTION_SIZE) + Half},
+          .TerrainTop = (float)GetGenerationCeiling() - BLOCK_CENTRE_OFFSET,
+          .RefineFactor = (float)State->RefineFactor,
+          .CameraChunkX = ChunkX,
+          .CameraChunkZ = ChunkZ,
+          .NearestStarved = -1.0F};
+      InitCoverageBounds(State, &Ctx);
+      if (State->DrawOn) {
+        float Radius = RenderGetNearFarPlane();
+        float Above = Ctx.Camera.y - Ctx.TerrainTop;
+        float Below = Ctx.Camera.y - HAND_OFF_TERRAIN_FLOOR;
+        float NearDy = fmaxf(fmaxf(Above, -Below), 0.0F);
+        float FarDy = fmaxf(fabsf(Above), fabsf(Below));
+        if (NearDy < Radius) {
+          Ctx.HandOffOuter = sqrtf((Radius * Radius) - (NearDy * NearDy));
+          Ctx.HandOffInner =
+              (FarDy < Radius) ? sqrtf((Radius * Radius) - (FarDy * FarDy)) : 0.0F;
+        }
       }
-    }
-    ResolveWalk(State, &Ctx);
-    SubmitQueued(State, &Ctx, CollectSeconds);
-    AssembleDraws(State, &Ctx);
-    State->HasSelection = true;
-    State->PrefetchOwed = Ctx.PrefetchMeshed > 0;
-    State->RefreshOwed = Ctx.RefreshWaiting > 0;
-    State->SelectChunkX = ChunkX;
-    State->SelectChunkY = ChunkY;
-    State->SelectChunkZ = ChunkZ;
-    State->OpaqueCount = Ctx.OpaqueCount;
-    State->BorderCount = Ctx.BorderCount;
-    State->Stats = (LodRenderStats){.Selected = Ctx.Selected,
-                                    .OpaqueSections = Ctx.OpaqueCount,
-                                    .BorderSections = Ctx.BorderCount,
-                                    .MeshedSections = Ctx.Meshed,
-                                    .WaitingSections = Ctx.Waiting,
-                                    .StarvedSections = Ctx.Starved};
-    if (Ctx.ArenaFull) {
-      // Every mesh this pass did not select goes, then, if starved sections
-      // remain nearer than selected ones, the farthest selected meshes; once
-      // eviction rounds run out, park until the anchor changes.
-      int Freed = 0;
-      if (State->EvictionRounds < MAX_EVICTION_ROUNDS) {
-        State->EvictionRounds++;
-        Freed = EvictStale(State, Store, 0U, true);
-        Freed += EvictFarthestSelected(
-            State, (int64_t)Ctx.StarvedVertices * EVICTION_SLACK, Ctx.NearestStarved);
+      // Before the walk, so the sections finished since the last pass are
+      // drawn, and refined into, by this one.
+      double CollectStart = OsGetTimeSeconds();
+      Ctx.MeshDeadline = CollectStart + MESH_BUDGET_SECONDS;
+      CollectMeshJobs(State, &Ctx);
+      double CollectSeconds = OsGetTimeSeconds() - CollectStart;
+      WalkReset(State);
+      for (int Idx = 0; Idx < Store->RootCount; Idx++) {
+        LodStoreKey Root = Store->Roots[Idx];
+        const LodSection *Section = LodStoreFind(Store, Root.Level, Root.X, Root.Y, Root.Z);
+        if (Section != NULL) {
+          SelectSection(State, &Ctx, Section, Root.Level, Root.X, Root.Y, Root.Z,
+                        NULL, false);
+        }
       }
-      State->StarvedParked = Freed == 0;
-      State->StarvedGeneration = RenderLodArenaGeneration();
-      if (State->StarvedParked) {
-        State->JobsBlocked = true;
-        State->PrefetchOwed = false;
-        State->RefreshOwed = false;
-        DropBlockedJobs(State);
+      ResolveWalk(State, &Ctx);
+      SubmitQueued(State, &Ctx, CollectSeconds);
+      AssembleDraws(State, &Ctx);
+      State->HasSelection = true;
+      State->LastWalkCount = State->WalkCount;
+      State->PendingCount = Ctx.PendingCount;
+      State->PendingCursor = Ctx.NextPending;
+      State->PrefetchOwed = Ctx.PrefetchMeshed > 0;
+      State->RefreshOwed = Ctx.RefreshWaiting > 0;
+      State->SelectChunkX = ChunkX;
+      State->SelectChunkY = ChunkY;
+      State->SelectChunkZ = ChunkZ;
+      State->OpaqueCount = Ctx.OpaqueCount;
+      State->BorderCount = Ctx.BorderCount;
+      State->Stats = (LodRenderStats){.Selected = Ctx.Selected,
+                                      .OpaqueSections = Ctx.OpaqueCount,
+                                      .BorderSections = Ctx.BorderCount,
+                                      .MeshedSections = Ctx.Meshed,
+                                      .WaitingSections = Ctx.Waiting,
+                                      .StarvedSections = Ctx.Starved};
+      if (Ctx.ArenaFull) {
+        // Every mesh this pass did not select goes, then, if starved sections
+        // remain nearer than selected ones, the farthest selected meshes; once
+        // eviction rounds run out, park until the anchor changes.
+        int Freed = 0;
+        if (State->EvictionRounds < MAX_EVICTION_ROUNDS) {
+          State->EvictionRounds++;
+          Freed = EvictStale(State, Store, 0U, true);
+          Freed += EvictFarthestSelected(
+              State, (int64_t)Ctx.StarvedVertices * EVICTION_SLACK, Ctx.NearestStarved);
+        }
+        State->StarvedParked = Freed == 0;
+        State->StarvedGeneration = RenderLodArenaGeneration();
+        if (State->StarvedParked) {
+          State->JobsBlocked = true;
+          State->PrefetchOwed = false;
+          State->RefreshOwed = false;
+          State->PendingCount = 0;
+          State->PendingCursor = 0;
+          DropBlockedJobs(State);
+        }
+      }
+    } else {
+      State->FramesSinceWalk++;
+      State->WalkDeferred = true;
+      double CollectStart = OsGetTimeSeconds();
+      SelectContext FastCtx = {.Store = Store,
+                               .MeshDeadline = CollectStart + MESH_BUDGET_SECONDS,
+                               .NearestStarved = -1.0F};
+      CollectMeshJobs(State, &FastCtx);
+      double CollectSeconds = OsGetTimeSeconds() - CollectStart;
+      if (FastCtx.ArenaFull) {
+        State->FramesSinceWalk = WALK_PACE_FRAMES;
+      } else {
+        SubmitPendingSlice(State, Store, CollectSeconds);
       }
     }
   }
@@ -1857,7 +2027,8 @@ void LodRendererDraw(RenderCamera Camera) {
 bool LodRendererIdle(void) {
   const LodRendererState *State = GetLodRendererState();
   return !State->Enabled || !State->DrawOn ||
-         (State->Stats.WaitingSections == 0 && !State->PrefetchOwed &&
+         (!State->WalkDeferred && State->Stats.WaitingSections == 0 &&
+          !State->PrefetchOwed &&
           (State->JobsInFlight == 0 || State->JobsBlocked || State->StarvedParked));
 }
 

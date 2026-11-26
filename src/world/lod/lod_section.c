@@ -250,6 +250,7 @@ void LodSectionAdoptContent(LodSection *Section, LodSection *Source) {
 
 bool LodSectionCopy(LodSection *Out, const LodSection *Source) {
   *Out = *Source;
+  memset((void *)Out->Children, 0, sizeof(Out->Children));
   Out->Storage = NULL;
   if (Source->Storage == NULL) {
     return true;
