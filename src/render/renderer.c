@@ -1105,14 +1105,17 @@ int RendererQueueMeshJob(World *WorldVal, Chunk *ChunkVal) {
         return -1;
     }
 
+    static int NextClaimSlot = 0;
     MeshJob *Jobs = GetMeshJobs();
-    for (int Idx = 0; Idx < MESH_JOB_SLOT_COUNT; Idx++) {
+    for (int Step = 0; Step < MESH_JOB_SLOT_COUNT; Step++) {
+        int Idx = (NextClaimSlot + Step) % MESH_JOB_SLOT_COUNT;
         int Expected = MESH_JOB_FREE;
         if (!atomic_compare_exchange_strong_explicit(
                 &Jobs[Idx].Stage, &Expected, MESH_JOB_BUILDING,
                 memory_order_acq_rel, memory_order_relaxed)) {
             continue;
         }
+        NextClaimSlot = (Idx + 1) % MESH_JOB_SLOT_COUNT;
 
         MeshJob *Job = &Jobs[Idx];
         Job->Target = ChunkVal;

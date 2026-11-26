@@ -678,6 +678,10 @@ void InitWorld(World *WorldVal){
   WorldVal->OnBlockChange = (BlockChangeCallback)0;
   WorldVal->BlockChangeUserData = NULL;
   WorldVal->SkyLight = SkyLightCreate();
+  WorldVal->DeferredEvictions = (int *)0;
+  WorldVal->DeferredEvictionCount = 0;
+  WorldVal->DeferredEvictionCapacity = 0;
+  WorldVal->DeferredEvictionOverflow = false;
 }
 
 void DestroyWorld(World *WorldVal) {
@@ -691,6 +695,11 @@ void DestroyWorld(World *WorldVal) {
   RaisedTopsFree(&WorldVal->RaisedTops);
   SkyLightDestroy(WorldVal->SkyLight);
   WorldVal->SkyLight = (struct SkyLightEngine *)0;
+  free(WorldVal->DeferredEvictions);
+  WorldVal->DeferredEvictions = (int *)0;
+  WorldVal->DeferredEvictionCount = 0;
+  WorldVal->DeferredEvictionCapacity = 0;
+  WorldVal->DeferredEvictionOverflow = false;
 }
 
 void WorldSetChunkEvictCallback(World *WorldVal, ChunkEvictCallback Callback) {
@@ -1237,9 +1246,20 @@ static bool MaskIsEmpty(const LoadLayerMask *Mask) {
 }
 
 static bool MaskHas(const LoadLayerMask *Mask, int Bit) {
+  if (Bit < 0 || Bit >= LOAD_MASK_BITS) {
+    return false;
+  }
   return ((Mask->Bits[Bit / LOAD_MASK_WORD_BITS] >>
            (unsigned int)(Bit % LOAD_MASK_WORD_BITS)) &
           1U) != 0U;
+}
+
+static void MaskClearBit(LoadLayerMask *Mask, int Bit) {
+  if (Bit < 0 || Bit >= LOAD_MASK_BITS) {
+    return;
+  }
+  Mask->Bits[Bit / LOAD_MASK_WORD_BITS] &=
+      ~((uint64_t)1U << (unsigned int)(Bit % LOAD_MASK_WORD_BITS));
 }
 
 // Sets bits LoBit..HiBit, both valid.
@@ -1331,6 +1351,61 @@ static bool PrepareIncrementalLoad(const World *WorldVal,
   return true;
 }
 
+enum { DEFERRED_EVICTION_INITIAL = 256 };
+
+static void RecordDeferredEviction(World *WorldVal, int Slot) {
+  if (WorldVal->DeferredEvictionOverflow) {
+    return;
+  }
+  if (WorldVal->DeferredEvictionCount == WorldVal->DeferredEvictionCapacity) {
+    int Capacity = (WorldVal->DeferredEvictionCapacity > 0)
+                       ? WorldVal->DeferredEvictionCapacity * 2
+                       : DEFERRED_EVICTION_INITIAL;
+    int *Grown = (int *)realloc(WorldVal->DeferredEvictions,
+                                sizeof(int) * (size_t)Capacity);
+    if (Grown == (int *)0) {
+      WorldVal->DeferredEvictionOverflow = true;
+      return;
+    }
+    WorldVal->DeferredEvictions = Grown;
+    WorldVal->DeferredEvictionCapacity = Capacity;
+  }
+  WorldVal->DeferredEvictions[WorldVal->DeferredEvictionCount++] = Slot;
+}
+
+// Retries slots whose eviction was deferred while busy. With Volume/NewMasks
+// (incremental shift), any deferred chunk that re-entered Volume is kept and
+// cleared from Missing so CreateMissingChunks does not create a duplicate.
+static bool RetryDeferredEvictions(World *WorldVal, const LoadVolume *Volume,
+                                   const LoadLayerMask *NewMasks,
+                                   LoadLayerMask *Missing) {
+  int Kept = 0;
+  for (int Idx = 0; Idx < WorldVal->DeferredEvictionCount; Idx++) {
+    int Slot = WorldVal->DeferredEvictions[Idx];
+    if (!WorldVal->SlotInUse[Slot]) {
+      continue;
+    }
+    if (Volume != (const LoadVolume *)0 && NewMasks != (const LoadLayerMask *)0) {
+      const Chunk *ChunkVal = &WorldVal->Chunks[Slot];
+      int Col = ColumnIndexAt(ChunkVal->ChunkX - Volume->CenterX,
+                              ChunkVal->ChunkZ - Volume->CenterZ,
+                              Volume->ColumnCount);
+      int Bit = LoadMaskBit(WorldVal, ChunkVal->ChunkY);
+      if (Col >= 0 && Bit >= 0 && MaskHas(&NewMasks[Col], Bit)) {
+        if (Missing != (LoadLayerMask *)0) {
+          MaskClearBit(&Missing[Col], Bit);
+        }
+        continue;
+      }
+    }
+    if (!TryEvictChunk(WorldVal, Slot, true)) {
+      WorldVal->DeferredEvictions[Kept++] = Slot;
+    }
+  }
+  WorldVal->DeferredEvictionCount = Kept;
+  return Kept > 0;
+}
+
 typedef struct {
   int32_t ChunkX;
   int32_t ChunkY;
@@ -1345,14 +1420,14 @@ typedef struct {
 // stay.
 static bool EvictLeavingChunks(World *WorldVal, const LoadVolume *Volume,
                                const LoadLayerMask *NewMasks,
-                               const LoadLayerMask *Missing) {
+                               LoadLayerMask *Missing) {
   // Static: one entry per active chunk is too large for the stack, and the
   // world is driven from one thread.
   static EvictedPosition Evicted[MAX_ACTIVE_CHUNKS];
   int EvictedCount = 0;
   int ShiftX = Volume->CenterX - WorldVal->LoadMaskCenterX;
   int ShiftZ = Volume->CenterZ - WorldVal->LoadMaskCenterZ;
-  bool Deferred = false;
+  bool Deferred = RetryDeferredEvictions(WorldVal, Volume, NewMasks, Missing);
   for (int Old = 0; Old < WorldVal->LoadMaskColumnCount; Old++) {
     const ColumnOffset *Offset = &Volume->Columns[Old];
     int New = ColumnIndexAt(Offset->Dx - ShiftX, Offset->Dz - ShiftZ,
@@ -1372,10 +1447,11 @@ static bool EvictLeavingChunks(World *WorldVal, const LoadVolume *Volume,
         if (ChunkVal == (Chunk *)0) {
           continue;
         }
-        if (TryEvictChunk(WorldVal, (int)(ChunkVal - WorldVal->Chunks),
-                          false)) {
+        int Slot = (int)(ChunkVal - WorldVal->Chunks);
+        if (TryEvictChunk(WorldVal, Slot, false)) {
           Evicted[EvictedCount++] = (EvictedPosition){ChunkX, ChunkY, ChunkZ};
         } else {
+          RecordDeferredEviction(WorldVal, Slot);
           Deferred = true;
         }
       }
@@ -1523,18 +1599,34 @@ void UpdateWorld(World *WorldVal, Vec3 PlayerPos, int RenderDist){
   // coordinate and the (clamped) render distance. Skip the recompute when
   // neither changed since the last load. Async generation and meshing run
   // outside this function, so in-flight chunks still complete while stationary.
-  if(WorldVal->HasLoadedOnce &&
-     WorldVal->LastLoadChunkX == PChunkX &&
+  if(WorldVal->LastLoadChunkX == PChunkX &&
      WorldVal->LastLoadChunkY == PChunkY &&
      WorldVal->LastLoadChunkZ == PChunkZ &&
      WorldVal->LastLoadRenderDist == RenderDist){
-    // Idle frames evaluate ahead the columns the next crossing will add, so
-    // the crossing frame does not pay for them.
-    PROFILE_BEGIN(PrefetchStart);
-    (void)ColumnBoundsPrefetch(&WorldVal->ColumnBounds, BOUNDS_PREFETCH_BUDGET);
-    PROFILE_END(PrefetchStart, PROFILE_COLUMN_BOUNDS);
-    PROFILE_END(UpdateStart, PROFILE_WORLD_UPDATE);
-    return;
+    if (WorldVal->HasLoadedOnce) {
+      // Idle frames evaluate ahead the columns the next crossing will add, so
+      // the crossing frame does not pay for them.
+      PROFILE_BEGIN(PrefetchStart);
+      (void)ColumnBoundsPrefetch(&WorldVal->ColumnBounds, BOUNDS_PREFETCH_BUDGET);
+      PROFILE_END(PrefetchStart, PROFILE_COLUMN_BOUNDS);
+      PROFILE_END(UpdateStart, PROFILE_WORLD_UPDATE);
+      return;
+    }
+    if (WorldVal->LoadMaskValid && WorldVal->LastLoadAllCreated &&
+        !WorldVal->DeferredEvictionOverflow &&
+        WorldVal->DeferredEvictionCount > 0) {
+      SkyLightBeginEvictions(WorldVal);
+      bool StillDeferred =
+          RetryDeferredEvictions(WorldVal, (const LoadVolume *)0,
+                                 (const LoadLayerMask *)0, (LoadLayerMask *)0);
+      SkyLightEndEvictions(WorldVal);
+      WorldVal->HasLoadedOnce = !StillDeferred;
+      PROFILE_BEGIN(PrefetchStart);
+      (void)ColumnBoundsPrefetch(&WorldVal->ColumnBounds, BOUNDS_PREFETCH_BUDGET);
+      PROFILE_END(PrefetchStart, PROFILE_COLUMN_BOUNDS);
+      PROFILE_END(UpdateStart, PROFILE_WORLD_UPDATE);
+      return;
+    }
   }
 
   PROFILE_BEGIN(BoundsStart);
@@ -1567,6 +1659,8 @@ void UpdateWorld(World *WorldVal, Vec3 PlayerPos, int RenderDist){
     AllCreated = CreateMissingChunks(WorldVal, Volume, Missing);
     SkyLightEndCreations(WorldVal);
   } else {
+    WorldVal->DeferredEvictionCount = 0;
+    WorldVal->DeferredEvictionOverflow = false;
     static bool KeepChunk[MAX_ACTIVE_CHUNKS];
     memset(KeepChunk, 0, sizeof(KeepChunk));
     MarkUsefulChunks(WorldVal, Volume, KeepChunk);
@@ -1586,9 +1680,13 @@ void UpdateWorld(World *WorldVal, Vec3 PlayerPos, int RenderDist){
   // The gate above only opens again when the player changes chunk, so a load
   // that left chunks uncreated or unevicted keeps it shut off until it is done.
   WorldVal->HasLoadedOnce = AllCreated && !EvictionDeferred;
-  // Only a complete load leaves the loaded set equal to its volume, which is
-  // what the next load's diff assumes.
-  if (WorldVal->HasLoadedOnce) {
+  // When every position in Volume is loaded and any deferred evictions are
+  // tracked in DeferredEvictions, LoadMasks stays valid for both deferred
+  // retries and the next incremental diff.
+  bool MasksTrackVolume =
+      AllCreated &&
+      (!EvictionDeferred || (Incremental && !WorldVal->DeferredEvictionOverflow));
+  if (MasksTrackVolume) {
     SaveLoadMasks(WorldVal, Volume,
                   Incremental ? NewMasks : (const LoadLayerMask *)0);
   } else {

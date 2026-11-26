@@ -1878,8 +1878,11 @@ void LodRendererDraw(RenderCamera Camera) {
   int ChunkX = (int)floorf(Camera.Position.x / (float)LOD_SECTION_SIZE);
   int ChunkY = (int)floorf(Camera.Position.y / (float)LOD_SECTION_SIZE);
   int ChunkZ = (int)floorf(Camera.Position.z / (float)LOD_SECTION_SIZE);
-  bool Moved = ChunkX != State->SelectChunkX || ChunkY != State->SelectChunkY ||
-               ChunkZ != State->SelectChunkZ;
+  int DeltaX = abs(ChunkX - State->SelectChunkX);
+  int DeltaY = abs(ChunkY - State->SelectChunkY);
+  int DeltaZ = abs(ChunkZ - State->SelectChunkZ);
+  bool Moved = DeltaX > 0 || DeltaY > 0 || DeltaZ > 0;
+  bool LargeMove = DeltaX > 1 || DeltaY > 1 || DeltaZ > 1;
   // A new anchor (camera chunk, store or coverage) restarts the eviction
   // rounds a full arena allows.
   bool Anchored = !State->HasSelection || CoverageChanged || StoreChanged || Moved;
@@ -1899,7 +1902,7 @@ void LodRendererDraw(RenderCamera Camera) {
               (State->Stats.StarvedSections > 0 && !State->StarvedParked && ArenaMoved);
   if (Anchored || Owed || State->WalkDeferred) {
     bool NeedFullWalk =
-        !State->HasSelection || Moved ||
+        !State->HasSelection || LargeMove ||
         State->LastWalkCount < WALK_PACE_THRESHOLD ||
         State->FramesSinceWalk >= WALK_PACE_FRAMES ||
         (State->Stats.StarvedSections > 0 && !State->StarvedParked && ArenaMoved) ||

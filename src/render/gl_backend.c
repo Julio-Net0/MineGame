@@ -1450,15 +1450,18 @@ static void SubmitBlockGroup(const BackendState *State, int Block, int First,
 
 static void StageSubmit(BackendState *State, int Slot, const PassDraw *Draw) {
   GLint BaseVertex = (GLint)Draw->FirstPage * ARENA_PAGE_VERTICES;
+  if (State->Tier == RENDER_TIER_INDIRECT) {
+    State->SubmitCommands[Slot] =
+        (DrawElementsIndirectCommand){.Count = (GLuint)Draw->IndexCount,
+                                      .InstanceCount = 1,
+                                      .FirstIndex = 0,
+                                      .BaseVertex = BaseVertex,
+                                      .BaseInstance = 0};
+    return;
+  }
   State->SubmitCounts[Slot] = Draw->IndexCount;
   State->SubmitBaseVertices[Slot] = BaseVertex;
   State->SubmitFirstPages[Slot] = Draw->FirstPage;
-  State->SubmitCommands[Slot] =
-      (DrawElementsIndirectCommand){.Count = (GLuint)Draw->IndexCount,
-                                    .InstanceCount = 1,
-                                    .FirstIndex = 0,
-                                    .BaseVertex = BaseVertex,
-                                    .BaseInstance = 0};
 }
 
 // Tier 2 reads the pass's draws from GPU memory: all of them are uploaded in

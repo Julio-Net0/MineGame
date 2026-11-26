@@ -140,6 +140,12 @@ typedef struct World {
   // Sky light queues and caches (world/sky_light.c), created by InitWorld.
   // NULL when they could not be allocated: chunks are then lit uniformly.
   struct SkyLightEngine *SkyLight;
+  // Slots whose eviction was deferred while generating or meshing, retried
+  // directly instead of invalidating LoadMasks for a full-volume rescan.
+  int *DeferredEvictions;
+  int DeferredEvictionCount;
+  int DeferredEvictionCapacity;
+  bool DeferredEvictionOverflow;
 } World;
 
 typedef struct {

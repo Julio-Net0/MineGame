@@ -73,6 +73,10 @@
 // survives.
 #define MESH_BUDGET_MS 4.0
 #define MESH_BUDGET_SECONDS (MESH_BUDGET_MS / 1000.0)
+// Per-frame wall-clock budget for capturing mesh snapshots and queuing worker
+// jobs on the main thread; always queues at least one job so loading progresses.
+#define QUEUE_MESH_BUDGET_MS 1.0
+#define QUEUE_MESH_BUDGET_SECONDS (QUEUE_MESH_BUDGET_MS / 1000.0)
 
 // Hard ceiling on chunk meshes built (and GPU-uploaded) in a single frame, kept
 // alongside the time budget rather than replaced by it. The two bound different
@@ -382,11 +386,12 @@ static void UpdateCameras(GameCamera *PlayerCamera, GameCamera *FreeCamera,
 // Hand dirty chunks to the workers, nearest first. Only the mesh-candidate set
 // is visited, not every slot. Capturing the snapshot is the only cost the frame
 // pays here; the mask scanning it feeds happens off-thread.
-static void QueueMeshWork(World *WorldVal) {
+static void QueueMeshWork(World *WorldVal, double Deadline) {
   // Only this thread claims slots, so the free count read once here can only
   // grow while the loop runs; counting down from it replaces a slot scan per
   // candidate.
   int FreeSlots = RendererCountFreeMeshJobs();
+  int Queued = 0;
   int Slot = WorldNextMeshCandidate(WorldVal, -1);
   while (Slot >= 0) {
     int Next = WorldNextMeshCandidate(WorldVal, Slot);
@@ -417,6 +422,15 @@ static void QueueMeshWork(World *WorldVal) {
       continue;
     }
 
+    if (FreeSlots <= 0 && !ChunkVal->IsUniform) {
+      Slot = Next;
+      continue;
+    }
+
+    if (Queued > 0 && PlatformGetTime() >= Deadline) {
+      return;
+    }
+
     if (AreNeighborsGenerated(WorldVal, ChunkVal)) {
       // The pool running out is the back-pressure that keeps the workers from
       // running arbitrarily far ahead of what the frame can upload.
@@ -434,6 +448,7 @@ static void QueueMeshWork(World *WorldVal) {
         continue;
       }
       FreeSlots--;
+      Queued++;
       if (!EnqueueChunkMeshJob(JobId)) {
         // The work queue refused it, so the slot must go back. Leaving it
         // claimed would strand it and leave the chunk's in-flight flag set,
@@ -698,7 +713,7 @@ int main(int Argc, char **Argv) {
     UploadFinishedMeshes(MAX_MESHES_PER_FRAME,
                          PlatformGetTime() + MESH_BUDGET_SECONDS);
     PROFILE_BEGIN(MeshQueueStart);
-    QueueMeshWork(WorldVal);
+    QueueMeshWork(WorldVal, PlatformGetTime() + QUEUE_MESH_BUDGET_SECONDS);
     PROFILE_END(MeshQueueStart, PROFILE_MESH_QUEUE);
     if (LodIngestEnabled()) {
       bool WorldBusy = RendererHasPendingMeshWork();
