@@ -116,6 +116,14 @@ typedef struct {
   uint8_t UniformValue;
 } EvictedChunk;
 
+typedef struct {
+  int ColumnX;
+  int ColumnZ;
+  int OldTop;
+  size_t Order;
+  bool HadColumn;
+} CreatedColumn;
+
 struct SkyLightEngine {
   uint32_t *Queue;
   size_t QueueHead;
@@ -131,26 +139,30 @@ struct SkyLightEngine {
   TouchedChunk *Touched;
   size_t TouchedCount;
   size_t TouchedCapacity;
-  int LastTouchedSlot;
   size_t LastTouchedIndex;
-  uint32_t Stamp;
-  SkyLightStats Totals;
-  bool Failed;
   EvictedChunk *Evicted;
   size_t EvictedCount;
   size_t EvictedCapacity;
   uint8_t *EvictedLight;
   size_t EvictedLightBytes;
   size_t EvictedLightCapacity;
-  bool Batching;
+  CreatedColumn *Created;
+  size_t CreatedCount;
+  size_t CreatedCapacity;
+  SkyLightStats Totals;
+  int LastTouchedSlot;
+  uint32_t Stamp;
   // The chunk being lit for the first time, -1 between those operations, and
   // its opacities once decoded (FreshDecoded): the floods read them instead
   // of the block storage. No mesh can have read its cells yet.
   int FreshSlot;
-  bool FreshDecoded;
-  uint8_t FreshOpacity[CELL_COUNT];
   int TouchedTable[TOUCHED_TABLE_SIZE];
   NeighbourEntry Cache[NEIGHBOUR_CACHE_SIZE];
+  bool Failed;
+  bool Batching;
+  bool BatchingCreations;
+  bool FreshDecoded;
+  uint8_t FreshOpacity[CELL_COUNT];
 };
 
 // --- tables --------------------------------------------------------------------
@@ -279,6 +291,7 @@ void SkyLightDestroy(SkyLightEngine *Engine) {
   free(Engine->Touched);
   free(Engine->Evicted);
   free(Engine->EvictedLight);
+  free(Engine->Created);
   free(Engine);
 }
 
@@ -1075,33 +1088,120 @@ static void SetColumnSideSky(SkyLightEngine *Engine, World *WorldVal, int X, int
 static const int HORIZONTAL_DIRS[HORIZONTAL_COUNT] = {DIR_NEG_X, DIR_POS_X,
                                                      DIR_NEG_Z, DIR_POS_Z};
 
+static int CompareCreatedColumns(const void *Lhs, const void *Rhs) {
+  const CreatedColumn *A = (const CreatedColumn *)Lhs;
+  const CreatedColumn *B = (const CreatedColumn *)Rhs;
+  if (A->ColumnX != B->ColumnX) {
+    return (A->ColumnX < B->ColumnX) ? -1 : 1;
+  }
+  if (A->ColumnZ != B->ColumnZ) {
+    return (A->ColumnZ < B->ColumnZ) ? -1 : 1;
+  }
+  if (A->Order != B->Order) {
+    return (A->Order < B->Order) ? -1 : 1;
+  }
+  return 0;
+}
+
+static void ApplyColumnCreation(SkyLightEngine *Engine, World *WorldVal, int X,
+                                int Z, bool HadColumn, int OldTop, int NewTop) {
+  if (!HadColumn) {
+    // The column held nothing, which reads as dark; above its new top it is
+    // open sky now.
+    for (int Side = 0; Side < HORIZONTAL_COUNT; Side++) {
+      SetColumnSideSky(Engine, WorldVal, X, Z, HORIZONTAL_DIRS[Side],
+                       NewTop + 1, INT32_MAX, true);
+    }
+    return;
+  }
+  // Positions in an unloaded gap below NewTop now read as rock; newly created
+  // chunks inside the range stay as sky until LightChunk reconciles them.
+  for (int Gap = OldTop + 1; Gap < NewTop; Gap++) {
+    if (GetChunkFromWorld(WorldVal, X, Gap, Z) == (Chunk *)0) {
+      SetPositionSky(Engine, WorldVal, X, Gap, Z, false);
+    }
+  }
+}
+
+static void ProcessCreations(SkyLightEngine *Engine, World *WorldVal) {
+  size_t Count = Engine->CreatedCount;
+  if (Count == 0) {
+    return;
+  }
+  double Start = OsGetTimeSeconds();
+  qsort(Engine->Created, Count, sizeof(CreatedColumn), CompareCreatedColumns);
+  BeginOp(Engine);
+  size_t First = 0;
+  while (First < Count) {
+    const CreatedColumn *Earliest = &Engine->Created[First];
+    size_t Next = First + 1;
+    while (Next < Count &&
+           Engine->Created[Next].ColumnX == Earliest->ColumnX &&
+           Engine->Created[Next].ColumnZ == Earliest->ColumnZ) {
+      Next++;
+    }
+    int NewTop = 0;
+    if (WorldGetLoadedColumnTop(WorldVal, Earliest->ColumnX, Earliest->ColumnZ,
+                                &NewTop) &&
+        (!Earliest->HadColumn || NewTop > Earliest->OldTop + 1)) {
+      ApplyColumnCreation(Engine, WorldVal, Earliest->ColumnX, Earliest->ColumnZ,
+                          Earliest->HadColumn, Earliest->OldTop, NewTop);
+    }
+    First = Next;
+  }
+  FinishOp(Engine, WorldVal);
+  Engine->CreatedCount = 0;
+  RecordTime(Start, &Engine->Totals.SecondsCreations);
+}
+
 void SkyLightOnChunkCreated(World *WorldVal, const Chunk *ChunkVal,
                             bool HadColumn, int OldTop) {
   SkyLightEngine *Engine = WorldVal->SkyLight;
   int X = ChunkVal->ChunkX;
   int Y = ChunkVal->ChunkY;
   int Z = ChunkVal->ChunkZ;
-  if (Engine == (SkyLightEngine *)0 || (HadColumn && Y <= OldTop + 1)) {
+  if (Engine == (SkyLightEngine *)0 || (HadColumn && Y <= OldTop)) {
+    return;
+  }
+  if (Engine->BatchingCreations) {
+    if (!Reserve((void **)&Engine->Created, &Engine->CreatedCapacity,
+                 sizeof(CreatedColumn), Engine->CreatedCount + 1)) {
+      Engine->Failed = true;
+      return;
+    }
+    Engine->Created[Engine->CreatedCount] =
+        (CreatedColumn){.ColumnX = X,
+                        .ColumnZ = Z,
+                        .OldTop = OldTop,
+                        .Order = Engine->CreatedCount,
+                        .HadColumn = HadColumn};
+    Engine->CreatedCount++;
+    return;
+  }
+  if (HadColumn && Y <= OldTop + 1) {
     return;
   }
   double Start = OsGetTimeSeconds();
   BeginOp(Engine);
-  if (!HadColumn) {
-    // The column held nothing, which reads as dark; above its first chunk it
-    // is open sky now.
-    for (int Side = 0; Side < HORIZONTAL_COUNT; Side++) {
-      SetColumnSideSky(Engine, WorldVal, X, Z, HORIZONTAL_DIRS[Side], Y + 1, INT32_MAX,
-                       true);
-    }
-  } else {
-    // A chunk above a gap: the positions between the old top and it are
-    // inside the column now, read as rock.
-    for (int Gap = OldTop + 1; Gap < Y; Gap++) {
-      SetPositionSky(Engine, WorldVal, X, Gap, Z, false);
-    }
-  }
+  ApplyColumnCreation(Engine, WorldVal, X, Z, HadColumn, OldTop, Y);
   FinishOp(Engine, WorldVal);
   RecordTime(Start, &Engine->Totals.SecondsCreations);
+}
+
+void SkyLightBeginCreations(World *WorldVal) {
+  SkyLightEngine *Engine = WorldVal->SkyLight;
+  if (Engine != (SkyLightEngine *)0) {
+    Engine->BatchingCreations = true;
+  }
+}
+
+void SkyLightEndCreations(World *WorldVal) {
+  SkyLightEngine *Engine = WorldVal->SkyLight;
+  if (Engine == (SkyLightEngine *)0) {
+    return;
+  }
+  Engine->BatchingCreations = false;
+  ProcessCreations(Engine, WorldVal);
 }
 
 void SkyLightOnChunkEvicting(World *WorldVal, Chunk *ChunkVal) {

@@ -73,9 +73,13 @@ void SkyLightOnChunkGenerated(World *WorldVal, struct Chunk *ChunkVal);
 
 // A position entered the map. HadColumn and OldTop describe its column just
 // before (WorldGetLoadedColumnTop): positions whose sky/rock reading the new
-// top changes are relit beside them.
+// top changes are relit beside them. Between SkyLightBeginCreations and
+// SkyLightEndCreations this waits for the end, so a pass that creates many
+// chunks settles each column once against its final top.
 void SkyLightOnChunkCreated(World *WorldVal, const struct Chunk *ChunkVal,
                             bool HadColumn, int OldTop);
+void SkyLightBeginCreations(World *WorldVal);
+void SkyLightEndCreations(World *WorldVal);
 
 // A chunk is about to leave the map: records its light, which its lit
 // neighbours may have taken. Must be followed by SkyLightOnChunkRemoved once

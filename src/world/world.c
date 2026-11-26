@@ -1556,22 +1556,26 @@ void UpdateWorld(World *WorldVal, Vec3 PlayerPos, int RenderDist){
       PrepareIncrementalLoad(WorldVal, Volume, NewMasks, Missing);
   bool EvictionDeferred = false;
   bool AllCreated = false;
-  // Sky light settles once for every chunk this load evicts, so a neighbour
-  // that leaves in the same pass is never relit.
+  // Sky light settles once for every chunk this load evicts or creates, so
+  // neighbours leaving or rising together are never relit repeatedly.
   SkyLightBeginEvictions(WorldVal);
   if (Incremental) {
     EvictionDeferred =
         EvictLeavingChunks(WorldVal, Volume, NewMasks, Missing);
     SkyLightEndEvictions(WorldVal);
+    SkyLightBeginCreations(WorldVal);
     AllCreated = CreateMissingChunks(WorldVal, Volume, Missing);
+    SkyLightEndCreations(WorldVal);
   } else {
     static bool KeepChunk[MAX_ACTIVE_CHUNKS];
     memset(KeepChunk, 0, sizeof(KeepChunk));
     MarkUsefulChunks(WorldVal, Volume, KeepChunk);
     EvictionDeferred = EvictUnneededChunks(WorldVal, KeepChunk);
     SkyLightEndEvictions(WorldVal);
+    SkyLightBeginCreations(WorldVal);
     AllCreated =
         CreateMissingChunks(WorldVal, Volume, (const LoadLayerMask *)0);
+    SkyLightEndCreations(WorldVal);
   }
 
   WorldVal->LastLoadChunkX = PChunkX;
