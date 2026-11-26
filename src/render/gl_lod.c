@@ -25,7 +25,7 @@ enum {
   // same way.
   MESH_INITIAL_CAPACITY = 4096,
   LIST_INITIAL_CAPACITY = 1024,
-  LOD_MAX_DRAWS = 32768,
+  LOD_MAX_DRAWS = 65536,
   // A freed run stays reserved this many presented frames, so no upload can
   // overwrite vertices a frame still queued on the GPU reads.
   LOD_RELEASE_DELAY_FRAMES = 3,

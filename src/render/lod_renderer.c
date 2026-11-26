@@ -38,7 +38,7 @@ enum {
   COLUMN_READY = 1,
   COLUMN_STRIPPED = 2,
   CACHE_INITIAL = 4096,
-  MAX_DRAWS = 32768,
+  MAX_DRAWS = 65536,
   // Section mesh jobs in flight at most (see the mesh jobs below): about
   // 19 KB of prepared input each.
   MESH_JOB_SLOTS = 128,
@@ -762,8 +762,9 @@ static CacheEntry *CacheInsert(LodRendererState *State, int Level, int X, int Y,
   return &State->Cache[Idx];
 }
 
-static void EvictStale(LodRendererState *State, const LodStore *Store,
-                       uint32_t MaxAge, bool DropRetained) {
+static int EvictStale(LodRendererState *State, const LodStore *Store,
+                      uint32_t MaxAge, bool DropRetained) {
+  int Freed = 0;
   for (int Idx = 0; Idx < State->Capacity; Idx++) {
     CacheEntry *Entry = &State->Cache[Idx];
     if (Entry->Level <= 0) {
@@ -776,8 +777,10 @@ static void EvictStale(LodRendererState *State, const LodStore *Store,
       Entry->Level = SLOT_TOMBSTONE;
       State->Count--;
       State->Tombstones++;
+      Freed++;
     }
   }
+  return Freed;
 }
 
 // A section's mesh reads the 26 same-level sections around it (their faces,
@@ -1003,6 +1006,28 @@ static bool SubmitMeshJob(LodRendererState *State, SelectContext *Ctx,
 // after it was prepared is still taken: the section draws it while its next
 // job catches up, as it would any older mesh. A full arena leaves the job
 // waiting, finished, for room.
+// Discards completed mesh jobs that cannot enter a parked full arena so their
+// CPU vertex buffers and job slots do not keep waking selection passes.
+static void DropBlockedJobs(LodRendererState *State) {
+  for (int Slot = 0; Slot < MESH_JOB_SLOTS; Slot++) {
+    LodMeshJob *Job = &State->Jobs[Slot];
+    if (atomic_load_explicit(&Job->Stage, memory_order_acquire) != JOB_READY) {
+      continue;
+    }
+    CacheEntry *Entry = CacheFind(State, Job->Level, Job->X, Job->Y, Job->Z);
+    if (Entry != NULL && Entry->Job == Slot) {
+      Entry->Job = -1;
+    }
+    free(Job->Vertices);
+    Job->Vertices = NULL;
+    atomic_store_explicit(&Job->Stage, JOB_FREE, memory_order_relaxed);
+    State->JobsInFlight--;
+  }
+  if (State->JobsInFlight == 0) {
+    State->JobsBlocked = false;
+  }
+}
+
 static void CollectMeshJobs(LodRendererState *State, SelectContext *Ctx) {
   PROFILE_BEGIN(CollectStart);
   int Taken = 0;
@@ -1691,21 +1716,22 @@ void LodRendererDraw(RenderCamera Camera) {
   if (Anchored) {
     State->EvictionRounds = 0;
     State->StarvedParked = false;
+  } else if (State->StarvedParked && State->JobsInFlight > 0) {
+    DropBlockedJobs(State);
   }
-  // Starved sections are retried only once the arena has gained room and
-  // while eviction rounds remain, so a full arena costs nothing per frame.
-  // Jobs in flight keep the passes coming, which take them back as they
-  // finish; finished ones a full arena turned away wait for room the same way.
+  // Starved sections and blocked jobs wait for a new anchor once parked so a
+  // full arena cannot cycle delayed page releases into endless selection walks.
   bool ArenaMoved = RenderLodArenaGeneration() != State->StarvedGeneration;
-  bool JobsOwed = State->JobsInFlight > 0 && (!State->JobsBlocked || ArenaMoved);
+  bool JobsOwed = State->JobsInFlight > 0 &&
+                  (!State->JobsBlocked || (!State->StarvedParked && ArenaMoved));
   bool Owed = State->Stats.WaitingSections > 0 || State->PrefetchOwed ||
-              State->RefreshOwed || JobsOwed ||
+              (!State->StarvedParked && State->RefreshOwed) || JobsOwed ||
               (State->Stats.StarvedSections > 0 && !State->StarvedParked && ArenaMoved);
   if (Anchored || Owed) {
     State->Frame++;
     State->ListRevision++;
     if (State->Frame % EVICT_INTERVAL == 0U) {
-      EvictStale(State, Store, (uint32_t)EVICT_AGE, false);
+      (void)EvictStale(State, Store, (uint32_t)EVICT_AGE, false);
     }
     float Half = (float)HALF_SECTION;
     SelectContext Ctx = {
@@ -1762,17 +1788,23 @@ void LodRendererDraw(RenderCamera Camera) {
                                     .StarvedSections = Ctx.Starved};
     if (Ctx.ArenaFull) {
       // Every mesh this pass did not select goes, then, if starved sections
-      // remain nearer than selected ones, the farthest selected meshes; the
-      // starved are retried once the arena's delayed frees land.
-      EvictStale(State, Store, 0U, true);
+      // remain nearer than selected ones, the farthest selected meshes; once
+      // eviction rounds run out, park until the anchor changes.
       int Freed = 0;
       if (State->EvictionRounds < MAX_EVICTION_ROUNDS) {
         State->EvictionRounds++;
-        Freed = EvictFarthestSelected(
+        Freed = EvictStale(State, Store, 0U, true);
+        Freed += EvictFarthestSelected(
             State, (int64_t)Ctx.StarvedVertices * EVICTION_SLACK, Ctx.NearestStarved);
       }
       State->StarvedParked = Freed == 0;
       State->StarvedGeneration = RenderLodArenaGeneration();
+      if (State->StarvedParked) {
+        State->JobsBlocked = true;
+        State->PrefetchOwed = false;
+        State->RefreshOwed = false;
+        DropBlockedJobs(State);
+      }
     }
   }
   RenderLodList List = {.Draws = State->Draws,
@@ -1794,7 +1826,7 @@ bool LodRendererIdle(void) {
   const LodRendererState *State = GetLodRendererState();
   return !State->Enabled || !State->DrawOn ||
          (State->Stats.WaitingSections == 0 && !State->PrefetchOwed &&
-          (State->JobsInFlight == 0 || State->JobsBlocked));
+          (State->JobsInFlight == 0 || State->JobsBlocked || State->StarvedParked));
 }
 
 void LodRendererReadCullStats(bool Force) {

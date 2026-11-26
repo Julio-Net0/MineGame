@@ -117,7 +117,7 @@ typedef struct {
   bool ShowHelp;
 } LaunchOptions;
 
-#define LOD_ARENA_MB_DEFAULT 192
+#define LOD_ARENA_MB_DEFAULT 512
 #define LOD_ARENA_MB_MIN 4
 #define LOD_ARENA_MB_MAX 2048
 #define LOD_BYTES_PER_MB 1048576LL
