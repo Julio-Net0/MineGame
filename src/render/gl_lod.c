@@ -25,6 +25,8 @@ enum {
   // same way.
   MESH_INITIAL_CAPACITY = 4096,
   LIST_INITIAL_CAPACITY = 1024,
+  LIST_RING_SLOTS = 3,
+  COMMAND_INITIAL_CAPACITY = 16384,
   LOD_MAX_DRAWS = 65536,
   // A freed run stays reserved this many presented frames, so no upload can
   // overwrite vertices a frame still queued on the GPU reads.
@@ -219,9 +221,13 @@ typedef struct {
   GLuint Vbo;
   GLuint Vao;
   GLuint InstanceVbo;
-  GLuint MetaSsbo;
-  GLuint CullSsbo;
+  GLuint MetaSsbo[LIST_RING_SLOTS];
+  GLuint CullSsbo[LIST_RING_SLOTS];
+  int MetaCapacity[LIST_RING_SLOTS];
+  int CullCapacity[LIST_RING_SLOTS];
+  int ListRing;
   GLuint CommandBuffer;
+  size_t CommandCapacity;
   GLuint CounterBuffer;
   GLuint CoverageTex;
   // Per mesh: visible when last tested (see lod_cull.comp).
@@ -517,8 +523,8 @@ static bool CreateArena(GlLodState *State) {
   glBindVertexArray(0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
 
-  glGenBuffers(1, &State->MetaSsbo);
-  glGenBuffers(1, &State->CullSsbo);
+  glGenBuffers(LIST_RING_SLOTS, State->MetaSsbo);
+  glGenBuffers(LIST_RING_SLOTS, State->CullSsbo);
   glGenBuffers(1, &State->CommandBuffer);
   glGenBuffers(1, &State->CounterBuffer);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, State->CounterBuffer);
@@ -909,8 +915,10 @@ void GlLodShutdown(void) {
   DeleteTargets(State);
   DeleteBuffer(&State->Vbo);
   DeleteBuffer(&State->InstanceVbo);
-  DeleteBuffer(&State->MetaSsbo);
-  DeleteBuffer(&State->CullSsbo);
+  for (int Slot = 0; Slot < LIST_RING_SLOTS; Slot++) {
+    DeleteBuffer(&State->MetaSsbo[Slot]);
+    DeleteBuffer(&State->CullSsbo[Slot]);
+  }
   DeleteBuffer(&State->CommandBuffer);
   DeleteBuffer(&State->CounterBuffer);
   DeleteBuffer(&State->VisibilitySsbo);
@@ -1172,6 +1180,7 @@ static int64_t BuildSectionRecords(GlLodState *State, const RenderLodList *List,
   const RenderLodDraw *Draws = List->Draws;
   int64_t Vertices = 0;
   int Slots = 0;
+  int BlendedSections = 0;
   for (int Idx = 0; Idx < Count; Idx++) {
     if (Idx == State->ListOpaque) {
       State->ListOpaqueRuns = Slots;
@@ -1189,7 +1198,11 @@ static int64_t BuildSectionRecords(GlLodState *State, const RenderLodList *List,
     Cull[RECORD_FIRST_SLOT] = (uint32_t)Slots;
     Cull[RECORD_MESH] = (uint32_t)Draw->Mesh;
     Cull[RECORD_OPAQUE_RUNS] = (uint32_t)Record->OpaqueRunCount;
-    Cull[RECORD_BLENDED_SLOT] = UNASSIGNED_SLOT;
+    bool HasBlended = Record->RunCount > Record->OpaqueRunCount;
+    Cull[RECORD_BLENDED_SLOT] = HasBlended ? UNASSIGNED_SLOT : 0U;
+    if (HasBlended) {
+      BlendedSections++;
+    }
     Cull[RECORD_WALL_SIDES] = (uint32_t)Draw->WallSides;
     memcpy(&Cull[CULL_RECORD_HEADER], Record->Runs,
            sizeof(uint32_t) * (size_t)Record->RunCount);
@@ -1204,11 +1217,30 @@ static int64_t BuildSectionRecords(GlLodState *State, const RenderLodList *List,
   for (int Rank = 0; Rank < List->BlendCount; Rank++) {
     AssignBlendedSlots(State, List->BlendOrder[Rank], Count, &BlendedSlots);
   }
-  for (int Idx = 0; Idx < Count; Idx++) {
-    AssignBlendedSlots(State, Idx, Count, &BlendedSlots);
+  if (List->BlendCount < BlendedSections) {
+    for (int Idx = 0; Idx < Count; Idx++) {
+      AssignBlendedSlots(State, Idx, Count, &BlendedSlots);
+    }
   }
   State->ListBlendedRuns = BlendedSlots;
   return Vertices;
+}
+
+static int UploadRingSsbo(GLuint Buffer, int Capacity, int Total,
+                          size_t ElemBytes, const void *Data) {
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, Buffer);
+  if (Total > Capacity) {
+    int Grown = (Capacity > 0) ? Capacity : LIST_INITIAL_CAPACITY;
+    while (Grown < Total) {
+      Grown *= 2;
+    }
+    glBufferData(GL_SHADER_STORAGE_BUFFER,
+                 (GLsizeiptr)((size_t)Grown * ElemBytes), NULL, GL_DYNAMIC_DRAW);
+    Capacity = Grown;
+  }
+  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                  (GLsizeiptr)((size_t)Total * ElemBytes), Data);
+  return Capacity;
 }
 
 static void UploadSectionList(GlLodState *State, const RenderLodList *List) {
@@ -1220,22 +1252,32 @@ static void UploadSectionList(GlLodState *State, const RenderLodList *List) {
   State->ListOpaque = List->OpaqueCount;
   State->ListBorder = List->BorderCount;
   State->ListVertices = BuildSectionRecords(State, List, Total);
-  glBindBuffer(GL_SHADER_STORAGE_BUFFER, State->MetaSsbo);
-  glBufferData(GL_SHADER_STORAGE_BUFFER,
-               (GLsizeiptr)(sizeof(int32_t) * LOD_META_COMPONENTS * (size_t)Total),
-               State->Meta, GL_STATIC_DRAW);
-  glBindBuffer(GL_SHADER_STORAGE_BUFFER, State->CullSsbo);
-  glBufferData(GL_SHADER_STORAGE_BUFFER,
-               (GLsizeiptr)(sizeof(uint32_t) * CULL_RECORD_UINTS * (size_t)Total),
-               State->CullRecords, GL_STATIC_DRAW);
+  int Ring = (State->ListRing + 1) % LIST_RING_SLOTS;
+  State->ListRing = Ring;
+  State->MetaCapacity[Ring] =
+      UploadRingSsbo(State->MetaSsbo[Ring], State->MetaCapacity[Ring], Total,
+                     sizeof(int32_t) * LOD_META_COMPONENTS, State->Meta);
+  State->CullCapacity[Ring] =
+      UploadRingSsbo(State->CullSsbo[Ring], State->CullCapacity[Ring], Total,
+                     sizeof(uint32_t) * CULL_RECORD_UINTS, State->CullRecords);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-  glBindBuffer(GL_DRAW_INDIRECT_BUFFER, State->CommandBuffer);
-  glBufferData(GL_DRAW_INDIRECT_BUFFER,
-               (GLsizeiptr)(sizeof(LodIndirectCommand) *
-                            (((size_t)State->ListRuns * (State->HizEnabled ? 2U : 1U)) +
-                             (size_t)State->ListBlendedRuns)),
-               NULL, GL_DYNAMIC_DRAW);
-  glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+
+  size_t NeededCommands =
+      ((size_t)State->ListRuns * (State->HizEnabled ? 2U : 1U)) +
+      (size_t)State->ListBlendedRuns;
+  if (NeededCommands > State->CommandCapacity) {
+    size_t Capacity =
+        (State->CommandCapacity > 0U) ? State->CommandCapacity : COMMAND_INITIAL_CAPACITY;
+    while (Capacity < NeededCommands) {
+      Capacity *= 2U;
+    }
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, State->CommandBuffer);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER,
+                 (GLsizeiptr)(sizeof(LodIndirectCommand) * Capacity), NULL,
+                 GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    State->CommandCapacity = Capacity;
+  }
   State->HasList = true;
   State->ListRevision = List->Revision;
 }
@@ -1322,8 +1364,10 @@ static void CullSections(GlLodState *State, const LodView *View, int Phase,
   const float *ViewProj = View->ViewProj;
   const int *CameraBlock = View->CameraBlock;
   const float *CameraFrac = View->CameraFrac;
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_META, State->MetaSsbo);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_CULL, State->CullSsbo);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_META,
+                   State->MetaSsbo[State->ListRing]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_CULL,
+                   State->CullSsbo[State->ListRing]);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_COMMANDS, State->CommandBuffer);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_COUNTERS, State->CounterBuffer);
   const CullProgram *Cull = &State->Cull;
@@ -1410,7 +1454,8 @@ static void DrawPass(const GlLodState *State, int First, int Count,
 // start at slot PhaseBase and its draw counts at counter CounterBase.
 static void DrawPhase(const GlLodState *State, const GlLodFrame *Frame,
                       const LodView *View, int PhaseBase, int CounterBase) {
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_META, State->MetaSsbo);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_META,
+                   State->MetaSsbo[State->ListRing]);
   glBindBuffer(GL_DRAW_INDIRECT_BUFFER, State->CommandBuffer);
   if (State->UseIndirectCount) {
     glBindBuffer(LOD_PARAMETER_BUFFER, State->CounterBuffer);
@@ -1451,7 +1496,8 @@ static void DrawPhase(const GlLodState *State, const GlLodFrame *Frame,
 // zeroed), never a compacted one whose order would vary between frames.
 static void DrawTranslucent(const GlLodState *State, const GlLodFrame *Frame,
                             const LodView *View) {
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_META, State->MetaSsbo);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_META,
+                   State->MetaSsbo[State->ListRing]);
   glBindBuffer(GL_DRAW_INDIRECT_BUFFER, State->CommandBuffer);
   glBindVertexArray(State->Vao);
   glActiveTexture(GL_TEXTURE0 + BLOCK_UNIT);

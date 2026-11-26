@@ -19,8 +19,16 @@ enum {
   CELL_SPAN_IN_OCTANT = 2,
   // LodJournalEntry.Around bit layout: (Dx + 1) * 9 + (Dy + 1) * 3 + (Dz + 1).
   AROUND_ROW = 3,
-  AROUND_PLANE = 9
+  AROUND_PLANE = 9,
+  ROOTS_INITIAL = 256,
+  GEN_COL_INITIAL = 1024,
+  GEN_COL_LEVEL_SHIFT = 60,
+  GEN_COL_COORD_BITS = 30
 };
+
+#define GEN_COL_COORD_MASK ((UINT64_C(1) << GEN_COL_COORD_BITS) - UINT64_C(1))
+#define GEN_COL_EMPTY UINT64_C(0)
+#define GEN_COL_TOMBSTONE UINT64_MAX
 
 #define HASH_MUL_X 0x9E3779B97F4A7C15ULL
 #define HASH_MUL_Y 0xC2B2AE3D27D4EB4FULL
@@ -58,21 +66,150 @@ struct LodStoreScratch {
   LodPatch8 Patch;
 };
 
+static uint64_t GenColKey(int Level, int X, int Z) {
+  return ((uint64_t)(uint32_t)Level << (unsigned)GEN_COL_LEVEL_SHIFT) |
+         (((uint64_t)(uint32_t)X & GEN_COL_COORD_MASK) << (unsigned)GEN_COL_COORD_BITS) |
+         ((uint64_t)(uint32_t)Z & GEN_COL_COORD_MASK);
+}
+
+static unsigned GenColIndex(uint64_t Key, int Capacity) {
+  uint64_t Mixed = Key * HASH_MUL_X;
+  return (unsigned)(Mixed >> HASH_FINAL_SHIFT) & ((unsigned)Capacity - 1U);
+}
+
+static bool RehashGenCols(LodStore *Store, int Capacity) {
+  LodGenColSlot *Fresh =
+      (LodGenColSlot *)calloc((size_t)Capacity, sizeof(LodGenColSlot));
+  if (Fresh == NULL) {
+    return false;
+  }
+  unsigned Mask = (unsigned)Capacity - 1U;
+  for (int Idx = 0; Idx < Store->GenColCapacity; Idx++) {
+    LodGenColSlot Entry = Store->GenCols[Idx];
+    if (Entry.Key == GEN_COL_EMPTY || Entry.Key == GEN_COL_TOMBSTONE) {
+      continue;
+    }
+    unsigned Slot = GenColIndex(Entry.Key, Capacity);
+    while (Fresh[Slot].Key != GEN_COL_EMPTY) {
+      Slot = (Slot + 1U) & Mask;
+    }
+    Fresh[Slot] = Entry;
+  }
+  free(Store->GenCols);
+  Store->GenCols = Fresh;
+  Store->GenColCapacity = Capacity;
+  Store->GenColTombstones = 0;
+  return true;
+}
+
+static void AddGenCol(LodStore *Store, int Level, int X, int Z) {
+  if (Store->GenCols == NULL) {
+    return;
+  }
+  uint64_t Key = GenColKey(Level, X, Z);
+  unsigned Mask = (unsigned)Store->GenColCapacity - 1U;
+  unsigned Idx = GenColIndex(Key, Store->GenColCapacity);
+  int FirstTomb = -1;
+  for (int Probe = 0; Probe < Store->GenColCapacity; Probe++) {
+    LodGenColSlot *Slot = &Store->GenCols[Idx];
+    if (Slot->Key == Key) {
+      if (Slot->Count < UINT16_MAX) {
+        Slot->Count++;
+      }
+      return;
+    }
+    if (Slot->Key == GEN_COL_EMPTY) {
+      break;
+    }
+    if (Slot->Key == GEN_COL_TOMBSTONE && FirstTomb < 0) {
+      FirstTomb = (int)Idx;
+    }
+    Idx = (Idx + 1U) & Mask;
+  }
+  int Used = Store->GenColCount + Store->GenColTombstones + 1;
+  if (Used * LOAD_DENOMINATOR > Store->GenColCapacity * LOAD_NUMERATOR) {
+    bool Grow = (Store->GenColCount + 1) * 2 > Store->GenColCapacity;
+    if (!RehashGenCols(Store, Grow ? Store->GenColCapacity * 2 : Store->GenColCapacity)) {
+      return;
+    }
+    Mask = (unsigned)Store->GenColCapacity - 1U;
+    Idx = GenColIndex(Key, Store->GenColCapacity);
+    while (Store->GenCols[Idx].Key != GEN_COL_EMPTY) {
+      Idx = (Idx + 1U) & Mask;
+    }
+    FirstTomb = -1;
+  }
+  unsigned Target = (FirstTomb >= 0) ? (unsigned)FirstTomb : Idx;
+  if (Store->GenCols[Target].Key == GEN_COL_TOMBSTONE) {
+    Store->GenColTombstones--;
+  }
+  Store->GenCols[Target] = (LodGenColSlot){.Key = Key, .Count = 1};
+  Store->GenColCount++;
+}
+
+static void RemoveGenCol(LodStore *Store, int Level, int X, int Z) {
+  if (Store->GenCols == NULL) {
+    return;
+  }
+  uint64_t Key = GenColKey(Level, X, Z);
+  unsigned Mask = (unsigned)Store->GenColCapacity - 1U;
+  unsigned Idx = GenColIndex(Key, Store->GenColCapacity);
+  for (int Probe = 0; Probe < Store->GenColCapacity; Probe++) {
+    LodGenColSlot *Slot = &Store->GenCols[Idx];
+    if (Slot->Key == GEN_COL_EMPTY) {
+      return;
+    }
+    if (Slot->Key == Key) {
+      if (Slot->Count > 1U) {
+        Slot->Count--;
+      } else {
+        Slot->Key = GEN_COL_TOMBSTONE;
+        Slot->Count = 0;
+        Store->GenColCount--;
+        Store->GenColTombstones++;
+      }
+      return;
+    }
+    Idx = (Idx + 1U) & Mask;
+  }
+}
+
+static bool AppendRoot(LodStore *Store, LodStoreKey Key) {
+  if (Store->RootCount == Store->RootCapacity) {
+    int Capacity =
+        (Store->RootCapacity > 0) ? Store->RootCapacity * 2 : ROOTS_INITIAL;
+    LodStoreKey *Grown =
+        (LodStoreKey *)realloc(Store->Roots, (size_t)Capacity * sizeof(LodStoreKey));
+    if (Grown == NULL) {
+      return false;
+    }
+    Store->Roots = Grown;
+    Store->RootCapacity = Capacity;
+  }
+  Store->Roots[Store->RootCount++] = Key;
+  return true;
+}
+
 bool LodStoreInit(LodStore *Store, const LodStoreConfig *Config) {
   *Store = (LodStore){0};
   Store->Config = *Config;
   Store->Slots = AllocSlots(INITIAL_CAPACITY);
+  Store->Roots = (LodStoreKey *)malloc(sizeof(LodStoreKey) * ROOTS_INITIAL);
+  Store->GenCols = (LodGenColSlot *)calloc(GEN_COL_INITIAL, sizeof(LodGenColSlot));
   Store->Scratch = (LodStoreScratch *)malloc(sizeof(LodStoreScratch));
   Store->Encode = LodEncodeScratchCreate();
   Store->DensePool = (LodVoxel **)calloc(DENSE_POOL_MAX, sizeof(LodVoxel *));
   Store->Journal =
       (LodJournalEntry *)malloc(sizeof(LodJournalEntry) * LOD_JOURNAL_SIZE);
-  if (Store->Slots == NULL || Store->Scratch == NULL || Store->Encode == NULL ||
+  if (Store->Slots == NULL || Store->Roots == NULL || Store->GenCols == NULL ||
+      Store->Scratch == NULL || Store->Encode == NULL ||
       Store->DensePool == NULL || Store->Journal == NULL) {
     LodStoreFree(Store);
     return false;
   }
   Store->Capacity = INITIAL_CAPACITY;
+  Store->RootCapacity = ROOTS_INITIAL;
+  Store->GenColCapacity = GEN_COL_INITIAL;
   return true;
 }
 
@@ -101,6 +238,8 @@ void LodStoreFree(LodStore *Store) {
   }
   free((void *)Store->DensePool);
   free(Store->Slots);
+  free(Store->Roots);
+  free(Store->GenCols);
   free(Store->Scratch);
   free(Store->Pending);
   free(Store->Hot);
@@ -188,6 +327,13 @@ static LodSection *GetOrCreate(LodStore *Store, int Level, int X, int Y, int Z) 
   if (Store->Slots[Idx].Level == LOD_SLOT_TOMBSTONE) {
     Store->Tombstones--;
   }
+  if (Level == LOD_MAX_LEVEL) {
+    LodStoreKey RootKey = {.X = X, .Y = Y, .Z = Z, .Level = Level};
+    if (!AppendRoot(Store, RootKey)) {
+      free(Section);
+      return NULL;
+    }
+  }
   Store->Slots[Idx] = (LodStoreSlot){
       .X = X, .Y = Y, .Z = Z, .Level = Level, .Section = Section};
   Store->Count++;
@@ -198,6 +344,26 @@ const LodSection *LodStoreFind(const LodStore *Store, int Level, int X, int Y,
                                int Z) {
   int Found = FindSlot(Store, Level, X, Y, Z);
   return (Found >= 0) ? Store->Slots[Found].Section : NULL;
+}
+
+bool LodStoreHasGeneratedColumn(const LodStore *Store, int Level, int X, int Z) {
+  if (Store->GenCols == NULL || Store->GenColCount == 0) {
+    return false;
+  }
+  uint64_t Key = GenColKey(Level, X, Z);
+  unsigned Mask = (unsigned)Store->GenColCapacity - 1U;
+  unsigned Idx = GenColIndex(Key, Store->GenColCapacity);
+  for (int Probe = 0; Probe < Store->GenColCapacity; Probe++) {
+    const LodGenColSlot *Slot = &Store->GenCols[Idx];
+    if (Slot->Key == GEN_COL_EMPTY) {
+      return false;
+    }
+    if (Slot->Key == Key) {
+      return Slot->Count > 0U;
+    }
+    Idx = (Idx + 1U) & Mask;
+  }
+  return false;
 }
 
 bool LodStoreInRange(const LodStore *Store, int Level, int X, int Y, int Z) {
@@ -252,6 +418,7 @@ static uint32_t AroundOfOctants(unsigned Octants) {
 }
 
 static void EvictOutOfRange(LodStore *Store) {
+  bool EvictedRoot = false;
   for (int Idx = 0; Idx < Store->Capacity; Idx++) {
     LodStoreSlot *Slot = &Store->Slots[Idx];
     if (Slot->Level > 0 &&
@@ -259,6 +426,12 @@ static void EvictOutOfRange(LodStore *Store) {
       LodStoreKey Key = {.X = Slot->X, .Y = Slot->Y, .Z = Slot->Z,
                          .Level = Slot->Level};
       JournalChange(Store, Key, LOD_JOURNAL_AROUND_ALL);
+      if (Slot->Section->GeneratedColumn) {
+        RemoveGenCol(Store, Slot->Level, Slot->X, Slot->Z);
+      }
+      if (Slot->Level == LOD_MAX_LEVEL) {
+        EvictedRoot = true;
+      }
       if (Store->EvictHook != NULL && Slot->Section->Unsaved) {
         // The hook may take the storage, so the byte count follows what is
         // left for FreeSlotSection to subtract.
@@ -272,6 +445,16 @@ static void EvictOutOfRange(LodStore *Store) {
       Store->Tombstones++;
       Store->Evicted++;
     }
+  }
+  if (EvictedRoot) {
+    int Kept = 0;
+    for (int Idx = 0; Idx < Store->RootCount; Idx++) {
+      LodStoreKey Root = Store->Roots[Idx];
+      if (LodStoreFind(Store, Root.Level, Root.X, Root.Y, Root.Z) != NULL) {
+        Store->Roots[Kept++] = Root;
+      }
+    }
+    Store->RootCount = Kept;
   }
 }
 
@@ -946,7 +1129,11 @@ static LodWriteResult WriteWholeSection(LodStore *Store, int Level, int X, int Y
   Section->PresentCells =
       (Section->PresentCells & Protected) | (Write->PresentCells & ~Protected);
   Section->IngestedCells = Protected | (Write->IngestedCells & ~Protected);
-  Section->GeneratedColumn = Section->GeneratedColumn || Write->GeneratedColumn;
+  bool WasGenerated = Section->GeneratedColumn;
+  Section->GeneratedColumn = WasGenerated || Write->GeneratedColumn;
+  if (!WasGenerated && Section->GeneratedColumn) {
+    AddGenCol(Store, Level, X, Z);
+  }
   Section->Revision++;
   Section->Dirty = true;
   LodStoreKey Key = {.X = X, .Y = Y, .Z = Z, .Level = Level};
@@ -986,6 +1173,7 @@ void LodStoreMarkGenerated(LodStore *Store, int Level, int X, int Y, int Z) {
   if (!Section->GeneratedColumn) {
     Section->GeneratedColumn = true;
     Section->Unsaved = true;
+    AddGenCol(Store, Level, X, Z);
   }
 }
 

@@ -75,8 +75,23 @@ typedef struct {
 typedef void (*LodEvictHook)(void *User, LodStoreKey Key, LodSection *Section);
 
 typedef struct {
+  uint64_t Key;
+  uint16_t Count;
+} LodGenColSlot;
+
+typedef struct {
   LodStoreConfig Config;
   LodStoreSlot *Slots;
+  // Dense list of resident LOD_MAX_LEVEL keys so selection skips scanning the
+  // full hash table.
+  LodStoreKey *Roots;
+  int RootCount;
+  int RootCapacity;
+  // Open-addressed count of resident GeneratedColumn sections per (Level,X,Z).
+  LodGenColSlot *GenCols;
+  int GenColCapacity;
+  int GenColCount;
+  int GenColTombstones;
   // Write and palette workspaces, allocated once with the store.
   LodStoreScratch *Scratch;
   LodEncodeScratch *Encode;
@@ -170,6 +185,7 @@ bool LodStoreInRange(const LodStore *Store, int Level, int X, int Y, int Z);
 
 const LodSection *LodStoreFind(const LodStore *Store, int Level, int X, int Y,
                                int Z);
+bool LodStoreHasGeneratedColumn(const LodStore *Store, int Level, int X, int Z);
 
 // Writes Patch into the octant of the level-Level section that the level
 // (Level - 1) cell (ChildX, ChildY, ChildZ) occupies, then propagates upward.

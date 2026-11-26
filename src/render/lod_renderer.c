@@ -58,9 +58,6 @@ enum {
   EVICT_AGE = 600,
   OCTANTS = 8,
   CELLS_PER_OCTANT_AXIS = 2,
-  // Sections looked at above and below a child the store does not hold, for
-  // one showing that its column was generated whole (see ColumnGenerated).
-  COLUMN_SCAN_SECTIONS = 8,
   SLOT_EMPTY = 0,
   SLOT_TOMBSTONE = -1,
   LOAD_NUMERATOR = 3,
@@ -244,6 +241,7 @@ typedef struct {
   uint8_t *WalkKinds;
   int WalkCapacity;
   int WalkCount;
+  uint64_t OctantMasks[OCTANTS];
   int64_t EvictedForRoom;
   uint64_t JournalRead;
   LodRenderStats Stats;
@@ -308,6 +306,10 @@ typedef struct {
   int Meshed;
   int OpaqueCount;
   int BorderCount;
+  // Counts after ResolveWalk (strictly Key-ordered); entries past these came
+  // from SubmitQueued and are merged in O(N) instead of sorting the whole list.
+  int OpaqueWalkEnd;
+  int BorderWalkEnd;
   int Waiting;
   int Starved;
   int Selected;
@@ -363,6 +365,18 @@ static void FreeRendererState(LodRendererState *State) {
   *State = (LodRendererState){0};
 }
 
+static uint64_t OctantCells(int Octant) {
+  uint64_t Mask = 0;
+  int Ox = (Octant & 1) * CELLS_PER_OCTANT_AXIS;
+  int Oy = ((Octant >> 1) & 1) * CELLS_PER_OCTANT_AXIS;
+  int Oz = ((Octant >> 2) & 1) * CELLS_PER_OCTANT_AXIS;
+  for (int Cell = 0; Cell < OCTANTS; Cell++) {
+    Mask |= LodCellBit(Ox + (Cell & 1), Oy + ((Cell >> 1) & 1),
+                       Oz + ((Cell >> 2) & 1));
+  }
+  return Mask;
+}
+
 void LodRendererInit(void) {
   LodRendererState *State = GetLodRendererState();
   *State = (LodRendererState){0};
@@ -404,6 +418,9 @@ void LodRendererInit(void) {
   }
   for (int Slot = 0; Slot < MESH_JOB_SLOTS; Slot++) {
     atomic_init(&State->Jobs[Slot].Stage, JOB_FREE);
+  }
+  for (int Octant = 0; Octant < OCTANTS; Octant++) {
+    State->OctantMasks[Octant] = OctantCells(Octant);
   }
   State->Capacity = CACHE_INITIAL;
   State->Enabled = true;
@@ -1160,54 +1177,25 @@ static void WalkMark(LodRendererState *State, int Level, int X, int Y, int Z,
 
 // --- selection -------------------------------------------------------------------
 
-static uint64_t OctantCells(int Octant) {
-  uint64_t Mask = 0;
-  int Ox = (Octant & 1) * CELLS_PER_OCTANT_AXIS;
-  int Oy = ((Octant >> 1) & 1) * CELLS_PER_OCTANT_AXIS;
-  int Oz = ((Octant >> 2) & 1) * CELLS_PER_OCTANT_AXIS;
-  for (int Cell = 0; Cell < OCTANTS; Cell++) {
-    Mask |= LodCellBit(Ox + (Cell & 1), Oy + ((Cell >> 1) & 1),
-                       Oz + ((Cell >> 2) & 1));
-  }
-  return Mask;
-}
-
-// Whether the level-Level column (X, Z) was generated whole, by the synthetic
-// fill or from a cached copy of such a column: the fill flags every section of
-// a column it finished (LodSection.GeneratedColumn), and a column is evicted
-// whole, so any resident section near Y tells.
-static bool ColumnGenerated(const LodStore *Store, int Level, int X, int Y, int Z) {
-  for (int Offset = 1; Offset <= COLUMN_SCAN_SECTIONS; Offset++) {
-    const LodSection *Below = LodStoreFind(Store, Level, X, Y - Offset, Z);
-    if (Below != NULL && Below->GeneratedColumn) {
-      return true;
-    }
-    const LodSection *Above = LodStoreFind(Store, Level, X, Y + Offset, Z);
-    if (Above != NULL && Above->GeneratedColumn) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Whether every child under the section's present cells can be drawn in its
-// place. A child missing from a column generated whole holds nothing to draw:
-// each level is generated on its own, and from level 4 up a voxel's corner
-// samples reach a block past its footprint, so on a steep slope its top can
-// rise above every finer column under it, into a child section the finer
-// level holds as air and never stores. Waiting for that child kept a coarse
-// section unrefined right beside the 1:1 chunks, cut open to the sky by them.
-static bool ChildrenResident(const LodStore *Store, const LodSection *Section,
-                             int Level, int X, int Y, int Z) {
+// place, caching each looked-up child so ChildrenMeshed and recursion do not
+// probe the store again.
+static bool ChildrenResident(const LodRendererState *State,
+                             const LodStore *Store, const LodSection *Section,
+                             int Level, int X, int Y, int Z,
+                             const LodSection *OutChildren[OCTANTS]) {
   for (int Octant = 0; Octant < OCTANTS; Octant++) {
-    if ((Section->PresentCells & OctantCells(Octant)) == 0U) {
+    OutChildren[Octant] = NULL;
+    if ((Section->PresentCells & State->OctantMasks[Octant]) == 0U) {
       continue;
     }
     int ChildX = (X * 2) + (Octant & 1);
     int ChildY = (Y * 2) + ((Octant >> 1) & 1);
     int ChildZ = (Z * 2) + ((Octant >> 2) & 1);
-    if (LodStoreFind(Store, Level - 1, ChildX, ChildY, ChildZ) == NULL &&
-        !ColumnGenerated(Store, Level - 1, ChildX, ChildY, ChildZ)) {
+    const LodSection *Child = LodStoreFind(Store, Level - 1, ChildX, ChildY, ChildZ);
+    OutChildren[Octant] = Child;
+    if (Child == NULL &&
+        !LodStoreHasGeneratedColumn(Store, Level - 1, ChildX, ChildZ)) {
       return false;
     }
   }
@@ -1327,31 +1315,54 @@ static void AddBlendDraw(LodRendererState *State, const KeyedDraw *Keyed, int In
   }
 }
 
-// The draw list in selection-walk order: sections meshed this pass were
-// added after the walk, in distance order, and go back to their walk place,
-// so the list (and depth-tie order with it) never depends on which pass
-// meshed what. Opaque draws first, then border draws.
-//
-// The blended pass draws see-through faces without writing depth, so a face
-// drawn later lays over one drawn earlier wherever both pass the depth test.
-// It takes its sections far to near, as the 1:1 translucent pass takes its
-// chunks: in walk order, a sea section drawn after the sea-ice section above it
-// laid its water surface over the ice.
+// Merges the walk-ordered prefix [0, WalkEnd) with the unsorted tail
+// [WalkEnd, Count) directly into State->Draws[OutBase..].
+static void EmitOrderedDraws(LodRendererState *State, KeyedDraw *Keyed,
+                             int WalkEnd, int Count, int OutBase) {
+  if (WalkEnd >= Count) {
+    for (int Idx = 0; Idx < Count; Idx++) {
+      State->Draws[OutBase + Idx] = Keyed[Idx].Draw;
+      AddBlendDraw(State, &Keyed[Idx], OutBase + Idx);
+    }
+    return;
+  }
+  int TailCount = Count - WalkEnd;
+  if (TailCount > 1) {
+    qsort(&Keyed[WalkEnd], (size_t)TailCount, sizeof(KeyedDraw), CompareKeyed);
+  }
+  int Left = 0;
+  int Right = WalkEnd;
+  int Out = OutBase;
+  while (Left < WalkEnd && Right < Count) {
+    const KeyedDraw *Pick =
+        (Keyed[Left].Key <= Keyed[Right].Key) ? &Keyed[Left++] : &Keyed[Right++];
+    State->Draws[Out] = Pick->Draw;
+    AddBlendDraw(State, Pick, Out);
+    Out++;
+  }
+  while (Left < WalkEnd) {
+    State->Draws[Out] = Keyed[Left].Draw;
+    AddBlendDraw(State, &Keyed[Left], Out);
+    Left++;
+    Out++;
+  }
+  while (Right < Count) {
+    State->Draws[Out] = Keyed[Right].Draw;
+    AddBlendDraw(State, &Keyed[Right], Out);
+    Right++;
+    Out++;
+  }
+}
+
 static void AssembleDraws(LodRendererState *State, const SelectContext *Ctx) {
-  if (Ctx->PendingCount > 0) {
-    qsort(State->OpaqueKeyed, (size_t)Ctx->OpaqueCount, sizeof(KeyedDraw), CompareKeyed);
-    qsort(State->BorderKeyed, (size_t)Ctx->BorderCount, sizeof(KeyedDraw), CompareKeyed);
-  }
   State->BlendCount = 0;
-  for (int Idx = 0; Idx < Ctx->OpaqueCount; Idx++) {
-    State->Draws[Idx] = State->OpaqueKeyed[Idx].Draw;
-    AddBlendDraw(State, &State->OpaqueKeyed[Idx], Idx);
+  EmitOrderedDraws(State, State->OpaqueKeyed, Ctx->OpaqueWalkEnd, Ctx->OpaqueCount, 0);
+  EmitOrderedDraws(State, State->BorderKeyed, Ctx->BorderWalkEnd, Ctx->BorderCount,
+                   Ctx->OpaqueCount);
+  if (State->BlendCount > 1) {
+    qsort(State->BlendDraws, (size_t)State->BlendCount, sizeof(BlendDraw),
+          CompareFarToNear);
   }
-  for (int Idx = 0; Idx < Ctx->BorderCount; Idx++) {
-    State->Draws[Ctx->OpaqueCount + Idx] = State->BorderKeyed[Idx].Draw;
-    AddBlendDraw(State, &State->BorderKeyed[Idx], Ctx->OpaqueCount + Idx);
-  }
-  qsort(State->BlendDraws, (size_t)State->BlendCount, sizeof(BlendDraw), CompareFarToNear);
   for (int Rank = 0; Rank < State->BlendCount; Rank++) {
     State->BlendOrder[Rank] = State->BlendDraws[Rank].Index;
   }
@@ -1433,19 +1444,23 @@ static void WalkAppend(LodRendererState *State, SelectContext *Ctx,
 // children without meshes then left it empty, sky showing through, for as
 // many frames as meshing them took.
 static bool ChildrenMeshed(LodRendererState *State, SelectContext *Ctx,
-                           const LodSection *Section, int Level, int X, int Y,
-                           int Z) {
+                           const LodSection *Section,
+                           const LodSection *const Children[OCTANTS], int Level,
+                           int X, int Y, int Z) {
   bool Meshed = true;
   for (int Octant = 0; Octant < OCTANTS; Octant++) {
-    if ((Section->PresentCells & OctantCells(Octant)) == 0U) {
+    if ((Section->PresentCells & State->OctantMasks[Octant]) == 0U) {
+      continue;
+    }
+    const LodSection *Child = Children[Octant];
+    if (Child == NULL || Child->PresentCells == 0U) {
       continue;
     }
     int ChildX = (X * 2) + (Octant & 1);
     int ChildY = (Y * 2) + ((Octant >> 1) & 1);
     int ChildZ = (Z * 2) + ((Octant >> 2) & 1);
-    const LodSection *Child = LodStoreFind(Ctx->Store, Level - 1, ChildX, ChildY, ChildZ);
     const CacheEntry *Entry = CacheFind(State, Level - 1, ChildX, ChildY, ChildZ);
-    if (Child == NULL || Child->PresentCells == 0U || (Entry != NULL && Entry->Built)) {
+    if (Entry != NULL && Entry->Built) {
       continue;
     }
     SectionRole Role = RoleOf(State, Ctx, Level - 1, ChildX, ChildY, ChildZ);
@@ -1462,9 +1477,9 @@ static bool ChildrenMeshed(LodRendererState *State, SelectContext *Ctx,
   return Meshed;
 }
 
-static void SelectSection(LodRendererState *State, SelectContext *Ctx, int Level,
-                          int X, int Y, int Z) {
-  const LodSection *Section = LodStoreFind(Ctx->Store, Level, X, Y, Z);
+static void SelectSection(LodRendererState *State, SelectContext *Ctx,
+                          const LodSection *Section, int Level, int X, int Y,
+                          int Z) {
   if (Section == NULL) {
     return;
   }
@@ -1475,8 +1490,9 @@ static void SelectSection(LodRendererState *State, SelectContext *Ctx, int Level
   bool Refine = Role.Coverage == COVERAGE_PARTIAL || CameraIsNear(Ctx, Level, X, Z) ||
                 (Role.UnderChunks && NearHandOff(Ctx, Level, X, Z));
   bool StandIn = false;
+  const LodSection *Children[OCTANTS];
   if (Level > 1 && Refine &&
-      ChildrenResident(Ctx->Store, Section, Level, X, Y, Z)) {
+      ChildrenResident(State, Ctx->Store, Section, Level, X, Y, Z, Children)) {
     // A section with a mesh stands in for its children until they have
     // theirs, and keeps that mesh while refined for the next time. Only a
     // mesh of its current content: one kept from before the section filled
@@ -1488,7 +1504,7 @@ static void SelectSection(LodRendererState *State, SelectContext *Ctx, int Level
     }
     bool OwnCurrent = Own != NULL && Own->Revision == Section->Revision;
     StandIn = OwnCurrent && Own->Mesh != RENDER_LOD_MESH_INVALID &&
-              !ChildrenMeshed(State, Ctx, Section, Level, X, Y, Z);
+              !ChildrenMeshed(State, Ctx, Section, Children, Level, X, Y, Z);
     if (Own != NULL && !OwnCurrent && Section->PresentCells != 0U) {
       WalkAppend(State, Ctx,
                  (PendingMesh){.Section = Section, .Level = Level, .X = X, .Y = Y,
@@ -1498,8 +1514,16 @@ static void SelectSection(LodRendererState *State, SelectContext *Ctx, int Level
     if (!StandIn) {
       WalkMark(State, Level, X, Y, Z, WALK_REFINED);
       for (int Octant = 0; Octant < OCTANTS; Octant++) {
-        SelectSection(State, Ctx, Level - 1, (X * 2) + (Octant & 1),
-                      (Y * 2) + ((Octant >> 1) & 1), (Z * 2) + ((Octant >> 2) & 1));
+        int ChildX = (X * 2) + (Octant & 1);
+        int ChildY = (Y * 2) + ((Octant >> 1) & 1);
+        int ChildZ = (Z * 2) + ((Octant >> 2) & 1);
+        const LodSection *Child =
+            ((Section->PresentCells & State->OctantMasks[Octant]) != 0U)
+                ? Children[Octant]
+                : LodStoreFind(Ctx->Store, Level - 1, ChildX, ChildY, ChildZ);
+        if (Child != NULL) {
+          SelectSection(State, Ctx, Child, Level - 1, ChildX, ChildY, ChildZ);
+        }
       }
       return;
     }
@@ -1521,11 +1545,9 @@ static void SelectSection(LodRendererState *State, SelectContext *Ctx, int Level
 
 // The wall sides (RenderLodDraw.WallSides) of a selected section whose
 // neighbour on its level is not drawn itself while its region is: refined
-// into finer sections, or inside a coarser selected one. A neighbour no walk
-// reached (under 1:1 chunks, or holding nothing to draw) is no transition.
-// Only sides: the surface steps between levels show from above as cracks in a
-// side, while a top or bottom face at a transition would lay a section-wide
-// sheet of buried rock under the sea.
+// into finer sections, or inside a coarser selected one. Any ancestor shared
+// with Walk itself was refined to reach Walk, so the upward walk stops at the
+// lowest common ancestor.
 static unsigned TransitionWalls(const LodRendererState *State, const PendingMesh *Walk) {
   // Wall order: -X, +X, +Z, -Z.
   static const int SIDES[RENDER_LOD_WALL_SIDES][3] = {
@@ -1540,8 +1562,13 @@ static unsigned TransitionWalls(const LodRendererState *State, const PendingMesh
     for (int Level = Walk->Level + 1; Kind == WALK_NONE && Level <= LOD_MAX_LEVEL;
          Level++) {
       int Shift = Level - Walk->Level;
-      Kind = WalkFind(State, Level, LodFloorShift(X, Shift), LodFloorShift(Y, Shift),
-                      LodFloorShift(Z, Shift));
+      int ParentX = LodFloorShift(X, Shift);
+      int ParentZ = LodFloorShift(Z, Shift);
+      if (ParentX == LodFloorShift(Walk->X, Shift) &&
+          ParentZ == LodFloorShift(Walk->Z, Shift)) {
+        break;
+      }
+      Kind = WalkFind(State, Level, ParentX, LodFloorShift(Y, Shift), ParentZ);
       Transition = Kind == WALK_SELECTED;
     }
     if (Transition) {
@@ -1558,7 +1585,9 @@ static unsigned TransitionWalls(const LodRendererState *State, const PendingMesh
 static void ResolveWalk(LodRendererState *State, SelectContext *Ctx) {
   for (int Idx = 0; Idx < Ctx->WalkedCount; Idx++) {
     PendingMesh Walk = State->Walked[Idx];
-    Walk.WallSides = (uint8_t)TransitionWalls(State, &Walk);
+    if (!Walk.Prefetch && !Walk.Refresh) {
+      Walk.WallSides = (uint8_t)TransitionWalls(State, &Walk);
+    }
     CacheEntry *Entry = CacheFind(State, Walk.Level, Walk.X, Walk.Y, Walk.Z);
     if (Entry != NULL && !Walk.Refresh) {
       Entry->LastFrame = State->Frame;
@@ -1572,6 +1601,8 @@ static void ResolveWalk(LodRendererState *State, SelectContext *Ctx) {
       State->PendingMeshes[Ctx->PendingCount++] = Walk;
     }
   }
+  Ctx->OpaqueWalkEnd = Ctx->OpaqueCount;
+  Ctx->BorderWalkEnd = Ctx->BorderCount;
 }
 
 // Nearest first; ties resolved by position so the order never depends on the
@@ -1763,10 +1794,11 @@ void LodRendererDraw(RenderCamera Camera) {
     CollectMeshJobs(State, &Ctx);
     double CollectSeconds = OsGetTimeSeconds() - CollectStart;
     WalkReset(State);
-    for (int Idx = 0; Idx < Store->Capacity; Idx++) {
-      const LodStoreSlot *Slot = &Store->Slots[Idx];
-      if (Slot->Level == LOD_MAX_LEVEL) {
-        SelectSection(State, &Ctx, LOD_MAX_LEVEL, Slot->X, Slot->Y, Slot->Z);
+    for (int Idx = 0; Idx < Store->RootCount; Idx++) {
+      LodStoreKey Root = Store->Roots[Idx];
+      const LodSection *Section = LodStoreFind(Store, Root.Level, Root.X, Root.Y, Root.Z);
+      if (Section != NULL) {
+        SelectSection(State, &Ctx, Section, Root.Level, Root.X, Root.Y, Root.Z);
       }
     }
     ResolveWalk(State, &Ctx);
