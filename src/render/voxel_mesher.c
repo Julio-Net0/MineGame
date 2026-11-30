@@ -802,19 +802,15 @@ static void ScanGreedyMask(FaceMaskData Mask[CHUNK_SIZE][CHUNK_SIZE],
     }
 }
 
-// A skirt is the side face of a LOD voxel toward a solid neighbour within
-// LOD_SKIRT_DEPTH voxels of the open cell above it, across a chunk column
-// plane. The border pass cuts a section at those planes (every voxel in a 1:1
-// column is discarded), and a covered voxel's top can stand above the real
-// terrain it stands for (a level-1 voxel is two blocks tall): the face that
-// closes the step from the open side was culled against that voxel, so
-// without the skirt the view runs into the section's hollow interior and
-// shows the sky. Only the border pass draws skirts, and only toward a 1:1
-// column; anywhere else they would hide inside the neighbour's top voxel.
-// See-through faces get none: they would lay a second water surface where
-// the view already crossed the 1:1 one.
-enum { LOD_SKIRT_DEPTH = 4 };
-
+// A skirt is the side face of a LOD voxel toward a solid neighbour across a
+// chunk column plane. The border pass cuts a section at those planes (every
+// voxel in a 1:1 column is discarded), and the covered 1:1 terrain can sit
+// below the LOD surface or open into an overhang/cave deeper than a few
+// voxels: the face that closes the cut was culled against that solid neighbour,
+// so without a full-height skirt the view runs into the section's hollow
+// interior and shows the sky. Greedy merging collapses uniform underground
+// stone along the plane into a few quads, and only the border pass draws
+// skirts, strictly toward 1:1 columns.
 static uint32_t SkirtRowBits(const CullColumns *Cols, const FaceDir *Fd,
                              int Slice, int U) {
     int Self = Slice + 1;
@@ -829,11 +825,7 @@ static uint32_t SkirtRowBits(const CullColumns *Cols, const FaceDir *Fd,
         SelfEmits = Cols->EmitsY[Across][Self];
         NextPasses = Cols->PassesY[Across][Next];
     }
-    uint32_t NearOpen = 0;
-    for (uint32_t Depth = 1; Depth <= (uint32_t)LOD_SKIRT_DEPTH; Depth++) {
-        NearOpen |= NextPasses >> Depth;
-    }
-    uint32_t Skirts = SelfEmits & ~NextPasses & NearOpen & CULL_INTERIOR_BITS;
+    uint32_t Skirts = SelfEmits & ~NextPasses & CULL_INTERIOR_BITS;
     return (Skirts >> 1U) & CULL_LOCAL_BITS;
 }
 
