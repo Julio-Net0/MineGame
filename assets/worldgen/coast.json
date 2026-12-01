@@ -1,0 +1,11 @@
+{
+  "detail": { "amplitude": 600, "band": 1500 },
+  "fjords": { "depth": 2500, "band": 2000, "seaBand": 250, "sharpness": 2, "maskThreshold": 0, "maskFade": 0.2 },
+  "deepIslands": { "threshold": 0.9, "gateNone": -2000, "gateFull": -3000, "flank": 30 },
+  "archipelago": { "threshold": 0.85, "gateNone": -150, "gateFull": -400, "outerFull": -1200, "outerNone": -1800, "flank": 30 },
+  "hotspots": {
+    "cell": 3500, "chance": 0.06, "minCount": 3, "maxCount": 6, "spacing": 420,
+    "minRadius": 80, "maxRadius": 350, "peakFraction": 0.75, "wobble": 0.35,
+    "gateNone": -1500, "gateFull": -2500, "flank": 15
+  }
+}

@@ -4,6 +4,7 @@
 #include "persistence/world_save.h"
 #include "server/noise_selftest.h"
 #include "world/chunk.h"
+#include "world/coast_features.h"
 #include "world/feature.h"
 #include "world/block_system.h"
 #include "world/shape_modifiers.h"
@@ -1323,6 +1324,11 @@ static bool RunChecks(SelfTestScratch *Scratch) {
   if (!RunNoiseChecks() || !CheckSplines() ||
       !CheckShapeModifiers(GetWorldSeed()) || !CheckFluidRows() ||
       !CheckSpawnOnLand()) {
+    return false;
+  }
+  if (!CoastFeaturesLoaded()) {
+    LogError("WORLDGEN_TEST: FAIL assets/worldgen/coast.json was not accepted, "
+             "so the world has plain coasts and no islands");
     return false;
   }
   if (!NoisePreparedMatches(PREPARED_SAMPLES)) {

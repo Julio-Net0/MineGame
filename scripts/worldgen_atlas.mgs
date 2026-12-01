@@ -8,9 +8,11 @@
 #
 # Each pass writes <name>_mask.png, <name>_relief.png, <name>_biome.png (unless
 # "terrain") and <name>_atlas.json:
+#   world2m: 2M blocks at 2048 blocks per pixel (1024 px), terrain only: the
+#          gate pass for ocean share. The ~120k continent size field biases
+#          regions on purpose, so smaller windows drift off the world share.
 #   world512: 512k blocks at 512 blocks per pixel (1024 px), terrain only:
-#          the gate pass for ocean share and continent extent (a 128k window
-#          holds too few continent wavelengths for a stable share).
+#          continent extent quantiles (p10, p50, p90, max).
 #   world: 128k blocks at 128 blocks per pixel (1024 px): ocean share,
 #          continents and the nearest-continent gap.
 #   islands: 64k at 32 blocks per pixel (2048 px): island size
@@ -20,6 +22,7 @@
 #          reference slope histogram.
 # The atlas never touches chunks, so it runs before the world loads.
 
+worldgen_atlas world2m spawn spawn 2097152 2048 terrain
 worldgen_atlas world512 spawn spawn 524288 512 terrain
 worldgen_atlas world spawn spawn 131072 128
 worldgen_atlas islands spawn spawn 65536 32

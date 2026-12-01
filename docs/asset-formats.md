@@ -220,18 +220,35 @@ Land and sea come from two `gradient` fields in `noise.json` and the `continent`
   "oceanShare": 0.68,
   "cdf": "assets/worldgen/continent_cdf.json",
   "minGradient": 0.0001,
+  "maxGradient": 0.00015,
   "coastClamp": 8000,
+  "sizeCdf": "assets/worldgen/continent_size_cdf.json",
+  "sizeAmplitude": 0.85,
   "channelCdf": "assets/worldgen/continent_channel_cdf.json",
   "channelDepth": 1.0,
-  "channelWidth": 0.5
+  "channelWidth": 0.7
 }
 ```
 
-- The continent value is `v = n - channelDepth * bump(m / channelWidth)`, where `n` is the `continent` field, `m` the `continentChannel` field and `bump(x) = (1 - x^2)^2` for `|x| < 1`. The channels cut ocean along the zero lines of `m`, which keeps continents apart where `n` alone would join them.
-- The threshold `t` is solved at load from both CDF tables so that `oceanShare` of the world lies below it. Rebuild both tables after any change to either field.
-- The signed coast distance in blocks is `S = (v - t) / max(|grad v|, minGradient)`, clamped to `±coastClamp`, positive on land. It is evaluated exactly on a 32-block grid and blended bilinearly between grid nodes; every caller (shape, biomes, spawn, LOD, atlas) reads that blend.
+- The continent value is `v = n - channelDepth * bump(m / channelWidth) + sizeAmplitude * M`, where `n` is the `continent` field, `m` the `continentChannel` field, `M` the very slow `continentSize` field and `bump(x) = (1 - x^2)^2` for `|x| < 1`. The channels cut ocean along the zero lines of `m`, which keeps continents apart where `n` alone would join them; `M` makes some regions land-rich (supercontinent clusters) and others open ocean.
+- The threshold `t` is solved at load from the three CDF tables so that `oceanShare` of the world lies below it. Rebuild a table after any change to its field. Regions drift from the world share on purpose, so the ocean share is judged on the atlas's 2M-block pass.
+- The continent's signed coast distance in blocks is `(v - t) / clamp(|grad v|, minGradient, maxGradient)`, clamped to `±coastClamp`, positive on land. The ceiling keeps the estimate from collapsing where the warp folds the field (false shallow bands far offshore). It is evaluated exactly on a 32-block grid and blended bilinearly between grid nodes.
+- The coast features of `coast.json` (below) then shape S per column. Every caller (shape, biomes, spawn, LOD, atlas) reads the result through `SampleCoastDistance`.
 
 Two spline coordinates carry it: `coast` (S) and `continentalness_noise` (the older `continentalness` noise field, now an inland detail input). The `continentalness` root spline maps them to the continentalness axis that biome selection and the landform modifiers read; it may not read `continentalness` itself. `baseHeight` uses `coast` for the bathymetry (abyss, continental slope, shelf, shoreface) and nests the land splines at `coast` 0.
+
+### `assets/worldgen/coast.json`
+
+Coast features, all in blocks of S, with their noise fields (`coastDetail`, `coastFjord`, `coastFjordMask`, `islandDeep`, `islandArchipelago`, all `gradient` kind) in `noise.json`. A missing or rejected file leaves plain coasts and no islands.
+
+| Key | Meaning |
+|---|---|
+| `detail` | `amplitude`: largest shift of S by `coastDetail`; `band`: half-width of the band around S = 0 it applies in (bays, peninsulas). |
+| `fjords` | `depth`: how far inland an inlet cuts along the ridged `coastFjord` lines (raised to the integer `sharpness`); `band` on land and `seaBand` at sea; only where `coastFjordMask` exceeds `maskThreshold` (fully `maskFade` above it). |
+| `deepIslands`, `archipelago` | Islands from a noise field: S = (n - `threshold`) / \|grad n\| inside the shore, times `flank` outside it. Active where the continent's S lies below `gateNone` (fully below `gateFull`) and, with `outerNone`/`outerFull`, above an outer band. |
+| `hotspots` | One chance (`chance`) per `cell` grid cell of a chain of `minCount`..`maxCount` islands `spacing` apart, shore radius shrinking from `maxRadius` to `minRadius`, profile `peakFraction * r * ((1 - d)^2 - 0.25) / 0.75` with `d` = distance / 2r, shores moved by up to `wobble` of the radius, `flank` outside the shore, gated like the noise islands. A chain must fit within one cell. |
+
+S becomes the highest of the continent's (with detail and fjords) and the islands' values, so islands get beaches, flanks and land biomes like any coast.
 
 ## Block ids and texture limits
 

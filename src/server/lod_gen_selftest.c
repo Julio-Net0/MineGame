@@ -111,6 +111,15 @@ static const AgreementMinimums AGREEMENT_MINIMUMS[] = {
      .Surface = {0.0, 88.0, 86.0, 78.0},
      .TreeOccupancy = {0.0, 97.5, 95.5, 94.0},
      .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
+    // Islands and coast detail leave the spawn regions as they were: measured
+    // L1/L2/L3 surface 91.1/87.6/79.8, tree occupancy 98.0/96.2/94.7.
+    {.Version = 8,
+     .Occupancy = {0.0, 95.0, 95.0, 95.0},
+     .TopExact = {0.0, 95.0, 95.0, 90.0},
+     .TopNear = {0.0, 98.0, 98.0, 98.0},
+     .Surface = {0.0, 88.0, 86.0, 78.0},
+     .TreeOccupancy = {0.0, 97.5, 95.5, 94.0},
+     .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
 };
 
 static const AgreementMinimums *FindAgreementMinimums(void) {

@@ -620,9 +620,10 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # borders open cells, and frustum fallback for frames whose sight lines
     # reach the open sky above the loaded columns (most R=32 poses), which the
     # horizon cull then trims (R=16 after_walk, R=32 spawn and after_walk).
-    # Version 7 (continents and oceans): the spawn sits on a mountain inland of
-    # its continent's coast; recorded from repeated identical runs.
-    7: {
+    # Version 8 (islands, coast detail, continent size variety): the spawn
+    # sits on a mountain inland of its continent's coast; recorded from
+    # repeated identical runs.
+    8: {
         8: {
             "spawn": 321,
             "far": 221,
@@ -1037,7 +1038,16 @@ BIOME_MAP_SIDE = 1024
 # share 0.142, ocean match 1.0, peak match 0.94, modifier agreement >= 0.957.
 # Version 7: 24 distinct biomes, largest land share 0.152 (Plains), ocean match
 # 1.0, peak match 0.907, modifier agreement >= 0.961.
+# Version 8: 24 distinct biomes, largest land share 0.149 (Plains), ocean match
+# 1.0, peak match 0.93, modifier agreement >= 0.961.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    8: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Shattered Hills", "Desert"),
+        "modifierMinAgreement": 0.95,
+    },
     7: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1151,18 +1161,18 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
 # lower value (better merging) passes, a higher one means translucent faces
 # stopped merging.
 EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
-    7: {
+    8: {
         # Calibrated over the continental shelf of translucent.mgs (water about
-        # 45 deep, coast about 1k blocks away). R=8 and R=16 keep the small
+        # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer
         # edge that depend on eviction order after the /tp; a real loss of
         # translucent merging multiplies the count.
-        # Nominal 2544.
-        8: 2608,
-        # Nominal 13832.
-        16: 13896,
+        # Nominal 6016.
+        8: 6080,
+        # Nominal 12096.
+        16: 12160,
         # Exact.
-        32: 50476,
+        32: 39976,
     },
 }
 

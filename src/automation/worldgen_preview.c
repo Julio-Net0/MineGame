@@ -941,6 +941,7 @@ static const double ATLAS_ISLAND_GATE_MIN = 100.0;
 static const double ATLAS_ISLAND_GATE_MAX = 1500.0;
 // Biome patches narrower than this (equivalent diameter, blocks) are speckle.
 static const double ATLAS_SPECKLE_DIAMETER = 64.0;
+static const double ATLAS_P10 = 0.1;
 static const double ATLAS_P50 = 0.5;
 static const double ATLAS_P90 = 0.9;
 static const double ATLAS_P95 = 0.95;
@@ -1611,6 +1612,8 @@ static bool AtlasAddLand(cJSON *Node, const AtlasGrid *Grid) {
         cJSON_AddNumberToObject(ContinentNode, "minEqDiameter",
                                 ATLAS_CONTINENT_DIAMETER);
         AddPatchQuantiles(ContinentNode, Continents, ContinentCount);
+        cJSON_AddNumberToObject(ContinentNode, "extentP10",
+                                SortedQuantile(Extents, ContinentCount, ATLAS_P10));
         cJSON_AddNumberToObject(ContinentNode, "extentP50",
                                 SortedQuantile(Extents, ContinentCount, ATLAS_P50));
         cJSON_AddNumberToObject(ContinentNode, "extentP90",

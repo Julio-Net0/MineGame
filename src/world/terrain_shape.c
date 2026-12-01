@@ -7,6 +7,7 @@
 #include "third_party/cJSON.h"
 #include "world/cave_fields.h"
 #include "world/chunk.h"
+#include "world/coast_features.h"
 #include "world/shape_modifiers.h"
 #include <math.h>
 #include <stdio.h>
@@ -33,6 +34,7 @@ typedef enum {
   SHAPE_FIELD_TERRAIN,
   SHAPE_FIELD_CONTINENT,
   SHAPE_FIELD_CHANNEL,
+  SHAPE_FIELD_SIZE,
   SHAPE_FIELD_COUNT
 } ShapeField;
 
@@ -66,14 +68,24 @@ typedef struct {
   // Floor on |grad n| in the coast distance, per block; keeps the estimate
   // continuous where the field flattens (saddles, extrema).
   float MinGradient;
+  // Ceiling on |grad v| in the coast distance. Where the warp folds the field
+  // its gradient spikes and the first-order distance collapses towards 0,
+  // which painted false shallow bands far offshore; capping the gradient
+  // keeps the estimate at least as far as a typical slope would put it.
+  float MaxGradient;
   // The coast distance is clamped to +-CoastClamp blocks.
   float CoastClamp;
   // Ocean channels: the continent value drops by ChannelDepth where the
   // channel field lies within ChannelWidth of zero (see ContinentValue).
   float ChannelDepth;
   float ChannelWidth;
+  // Continent size variety: the value rises by SizeAmplitude times a very
+  // low-frequency field, so some regions hold supercontinents and others open
+  // ocean, while the threshold keeps the world's ocean share exact.
+  float SizeAmplitude;
   char CdfPath[FILEIO_MAX_PATH];
   char ChannelCdfPath[FILEIO_MAX_PATH];
+  char SizeCdfPath[FILEIO_MAX_PATH];
 } ShapeData;
 
 typedef struct {
@@ -93,12 +105,12 @@ static ShapeState *GetShapeState(void) {
 static const char *const FIELD_KEYS[SHAPE_FIELD_COUNT] = {
     "continentalness", "erosion", "weirdness",
     "jagged",          "terrain", "continent",
-    "continentChannel"};
+    "continentChannel", "continentSize"};
 
 static const uint64_t FIELD_SALTS[SHAPE_FIELD_COUNT] = {
     0x5A4E0C0000000001ULL, 0x5A4E0C0000000002ULL, 0x5A4E0C0000000003ULL,
     0x5A4E0C0000000004ULL, 0x5A4E0C0000000005ULL, 0x5A4E0C0000000006ULL,
-    0x5A4E0C0000000007ULL};
+    0x5A4E0C0000000007ULL, 0x5A4E0C0000000008ULL};
 
 static const char *const COORD_NAMES[SHAPE_COORD_COUNT] = {
     "continentalness", "erosion",  "weirdness",
@@ -119,7 +131,8 @@ static void InstallDefaultFields(ShapeState *State) {
                                    {2, 0.08F, false},
                                    {4, 0.012F, true},
                                    {5, 1.0F / 28000.0F, false},
-                                   {3, 1.0F / 48000.0F, false}};
+                                   {3, 1.0F / 48000.0F, false},
+                                   {2, 1.0F / 120000.0F, false}};
   const float DEFAULT_VERTICAL_SCALE = 1.5F;
 
   for (int Field = 0; Field < SHAPE_FIELD_COUNT; Field++) {
@@ -131,6 +144,7 @@ static void InstallDefaultFields(ShapeState *State) {
   }
   State->FieldDescs[SHAPE_FIELD_CONTINENT].Kind = NOISE_KIND_GRADIENT;
   State->FieldDescs[SHAPE_FIELD_CHANNEL].Kind = NOISE_KIND_GRADIENT;
+  State->FieldDescs[SHAPE_FIELD_SIZE].Kind = NOISE_KIND_GRADIENT;
   State->TerrainVerticalScale = DEFAULT_VERTICAL_SCALE;
   State->ContinentThreshold = 0.0;
 }
@@ -305,13 +319,17 @@ static void SetDefaultContinent(ShapeData *Data) {
   const float DEFAULT_COAST_CLAMP = 8000.0F;
   Data->OceanShare = DEFAULT_OCEAN_SHARE;
   Data->MinGradient = DEFAULT_MIN_GRADIENT;
+  Data->MaxGradient = INFINITY;
   Data->CoastClamp = DEFAULT_COAST_CLAMP;
   Data->ChannelDepth = 0.0F;
   Data->ChannelWidth = 0.0F;
+  Data->SizeAmplitude = 0.0F;
   (void)snprintf(Data->CdfPath, sizeof(Data->CdfPath), "%s",
                  "assets/worldgen/continent_cdf.json");
   (void)snprintf(Data->ChannelCdfPath, sizeof(Data->ChannelCdfPath), "%s",
                  "assets/worldgen/continent_channel_cdf.json");
+  (void)snprintf(Data->SizeCdfPath, sizeof(Data->SizeCdfPath), "%s",
+                 "assets/worldgen/continent_size_cdf.json");
 }
 
 // Fallback when terrain_shape.json is missing or rejected: oceans off the
@@ -478,6 +496,8 @@ static bool ParseContinent(const cJSON *Json, ShapeData *Data,
   }
   ReadFloat(Node, "oceanShare", &Data->OceanShare);
   ReadFloat(Node, "minGradient", &Data->MinGradient);
+  ReadFloat(Node, "maxGradient", &Data->MaxGradient);
+  ReadFloat(Node, "sizeAmplitude", &Data->SizeAmplitude);
   ReadFloat(Node, "coastClamp", &Data->CoastClamp);
   ReadFloat(Node, "channelDepth", &Data->ChannelDepth);
   ReadFloat(Node, "channelWidth", &Data->ChannelWidth);
@@ -492,11 +512,18 @@ static bool ParseContinent(const cJSON *Json, ShapeData *Data,
     (void)snprintf(Data->ChannelCdfPath, sizeof(Data->ChannelCdfPath), "%s",
                    ChannelCdf->valuestring);
   }
+  const cJSON *SizeCdf = cJSON_GetObjectItemCaseSensitive(Node, "sizeCdf");
+  if (cJSON_IsString(SizeCdf) != 0) {
+    (void)snprintf(Data->SizeCdfPath, sizeof(Data->SizeCdfPath), "%s",
+                   SizeCdf->valuestring);
+  }
   if (!(Data->OceanShare > 0.0F && Data->OceanShare < 1.0F) ||
-      !(Data->MinGradient > 0.0F) || !(Data->CoastClamp > 0.0F) ||
-      !(Data->ChannelDepth >= 0.0F) || !(Data->ChannelWidth >= 0.0F)) {
-    LogError("SHAPE: %s continent needs 0 < oceanShare < 1, positive "
-             "minGradient and coastClamp, and non-negative channel settings",
+      !(Data->MinGradient > 0.0F) || !(Data->MaxGradient >= Data->MinGradient) ||
+      !(Data->CoastClamp > 0.0F) || !(Data->ChannelDepth >= 0.0F) ||
+      !(Data->ChannelWidth >= 0.0F) || !(Data->SizeAmplitude >= 0.0F)) {
+    LogError("SHAPE: %s continent needs 0 < oceanShare < 1, 0 < minGradient "
+             "<= maxGradient, a positive coastClamp, and non-negative channel "
+             "and size settings",
              FilePath);
     return false;
   }
@@ -557,34 +584,81 @@ static double ChannelBump(double Channel, double Width, double *OutSlope) {
   return Rest * Rest;
 }
 
-// Ocean share of the world for continent threshold T: the continent field n and
-// the channel field m are independent, so the share is the mean over m's
-// distribution of F_n(T + depth * bump(m)). m is read at its 256 quantile bin
-// midpoints.
-static double OceanShareAt(const NoiseCdfTable *Continent,
-                           const NoiseCdfTable *Channel, double Depth,
-                           double Width, double Threshold) {
-  if (Channel == NULL) {
-    return NoiseCdfToUniform(Continent, Threshold);
-  }
+enum {
+  // Quantile groups of the size field read by the threshold solve: its value
+  // moves slowly, so 64 representative values bound the share error far
+  // below the atlas's sampling noise.
+  SIZE_SOLVE_GROUPS = 64,
+  SIZE_SOLVE_STRIDE = NOISE_CDF_BINS / SIZE_SOLVE_GROUPS
+};
+
+// Fills Shifts with the offsets the land threshold takes over the joint
+// distribution of the channel field m and the size field M (independent of
+// the continent field n and of each other): depth * bump(m) - amplitude * M,
+// m at its 256 bin midpoints and M at SIZE_SOLVE_GROUPS group midpoints.
+// Returns the count.
+static int FillThresholdShifts(const ShapeData *Data,
+                               const NoiseCdfTable *Channel,
+                               const NoiseCdfTable *Size, double *Shifts) {
   const double HALF = 0.5;
-  double Sum = 0.0;
-  for (int Bin = 0; Bin < NOISE_CDF_BINS; Bin++) {
-    double Mid = HALF * (Channel->Quantiles[Bin] + Channel->Quantiles[Bin + 1]);
-    double Slope = 0.0;
-    double Bump = ChannelBump(Mid, Width, &Slope);
-    Sum += NoiseCdfToUniform(Continent, Threshold + (Depth * Bump));
+  int ChannelCount = (Channel != NULL) ? NOISE_CDF_BINS : 1;
+  int SizeCount = (Size != NULL) ? SIZE_SOLVE_GROUPS : 1;
+  int Count = 0;
+  for (int Bin = 0; Bin < ChannelCount; Bin++) {
+    double Bump = 0.0;
+    if (Channel != NULL) {
+      double Mid = HALF * (Channel->Quantiles[Bin] + Channel->Quantiles[Bin + 1]);
+      double Slope = 0.0;
+      Bump = ChannelBump(Mid, (double)Data->ChannelWidth, &Slope);
+    }
+    for (int Group = 0; Group < SizeCount; Group++) {
+      double Value = 0.0;
+      if (Size != NULL) {
+        int Centre = (Group * SIZE_SOLVE_STRIDE) + (SIZE_SOLVE_STRIDE / 2);
+        Value = Size->Quantiles[Centre];
+      }
+      Shifts[Count++] = ((double)Data->ChannelDepth * Bump) -
+                        ((double)Data->SizeAmplitude * Value);
+    }
   }
-  return Sum / (double)NOISE_CDF_BINS;
+  return Count;
+}
+
+// Ocean share of the world for continent threshold T: the mean over the shift
+// distribution of F_n(T + shift).
+static double OceanShareAt(const NoiseCdfTable *Continent, const double *Shifts,
+                           int Count, double Threshold) {
+  double Sum = 0.0;
+  for (int Idx = 0; Idx < Count; Idx++) {
+    Sum += NoiseCdfToUniform(Continent, Threshold + Shifts[Idx]);
+  }
+  return Sum / (double)Count;
+}
+
+// Reads an optional table; a feature whose table is missing is left out of
+// the solve, with the reason logged.
+static const NoiseCdfTable *ReadOptionalCdf(NoiseCdfTable *Out,
+                                            const NoiseFieldDesc *Desc,
+                                            const char *Path,
+                                            const char *What) {
+  if (NoiseCdfReadJson(Out, Desc, Path)) {
+    return Out;
+  }
+  LogError("SHAPE: no usable %s CDF at %s; the ocean share ignores it", What,
+           Path);
+  return NULL;
 }
 
 // The continent threshold from the fields' CDF tables, solved by bisection so
-// channels and continents together leave the configured ocean share. Without a
-// valid continent table the median of a symmetric field (0) stands in.
+// continents, channels and the size field together leave the configured ocean
+// share. Without a valid continent table the median of a symmetric field (0)
+// stands in.
 static void ResolveContinentThreshold(ShapeState *State) {
   const ShapeData *Data = &State->Data;
   static NoiseCdfTable SContinent;
   static NoiseCdfTable SChannel;
+  static NoiseCdfTable SSize;
+  static double SShifts[NOISE_CDF_BINS * SIZE_SOLVE_GROUPS];
   if (!NoiseCdfReadJson(&SContinent, &State->FieldDescs[SHAPE_FIELD_CONTINENT],
                         Data->CdfPath)) {
     State->ContinentThreshold = 0.0;
@@ -595,23 +669,28 @@ static void ResolveContinentThreshold(ShapeState *State) {
   }
   const NoiseCdfTable *Channel = NULL;
   if (Data->ChannelDepth > 0.0F && Data->ChannelWidth > 0.0F) {
-    if (NoiseCdfReadJson(&SChannel, &State->FieldDescs[SHAPE_FIELD_CHANNEL],
-                         Data->ChannelCdfPath)) {
-      Channel = &SChannel;
-    } else {
-      LogError("SHAPE: no usable channel CDF at %s; the ocean share ignores "
-               "channels",
-               Data->ChannelCdfPath);
-    }
+    Channel = ReadOptionalCdf(&SChannel, &State->FieldDescs[SHAPE_FIELD_CHANNEL],
+                              Data->ChannelCdfPath, "channel");
+  }
+  const NoiseCdfTable *Size = NULL;
+  if (Data->SizeAmplitude > 0.0F) {
+    Size = ReadOptionalCdf(&SSize, &State->FieldDescs[SHAPE_FIELD_SIZE],
+                           Data->SizeCdfPath, "continent size");
+  }
+  int ShiftCount = FillThresholdShifts(Data, Channel, Size, SShifts);
+  double LowShift = SShifts[0];
+  double HighShift = SShifts[0];
+  for (int Idx = 1; Idx < ShiftCount; Idx++) {
+    LowShift = fmin(LowShift, SShifts[Idx]);
+    HighShift = fmax(HighShift, SShifts[Idx]);
   }
   const int ITERATIONS = 64;
   const double HALF = 0.5;
-  double Low = SContinent.Quantiles[0] - (double)Data->ChannelDepth;
-  double High = SContinent.Quantiles[NOISE_CDF_BINS];
+  double Low = SContinent.Quantiles[0] - HighShift;
+  double High = SContinent.Quantiles[NOISE_CDF_BINS] - LowShift;
   for (int Step = 0; Step < ITERATIONS; Step++) {
     double Mid = HALF * (Low + High);
-    double Share = OceanShareAt(&SContinent, Channel, (double)Data->ChannelDepth,
-                                (double)Data->ChannelWidth, Mid);
+    double Share = OceanShareAt(&SContinent, SShifts, ShiftCount, Mid);
     if (Share < (double)Data->OceanShare) {
       Low = Mid;
     } else {
@@ -733,6 +812,14 @@ static NoiseGrad ContinentValue(const ShapeState *State, int GlobalX,
     Sample.Dx -= Depth * Slope * Channel.Dx;
     Sample.Dz -= Depth * Slope * Channel.Dz;
   }
+  double Amplitude = (double)State->Data.SizeAmplitude;
+  if (Amplitude > 0.0) {
+    NoiseGrad Size = NoiseSampleGrad2D(State->Fields[SHAPE_FIELD_SIZE], Seed,
+                                       GlobalX, GlobalZ, 0.0, 0.0);
+    Sample.Value += Amplitude * Size.Value;
+    Sample.Dx += Amplitude * Size.Dx;
+    Sample.Dz += Amplitude * Size.Dz;
+  }
   return Sample;
 }
 
@@ -746,6 +833,9 @@ static float CoastNode(const ShapeState *State, int NodeX, int NodeZ,
       sqrt((Sample.Dx * Sample.Dx) + (Sample.Dz * Sample.Dz));
   if (Gradient < (double)State->Data.MinGradient) {
     Gradient = (double)State->Data.MinGradient;
+  }
+  if (Gradient > (double)State->Data.MaxGradient) {
+    Gradient = (double)State->Data.MaxGradient;
   }
   double Distance = (Sample.Value - State->ContinentThreshold) / Gradient;
   double Clamp = (double)State->Data.CoastClamp;
@@ -807,11 +897,14 @@ float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed) {
   int NodeZ = FloorDivInt(GlobalZ, COAST_GRID_STEP);
   float Fx = (float)(GlobalX - (NodeX * COAST_GRID_STEP)) / (float)COAST_GRID_STEP;
   float Fz = (float)(GlobalZ - (NodeZ * COAST_GRID_STEP)) / (float)COAST_GRID_STEP;
-  return ShapeBilinear(CoastNodeCached(State, NodeX, NodeZ, Seed),
-                       CoastNodeCached(State, NodeX + 1, NodeZ, Seed),
-                       CoastNodeCached(State, NodeX, NodeZ + 1, Seed),
-                       CoastNodeCached(State, NodeX + 1, NodeZ + 1, Seed), Fx,
-                       Fz);
+  float Continent =
+      ShapeBilinear(CoastNodeCached(State, NodeX, NodeZ, Seed),
+                    CoastNodeCached(State, NodeX + 1, NodeZ, Seed),
+                    CoastNodeCached(State, NodeX, NodeZ + 1, Seed),
+                    CoastNodeCached(State, NodeX + 1, NodeZ + 1, Seed), Fx, Fz);
+  float Coast = ApplyCoastFeatures(GlobalX, GlobalZ, Seed, Continent);
+  float Clamp = State->Data.CoastClamp;
+  return fminf(fmaxf(Coast, -Clamp), Clamp);
 }
 
 ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {

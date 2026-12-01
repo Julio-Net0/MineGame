@@ -4,10 +4,13 @@
     "oceanShare": 0.68,
     "cdf": "assets/worldgen/continent_cdf.json",
     "minGradient": 0.0001,
+    "maxGradient": 0.00015,
     "coastClamp": 8000,
+    "sizeCdf": "assets/worldgen/continent_size_cdf.json",
+    "sizeAmplitude": 0.85,
     "channelCdf": "assets/worldgen/continent_channel_cdf.json",
     "channelDepth": 1.0,
-    "channelWidth": 0.5
+    "channelWidth": 0.7
   },
   "baseHeight": {
     "coordinate": "coast",

@@ -17,6 +17,54 @@
     "gain": 0.5,
     "warp": { "amplitude": 2000, "wavelength": 24000, "octaves": 2, "lacunarity": 2.0, "gain": 0.5 }
   },
+  "continentSize": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 120000,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "coastDetail": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 5,
+    "wavelength": 4096,
+    "lacunarity": 2.0,
+    "gain": 0.6
+  },
+  "coastFjord": {
+    "kind": "gradient",
+    "fractal": "ridged",
+    "octaves": 2,
+    "wavelength": 2400,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "coastFjordMask": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 1,
+    "wavelength": 12000,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "islandDeep": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 3,
+    "wavelength": 1800,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "islandArchipelago": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 3,
+    "wavelength": 900,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
   "continentalness": {
     "kind": "opensimplex2",
     "fractal": "fbm",

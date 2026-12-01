@@ -7,6 +7,7 @@
 #include "world/cave_fields.h"
 #include "world/shape_modifiers.h"
 #include "world/stone_filler.h"
+#include "world/coast_features.h"
 #include "world/terrain_shape.h"
 #include "world/worldgen_strata.h"
 #include "render/camera.h"
@@ -183,6 +184,9 @@ static bool InitGame(World **WorldVal, Player *PlayerVal, GameCamera *PlayerCame
   InitTerrainShape();
   LoadTerrainNoise("assets/worldgen/noise.json");
   LoadTerrainShape("assets/worldgen/terrain_shape.json");
+  InitCoastFeatures();
+  LoadCoastNoise("assets/worldgen/noise.json");
+  LoadCoastFeatures("assets/worldgen/coast.json");
   InitShapeModifiers();
   LoadShapeModifierNoise("assets/worldgen/noise.json");
   LoadShapeModifiers("assets/worldgen/shape_modifiers.json");

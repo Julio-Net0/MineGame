@@ -72,11 +72,12 @@ void LoadTerrainShape(const char *FilePath);
 
 ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed);
 
-// Signed coast distance of the continent field at a block column: a
-// first-order estimate (n - t) / |grad n| in blocks, positive on continents,
-// clamped to the configured range. t is the field value below which the
-// configured ocean share of the world lies (from the field's CDF table). Reads
-// only the continent field, so spawn search can scan wide areas cheaply.
+// Signed coast distance at a block column, in blocks, positive on land: the
+// continent field's first-order estimate (v - t) / |grad v| (t from the CDF
+// tables, so the configured ocean share lies below it), blended from a 32-block
+// grid, then the coast features of coast_features.h (coastline detail, fjords,
+// islands), clamped to the configured range. Reads no shape spline, so spawn
+// search can scan wide areas cheaply.
 float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed);
 
 // Deepest point the base height spline can reach (its lowest numeric value),
