@@ -9,6 +9,7 @@
 #include "world/lod/lod_ingest.h"
 #include "world/lod/lod_quality.h"
 #include "world/lod/lod_store.h"
+#include "world/terrain_shape.h"
 #include "world/worldgen_strata.h"
 
 #include <math.h>
@@ -113,15 +114,25 @@ typedef enum { WALK_NONE = 0, WALK_SELECTED, WALK_REFINED } WalkKind;
 // quality's own choice is finer again. A coarse level right at the cut
 // shows as a step along it, worse the lower the quality.
 #define HAND_OFF_REFINE 2.0F
-// Lowest terrain the hand-off band is measured for: ocean floors. Deeper
-// ground is hidden under the 1:1 area or seen only through caves. Assumes
-// shallow seas; worldgen v2 step B1 derives it from the deep ocean floor.
-#define HAND_OFF_TERRAIN_FLOOR ((float)SEA_LEVEL - 64.0F)
+// Depth below the sea surface, and below the camera, past which terrain seen
+// through water is fully dark; the hand-off band ignores ocean floor deeper
+// than both. Margin under the shape's lowest Base for the 3D noise.
+#define HAND_OFF_VISIBLE_WATER_DEPTH 64.0F
+#define HAND_OFF_FLOOR_MARGIN 16.0F
 #define CACHE_HASH_X 0x9E3779B97F4A7C15ULL
 #define CACHE_HASH_Y 0xC2B2AE3D27D4EB4FULL
 #define CACHE_HASH_Z 0x165667B19E3779F9ULL
 #define CACHE_HASH_LEVEL 0x27D4EB2F165667C5ULL
 #define CACHE_HASH_SHIFT 29U
+
+// Lowest terrain the hand-off band is measured for: the ocean floor, no
+// deeper than the worldgen shape allows, and only as deep as it can be seen
+// through water from the sea surface or from the camera. Deeper ground is
+// hidden under the 1:1 area or seen only through caves.
+static float HandOffTerrainFloor(float CameraY) {
+  float Visible = fminf((float)SEA_LEVEL, CameraY) - HAND_OFF_VISIBLE_WATER_DEPTH;
+  return fmaxf(GetShapeFloorBound() - HAND_OFF_FLOOR_MARGIN, Visible);
+}
 
 typedef enum {
   COVERAGE_NONE = 0,
@@ -2192,7 +2203,7 @@ void LodRendererDraw(RenderCamera Camera) {
       if (State->DrawOn) {
         float Radius = RenderGetNearFarPlane();
         float Above = Ctx.Camera.y - Ctx.TerrainTop;
-        float Below = Ctx.Camera.y - HAND_OFF_TERRAIN_FLOOR;
+        float Below = Ctx.Camera.y - HandOffTerrainFloor(Ctx.Camera.y);
         float NearDy = fmaxf(fmaxf(Above, -Below), 0.0F);
         float FarDy = fmaxf(fabsf(Above), fabsf(Below));
         if (NearDy < Radius) {

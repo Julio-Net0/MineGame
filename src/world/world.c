@@ -2,6 +2,7 @@
 #include "world/chunk.h"
 #include "world/chunk_worker.h"
 #include "world/sky_light.h"
+#include "world/terrain_shape.h"
 #include "persistence/world_save.h"
 #include "core/profiler.h"
 #include "core/log.h"
@@ -237,7 +238,8 @@ static const ColumnOrder *GetColumnOrder(void) {
 
 enum {
   // Underground, each layer the centre sits below the first layer under the
-  // sea-level chunk moves this many window layers from above it to below it.
+  // reference chunk (see LoadReferenceChunk) moves this many window layers
+  // from above it to below it.
   DEPTH_SHIFT_PER_LAYER = 1,
   // Layers the window keeps above the centre however deep it is, so a cavern's
   // ceiling stays loaded.
@@ -248,14 +250,27 @@ _Static_assert(MAX_LOAD_LAYERS == MAX_LOAD_LAYER_REACH + 2,
                "a window of MAX_LOAD_LAYERS layers holding the layer above the "
                "centre reaches at most MAX_LOAD_LAYER_REACH below it");
 
-// The 2V + 1 layer window around CenterY. Underground it is biased downward,
-// where the visible depth is; then it slides off the generation ceiling and the
-// bedrock floor instead of being cut there, so layers outside the world are
-// spent inside it. Each slide stops one layer short of the centre, so the
-// window always holds CenterY - 1 .. CenterY + 1.
-static void ComputeLayerWindow(int CenterY, int Vertical, int WorldLo,
-                               int WorldHi, int *OutLo, int *OutHi) {
-  int Depth = (FloorDivChunkSize(SEA_LEVEL) - 1) - CenterY;
+// The chunk layer the downward bias counts from: sea level, or the terrain
+// surface of the centre column where that lies deeper (an ocean floor), so a
+// camera diving in deep water is not treated as underground until it is below
+// the floor.
+static int LoadReferenceChunk(int CenterX, int CenterZ) {
+  int Half = CHUNK_SIZE / 2;
+  int Surface = GetPreliminarySurface((CenterX * CHUNK_SIZE) + Half,
+                                      (CenterZ * CHUNK_SIZE) + Half,
+                                      GetWorldSeed());
+  return FloorDivChunkSize((Surface < SEA_LEVEL) ? Surface : SEA_LEVEL);
+}
+
+// The 2V + 1 layer window around CenterY. Underground (below ReferenceY) it is
+// biased downward, where the visible depth is; then it slides off the
+// generation ceiling and the bedrock floor instead of being cut there, so
+// layers outside the world are spent inside it. Each slide stops one layer
+// short of the centre, so the window always holds CenterY - 1 .. CenterY + 1.
+static void ComputeLayerWindow(int CenterY, int ReferenceY, int Vertical,
+                               int WorldLo, int WorldHi, int *OutLo,
+                               int *OutHi) {
+  int Depth = (ReferenceY - 1) - CenterY;
   if (Depth > Vertical) { Depth = Vertical; }
   int Shift = Depth * DEPTH_SHIFT_PER_LAYER;
   if (Shift > Vertical - MIN_UP_LAYERS) { Shift = Vertical - MIN_UP_LAYERS; }
@@ -357,11 +372,11 @@ static void TrimToSlotBudget(LoadVolume *Volume) {
 // even outside the world. Both parts lie inside the window, which bounds the
 // layer count by MAX_LOAD_LAYERS. Layers are listed by distance from the
 // centre, below first.
-static void BuildWindowLayers(const World *WorldVal, int CenterY, int Vertical,
-                              LoadVolume *Out) {
+static void BuildWindowLayers(const World *WorldVal, int CenterY,
+                              int ReferenceY, int Vertical, LoadVolume *Out) {
   int Lo = 0;
   int Hi = 0;
-  ComputeLayerWindow(CenterY, Vertical, WorldVal->WorldLoChunkY,
+  ComputeLayerWindow(CenterY, ReferenceY, Vertical, WorldVal->WorldLoChunkY,
                      WorldVal->WorldHiChunkY, &Lo, &Hi);
   if (Lo < WorldVal->WorldLoChunkY) { Lo = WorldVal->WorldLoChunkY; }
   if (Hi > WorldVal->WorldHiChunkY) { Hi = WorldVal->WorldHiChunkY; }
@@ -422,7 +437,8 @@ static void BuildLoadVolume(World *WorldVal, int CenterX, int CenterY,
   Out->Columns = Order->Offsets;
   Out->ColumnCount = Order->PrefixCount[Radius];
   Out->NearCount = Order->PrefixCount[NearRadius];
-  BuildWindowLayers(WorldVal, CenterY, Vertical, Out);
+  BuildWindowLayers(WorldVal, CenterY, LoadReferenceChunk(CenterX, CenterZ),
+                    Vertical, Out);
 
   // A window above a near column's band leaves air between them: the band
   // stops at the highest layer that can hold anything. Absent chunks inside a
@@ -579,7 +595,8 @@ bool WorldCheckLoadVolumes(World *WorldVal) {
         Volume = GetLoadVolumeAt(WorldVal, 0, CenterY, 0, Radius);
       } else {
         WindowOnly.CenterY = CenterY;
-        BuildWindowLayers(WorldVal, CenterY, Vertical, &WindowOnly);
+        BuildWindowLayers(WorldVal, CenterY, LoadReferenceChunk(0, 0), Vertical,
+                          &WindowOnly);
       }
       if (!WindowIsValid(Volume, Vertical) ||
           (CheckBands && !BandsAreValid(WorldVal, Volume))) {
@@ -591,9 +608,10 @@ bool WorldCheckLoadVolumes(World *WorldVal) {
   }
 
   // The worked values of the cylindrical-chunk-loading spec, which assume the
-  // default strata.
+  // default strata and an origin column above sea level.
   if (WorldVal->WorldLoChunkY == SPEC_WORLD_LO &&
-      WorldVal->WorldHiChunkY == SPEC_WORLD_HI) {
+      WorldVal->WorldHiChunkY == SPEC_WORLD_HI &&
+      LoadReferenceChunk(0, 0) == FloorDivChunkSize(SEA_LEVEL)) {
     static const WindowExpectation EXPECTED[] = {
         {4, -4, 12},    {-1, -9, 7},  {-8, -22, -6},
         {-32, -33, -17}, {38, 24, 40}, {60, 59, 61},
@@ -1953,6 +1971,7 @@ void WorldGetLoadLayerRange(World *WorldVal, Vec3 Center, int RenderDist,
   Out->Lo = Volume->WindowLo;
   Out->Hi = Volume->WindowHi;
   Out->Count = Volume->LayerCount;
+  Out->ReferenceY = LoadReferenceChunk(Volume->CenterX, Volume->CenterZ);
 }
 
 void WorldGetLoadVolumeStats(World *WorldVal, Vec3 Center, int RenderDist,

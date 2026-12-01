@@ -8,7 +8,7 @@
 # with fewer pages clamps at its last row, so the extra captures repeat it; the
 # verifier reads each tab's maxScrollRow to know how many pages are real.
 
-/tp 0 90 0
+/tp ~ ~ ~
 wait loaded
 wait ticks 60
 wait loaded

@@ -16,7 +16,8 @@ bool RunNoiseChecks(void);
 bool RunNoiseSelfTest(void);
 
 // --noise-cdf: measures the field described by the JSON object in DescPath over
-// many seeds and writes its quantile table to OutPath.
+// many seeds and writes its quantile table to OutPath. "file.json#key" reads
+// the field object under key (for example noise.json#continent).
 bool RunNoiseCdfBuilder(const char *DescPath, const char *OutPath);
 
 #endif

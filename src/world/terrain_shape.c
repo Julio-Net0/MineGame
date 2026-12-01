@@ -3,6 +3,7 @@
 #include "core/hash.h"
 #include "core/log.h"
 #include "core/noise.h"
+#include "core/noise_cdf.h"
 #include "third_party/cJSON.h"
 #include "world/cave_fields.h"
 #include "world/chunk.h"
@@ -13,6 +14,10 @@
 #include <string.h>
 
 enum {
+  // Spacing in blocks of the grid the coast distance is evaluated on, and the
+  // per-thread memo of its nodes.
+  COAST_GRID_STEP = 32,
+  COAST_MEMO_SLOTS = 256,
   MAX_SPLINES = 128,
   MAX_SPLINE_POINTS = 256,
   MAX_POINTS_PER_SPLINE = 16,
@@ -26,6 +31,8 @@ typedef enum {
   SHAPE_FIELD_WEIRDNESS,
   SHAPE_FIELD_JAGGED,
   SHAPE_FIELD_TERRAIN,
+  SHAPE_FIELD_CONTINENT,
+  SHAPE_FIELD_CHANNEL,
   SHAPE_FIELD_COUNT
 } ShapeField;
 
@@ -51,7 +58,22 @@ typedef struct {
   int BaseRoot;
   int VariationRoot;
   int JaggedRoot;
+  // Continentalness from the coast distance and the continentalness noise.
+  int ContinentalnessRoot;
   float CeilingTaper;
+  // Share of the world below the continent threshold.
+  float OceanShare;
+  // Floor on |grad n| in the coast distance, per block; keeps the estimate
+  // continuous where the field flattens (saddles, extrema).
+  float MinGradient;
+  // The coast distance is clamped to +-CoastClamp blocks.
+  float CoastClamp;
+  // Ocean channels: the continent value drops by ChannelDepth where the
+  // channel field lies within ChannelWidth of zero (see ContinentValue).
+  float ChannelDepth;
+  float ChannelWidth;
+  char CdfPath[FILEIO_MAX_PATH];
+  char ChannelCdfPath[FILEIO_MAX_PATH];
 } ShapeData;
 
 typedef struct {
@@ -59,6 +81,8 @@ typedef struct {
   NoiseFieldDesc FieldDescs[SHAPE_FIELD_COUNT];
   NoiseField Fields[SHAPE_FIELD_COUNT];
   float TerrainVerticalScale;
+  // Continent value below which the ocean share of the world lies.
+  double ContinentThreshold;
 } ShapeState;
 
 static ShapeState *GetShapeState(void) {
@@ -67,14 +91,18 @@ static ShapeState *GetShapeState(void) {
 }
 
 static const char *const FIELD_KEYS[SHAPE_FIELD_COUNT] = {
-    "continentalness", "erosion", "weirdness", "jagged", "terrain"};
+    "continentalness", "erosion", "weirdness",
+    "jagged",          "terrain", "continent",
+    "continentChannel"};
 
 static const uint64_t FIELD_SALTS[SHAPE_FIELD_COUNT] = {
     0x5A4E0C0000000001ULL, 0x5A4E0C0000000002ULL, 0x5A4E0C0000000003ULL,
-    0x5A4E0C0000000004ULL, 0x5A4E0C0000000005ULL};
+    0x5A4E0C0000000004ULL, 0x5A4E0C0000000005ULL, 0x5A4E0C0000000006ULL,
+    0x5A4E0C0000000007ULL};
 
 static const char *const COORD_NAMES[SHAPE_COORD_COUNT] = {
-    "continentalness", "erosion", "weirdness", "peaks_valleys"};
+    "continentalness", "erosion",  "weirdness",
+    "peaks_valleys",   "coast",    "continentalness_noise"};
 
 // ---------------------------------------------------------------------------
 // Noise fields
@@ -89,7 +117,9 @@ static void InstallDefaultFields(ShapeState *State) {
                                    {4, 0.0015F, false},
                                    {4, 0.002F, false},
                                    {2, 0.08F, false},
-                                   {4, 0.012F, true}};
+                                   {4, 0.012F, true},
+                                   {5, 1.0F / 28000.0F, false},
+                                   {3, 1.0F / 48000.0F, false}};
   const float DEFAULT_VERTICAL_SCALE = 1.5F;
 
   for (int Field = 0; Field < SHAPE_FIELD_COUNT; Field++) {
@@ -99,7 +129,10 @@ static void InstallDefaultFields(ShapeState *State) {
     Desc.ImproveXZ = DEFAULTS[Field].ImproveXZ;
     State->FieldDescs[Field] = Desc;
   }
+  State->FieldDescs[SHAPE_FIELD_CONTINENT].Kind = NOISE_KIND_GRADIENT;
+  State->FieldDescs[SHAPE_FIELD_CHANNEL].Kind = NOISE_KIND_GRADIENT;
   State->TerrainVerticalScale = DEFAULT_VERTICAL_SCALE;
+  State->ContinentThreshold = 0.0;
 }
 
 static void DefineFields(ShapeState *State) {
@@ -250,29 +283,59 @@ static int AddConstantSpline(ShapeData *Data, float Value) {
   return Index;
 }
 
-// Fallback when terrain_shape.json is missing or rejected: oceans below zero
-// continentalness rising to low land above it, constant variation, no jags.
+// A spline of numeric points over one coordinate.
+static int AddPointSpline(ShapeData *Data, ShapeCoordinate Coordinate,
+                          const float *Locations, const float *Values,
+                          int Count) {
+  int Index = Data->SplineCount++;
+  Data->Splines[Index] = (Spline){.Coordinate = Coordinate,
+                                  .FirstPoint = Data->PointCount,
+                                  .PointCount = Count};
+  for (int Idx = 0; Idx < Count; Idx++) {
+    Data->Points[Data->PointCount++] =
+        (SplinePoint){.Location = Locations[Idx], .Value = Values[Idx],
+                      .Derivative = 0.0F, .Child = SPLINE_NONE};
+  }
+  return Index;
+}
+
+static void SetDefaultContinent(ShapeData *Data) {
+  const float DEFAULT_OCEAN_SHARE = 0.68F;
+  const float DEFAULT_MIN_GRADIENT = 1.0e-4F;
+  const float DEFAULT_COAST_CLAMP = 8000.0F;
+  Data->OceanShare = DEFAULT_OCEAN_SHARE;
+  Data->MinGradient = DEFAULT_MIN_GRADIENT;
+  Data->CoastClamp = DEFAULT_COAST_CLAMP;
+  Data->ChannelDepth = 0.0F;
+  Data->ChannelWidth = 0.0F;
+  (void)snprintf(Data->CdfPath, sizeof(Data->CdfPath), "%s",
+                 "assets/worldgen/continent_cdf.json");
+  (void)snprintf(Data->ChannelCdfPath, sizeof(Data->ChannelCdfPath), "%s",
+                 "assets/worldgen/continent_channel_cdf.json");
+}
+
+// Fallback when terrain_shape.json is missing or rejected: oceans off the
+// coast rising to low land inland, constant variation, no jags.
 static void InstallDefaultShape(ShapeData *Data) {
-  const float LOCATIONS[] = {-0.6F, -0.2F, -0.05F, 0.1F, 0.6F};
-  const float HEIGHTS[] = {-40.0F, -12.0F, 2.0F, 12.0F, 40.0F};
-  const int COUNT = (int)(sizeof(LOCATIONS) / sizeof(LOCATIONS[0]));
+  const float COAST_LOCATIONS[] = {-3000.0F, -800.0F, 0.0F, 400.0F, 3000.0F};
+  const float HEIGHTS[] = {-120.0F, -40.0F, 2.0F, 12.0F, 40.0F};
+  const float COMPAT_LOCATIONS[] = {-3000.0F, 0.0F, 3000.0F};
+  const float COMPAT_VALUES[] = {-0.6F, -0.05F, 0.6F};
+  const int BASE_POINTS = (int)(sizeof(HEIGHTS) / sizeof(HEIGHTS[0]));
+  const int COMPAT_POINTS = (int)(sizeof(COMPAT_VALUES) / sizeof(COMPAT_VALUES[0]));
   const float DEFAULT_VARIATION = 4.0F;
   const float DEFAULT_CEILING_TAPER = 64.0F;
 
   memset(Data, 0, sizeof(*Data));
-  Data->BaseRoot = Data->SplineCount++;
-  Data->Splines[Data->BaseRoot] =
-      (Spline){.Coordinate = SHAPE_COORD_CONTINENTALNESS,
-               .FirstPoint = Data->PointCount,
-               .PointCount = COUNT};
-  for (int Idx = 0; Idx < COUNT; Idx++) {
-    Data->Points[Data->PointCount++] =
-        (SplinePoint){.Location = LOCATIONS[Idx], .Value = HEIGHTS[Idx],
-                      .Derivative = 0.0F, .Child = SPLINE_NONE};
-  }
+  Data->BaseRoot = AddPointSpline(Data, SHAPE_COORD_COAST, COAST_LOCATIONS,
+                                  HEIGHTS, BASE_POINTS);
   Data->VariationRoot = AddConstantSpline(Data, DEFAULT_VARIATION);
   Data->JaggedRoot = AddConstantSpline(Data, 0.0F);
+  Data->ContinentalnessRoot =
+      AddPointSpline(Data, SHAPE_COORD_COAST, COMPAT_LOCATIONS, COMPAT_VALUES,
+                     COMPAT_POINTS);
   Data->CeilingTaper = DEFAULT_CEILING_TAPER;
+  SetDefaultContinent(Data);
 }
 
 typedef struct {
@@ -389,10 +452,63 @@ static bool ParseSpline(const ParseContext *Ctx, const cJSON *Node, int Depth,
   return true;
 }
 
+// True when spline Index or any spline nested in it reads Coordinate.
+static bool SplineReads(const ShapeData *Data, int Index,
+                        ShapeCoordinate Coordinate) {
+  const Spline *Curve = &Data->Splines[Index];
+  if (Curve->Coordinate == Coordinate) {
+    return true;
+  }
+  for (int Idx = 0; Idx < Curve->PointCount; Idx++) {
+    int Child = Data->Points[Curve->FirstPoint + Idx].Child;
+    if (Child != SPLINE_NONE && SplineReads(Data, Child, Coordinate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool ParseContinent(const cJSON *Json, ShapeData *Data,
+                           const char *FilePath) {
+  SetDefaultContinent(Data);
+  const cJSON *Node = cJSON_GetObjectItemCaseSensitive(Json, "continent");
+  if (cJSON_IsObject(Node) == 0) {
+    LogError("SHAPE: %s has no \"continent\" object", FilePath);
+    return false;
+  }
+  ReadFloat(Node, "oceanShare", &Data->OceanShare);
+  ReadFloat(Node, "minGradient", &Data->MinGradient);
+  ReadFloat(Node, "coastClamp", &Data->CoastClamp);
+  ReadFloat(Node, "channelDepth", &Data->ChannelDepth);
+  ReadFloat(Node, "channelWidth", &Data->ChannelWidth);
+  const cJSON *Cdf = cJSON_GetObjectItemCaseSensitive(Node, "cdf");
+  if (cJSON_IsString(Cdf) != 0) {
+    (void)snprintf(Data->CdfPath, sizeof(Data->CdfPath), "%s",
+                   Cdf->valuestring);
+  }
+  const cJSON *ChannelCdf =
+      cJSON_GetObjectItemCaseSensitive(Node, "channelCdf");
+  if (cJSON_IsString(ChannelCdf) != 0) {
+    (void)snprintf(Data->ChannelCdfPath, sizeof(Data->ChannelCdfPath), "%s",
+                   ChannelCdf->valuestring);
+  }
+  if (!(Data->OceanShare > 0.0F && Data->OceanShare < 1.0F) ||
+      !(Data->MinGradient > 0.0F) || !(Data->CoastClamp > 0.0F) ||
+      !(Data->ChannelDepth >= 0.0F) || !(Data->ChannelWidth >= 0.0F)) {
+    LogError("SHAPE: %s continent needs 0 < oceanShare < 1, positive "
+             "minGradient and coastClamp, and non-negative channel settings",
+             FilePath);
+    return false;
+  }
+  return true;
+}
+
 static bool ParseShapeFile(const cJSON *Json, ShapeData *Data,
                            const char *FilePath) {
-  const char *const ROOT_KEYS[] = {"baseHeight", "variation", "jaggedness"};
-  int *Roots[] = {&Data->BaseRoot, &Data->VariationRoot, &Data->JaggedRoot};
+  const char *const ROOT_KEYS[] = {"baseHeight", "variation", "jaggedness",
+                                   "continentalness"};
+  int *Roots[] = {&Data->BaseRoot, &Data->VariationRoot, &Data->JaggedRoot,
+                  &Data->ContinentalnessRoot};
 
   memset(Data, 0, sizeof(*Data));
   for (size_t Idx = 0; Idx < sizeof(ROOT_KEYS) / sizeof(ROOT_KEYS[0]); Idx++) {
@@ -406,6 +522,13 @@ static bool ParseShapeFile(const cJSON *Json, ShapeData *Data,
       return false;
     }
   }
+  if (SplineReads(Data, Data->ContinentalnessRoot,
+                  SHAPE_COORD_CONTINENTALNESS)) {
+    LogError("SHAPE: %s \"continentalness\" spline cannot read "
+             "continentalness",
+             FilePath);
+    return false;
+  }
 
   const float DEFAULT_CEILING_TAPER = 64.0F;
   Data->CeilingTaper = DEFAULT_CEILING_TAPER;
@@ -414,7 +537,90 @@ static bool ParseShapeFile(const cJSON *Json, ShapeData *Data,
     LogError("SHAPE: %s ceilingTaper must be at least 1", FilePath);
     return false;
   }
-  return true;
+  return ParseContinent(Json, Data, FilePath);
+}
+
+// Channel profile (1 - x^2)^2 for |x| < 1, x = channel value / width, and its
+// derivative with respect to the channel value.
+static double ChannelBump(double Channel, double Width, double *OutSlope) {
+  *OutSlope = 0.0;
+  if (!(Width > 0.0)) {
+    return 0.0;
+  }
+  double Unit = Channel / Width;
+  if (Unit <= -1.0 || Unit >= 1.0) {
+    return 0.0;
+  }
+  double Rest = 1.0 - (Unit * Unit);
+  const double SLOPE_FACTOR = -4.0;
+  *OutSlope = SLOPE_FACTOR * Unit * Rest / Width;
+  return Rest * Rest;
+}
+
+// Ocean share of the world for continent threshold T: the continent field n and
+// the channel field m are independent, so the share is the mean over m's
+// distribution of F_n(T + depth * bump(m)). m is read at its 256 quantile bin
+// midpoints.
+static double OceanShareAt(const NoiseCdfTable *Continent,
+                           const NoiseCdfTable *Channel, double Depth,
+                           double Width, double Threshold) {
+  if (Channel == NULL) {
+    return NoiseCdfToUniform(Continent, Threshold);
+  }
+  const double HALF = 0.5;
+  double Sum = 0.0;
+  for (int Bin = 0; Bin < NOISE_CDF_BINS; Bin++) {
+    double Mid = HALF * (Channel->Quantiles[Bin] + Channel->Quantiles[Bin + 1]);
+    double Slope = 0.0;
+    double Bump = ChannelBump(Mid, Width, &Slope);
+    Sum += NoiseCdfToUniform(Continent, Threshold + (Depth * Bump));
+  }
+  return Sum / (double)NOISE_CDF_BINS;
+}
+
+// The continent threshold from the fields' CDF tables, solved by bisection so
+// channels and continents together leave the configured ocean share. Without a
+// valid continent table the median of a symmetric field (0) stands in.
+static void ResolveContinentThreshold(ShapeState *State) {
+  const ShapeData *Data = &State->Data;
+  static NoiseCdfTable SContinent;
+  static NoiseCdfTable SChannel;
+  if (!NoiseCdfReadJson(&SContinent, &State->FieldDescs[SHAPE_FIELD_CONTINENT],
+                        Data->CdfPath)) {
+    State->ContinentThreshold = 0.0;
+    LogError("SHAPE: no usable continent CDF at %s; the ocean share falls "
+             "back to about one half",
+             Data->CdfPath);
+    return;
+  }
+  const NoiseCdfTable *Channel = NULL;
+  if (Data->ChannelDepth > 0.0F && Data->ChannelWidth > 0.0F) {
+    if (NoiseCdfReadJson(&SChannel, &State->FieldDescs[SHAPE_FIELD_CHANNEL],
+                         Data->ChannelCdfPath)) {
+      Channel = &SChannel;
+    } else {
+      LogError("SHAPE: no usable channel CDF at %s; the ocean share ignores "
+               "channels",
+               Data->ChannelCdfPath);
+    }
+  }
+  const int ITERATIONS = 64;
+  const double HALF = 0.5;
+  double Low = SContinent.Quantiles[0] - (double)Data->ChannelDepth;
+  double High = SContinent.Quantiles[NOISE_CDF_BINS];
+  for (int Step = 0; Step < ITERATIONS; Step++) {
+    double Mid = HALF * (Low + High);
+    double Share = OceanShareAt(&SContinent, Channel, (double)Data->ChannelDepth,
+                                (double)Data->ChannelWidth, Mid);
+    if (Share < (double)Data->OceanShare) {
+      Low = Mid;
+    } else {
+      High = Mid;
+    }
+  }
+  State->ContinentThreshold = HALF * (Low + High);
+  LogInfo("SHAPE: continent threshold %.6f for ocean share %.3f",
+          State->ContinentThreshold, (double)Data->OceanShare);
 }
 
 void LoadTerrainShape(const char *FilePath) {
@@ -422,6 +628,7 @@ void LoadTerrainShape(const char *FilePath) {
   cJSON *Json = ParseJsonFile(FilePath, "using the built-in shape");
   if (Json == NULL) {
     InstallDefaultShape(&State->Data);
+    ResolveContinentThreshold(State);
     return;
   }
 
@@ -437,6 +644,7 @@ void LoadTerrainShape(const char *FilePath) {
     InstallDefaultShape(&State->Data);
   }
   cJSON_Delete(Json);
+  ResolveContinentThreshold(State);
 }
 
 void InitTerrainShape(void) {
@@ -507,6 +715,105 @@ static float EvaluateSpline(const ShapeData *Data, int Index,
 // Sampling
 // ---------------------------------------------------------------------------
 
+// The continent value v = n - depth * bump(m / width) and its gradient: the
+// continent field n with ocean channels cut along the zero lines of the
+// channel field m, which keep continents apart where n alone would join them.
+static NoiseGrad ContinentValue(const ShapeState *State, int GlobalX,
+                                int GlobalZ, uint64_t Seed) {
+  NoiseGrad Sample = NoiseSampleGrad2D(State->Fields[SHAPE_FIELD_CONTINENT],
+                                       Seed, GlobalX, GlobalZ, 0.0, 0.0);
+  double Depth = (double)State->Data.ChannelDepth;
+  if (Depth > 0.0) {
+    NoiseGrad Channel = NoiseSampleGrad2D(State->Fields[SHAPE_FIELD_CHANNEL],
+                                          Seed, GlobalX, GlobalZ, 0.0, 0.0);
+    double Slope = 0.0;
+    double Bump = ChannelBump(Channel.Value, (double)State->Data.ChannelWidth,
+                              &Slope);
+    Sample.Value -= Depth * Bump;
+    Sample.Dx -= Depth * Slope * Channel.Dx;
+    Sample.Dz -= Depth * Slope * Channel.Dz;
+  }
+  return Sample;
+}
+
+// The coast distance at one node of the coast grid, from the exact continent
+// value and gradient there.
+static float CoastNode(const ShapeState *State, int NodeX, int NodeZ,
+                       uint64_t Seed) {
+  NoiseGrad Sample = ContinentValue(State, NodeX * COAST_GRID_STEP,
+                                    NodeZ * COAST_GRID_STEP, Seed);
+  double Gradient =
+      sqrt((Sample.Dx * Sample.Dx) + (Sample.Dz * Sample.Dz));
+  if (Gradient < (double)State->Data.MinGradient) {
+    Gradient = (double)State->Data.MinGradient;
+  }
+  double Distance = (Sample.Value - State->ContinentThreshold) / Gradient;
+  double Clamp = (double)State->Data.CoastClamp;
+  if (Distance > Clamp) {
+    Distance = Clamp;
+  } else if (Distance < -Clamp) {
+    Distance = -Clamp;
+  }
+  return (float)Distance;
+}
+
+typedef struct {
+  int X;
+  int Z;
+  uint64_t Seed;
+  bool Valid;
+  float Distance;
+} CoastMemoEntry;
+
+// Per-thread memo of coast grid nodes: a node serves every column of the four
+// grid cells around it, and the shape, landform and biome passes all read the
+// same columns. Pure, so a hit returns exactly what a fresh evaluation would.
+static float CoastNodeCached(const ShapeState *State, int NodeX, int NodeZ,
+                             uint64_t Seed) {
+  static _Thread_local CoastMemoEntry SMemo[COAST_MEMO_SLOTS];
+  const unsigned int HALF_BITS = 32U;
+  uint64_t Key = ((uint64_t)(uint32_t)NodeX << HALF_BITS) |
+                 (uint64_t)(uint32_t)NodeZ;
+  CoastMemoEntry *Entry =
+      &SMemo[SplitMix64(Key ^ Seed) % (uint64_t)COAST_MEMO_SLOTS];
+  if (Entry->Valid && Entry->X == NodeX && Entry->Z == NodeZ &&
+      Entry->Seed == Seed) {
+    return Entry->Distance;
+  }
+  float Distance = CoastNode(State, NodeX, NodeZ, Seed);
+  *Entry = (CoastMemoEntry){.X = NodeX,
+                            .Z = NodeZ,
+                            .Seed = Seed,
+                            .Valid = true,
+                            .Distance = Distance};
+  return Distance;
+}
+
+static int FloorDivInt(int Value, int Step) {
+  int Quotient = Value / Step;
+  if ((Value % Step != 0) && (Value < 0)) {
+    Quotient--;
+  }
+  return Quotient;
+}
+
+// The canonical coast distance is the bilinear blend of the four coast grid
+// nodes around the column. The continent and channel fields vary over
+// kilometres, so the blend differs from a per-column evaluation by a small
+// fraction of a block, while one evaluation now serves a whole grid cell.
+float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed) {
+  const ShapeState *State = GetShapeState();
+  int NodeX = FloorDivInt(GlobalX, COAST_GRID_STEP);
+  int NodeZ = FloorDivInt(GlobalZ, COAST_GRID_STEP);
+  float Fx = (float)(GlobalX - (NodeX * COAST_GRID_STEP)) / (float)COAST_GRID_STEP;
+  float Fz = (float)(GlobalZ - (NodeZ * COAST_GRID_STEP)) / (float)COAST_GRID_STEP;
+  return ShapeBilinear(CoastNodeCached(State, NodeX, NodeZ, Seed),
+                       CoastNodeCached(State, NodeX + 1, NodeZ, Seed),
+                       CoastNodeCached(State, NodeX, NodeZ + 1, Seed),
+                       CoastNodeCached(State, NodeX + 1, NodeZ + 1, Seed), Fx,
+                       Fz);
+}
+
 ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
   const ShapeState *State = GetShapeState();
   float X = (float)GlobalX;
@@ -515,7 +822,8 @@ ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
       NoiseSample2D(State->Fields[SHAPE_FIELD_WEIRDNESS], Seed, X, Z);
 
   ShapeCoords Coords;
-  Coords.Values[SHAPE_COORD_CONTINENTALNESS] =
+  Coords.Values[SHAPE_COORD_COAST] = SampleCoastDistance(GlobalX, GlobalZ, Seed);
+  Coords.Values[SHAPE_COORD_CONTINENTALNESS_NOISE] =
       NoiseSample2D(State->Fields[SHAPE_FIELD_CONTINENTALNESS], Seed, X, Z);
   Coords.Values[SHAPE_COORD_EROSION] =
       NoiseSample2D(State->Fields[SHAPE_FIELD_EROSION], Seed, X, Z);
@@ -526,7 +834,31 @@ ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
   const float FOLD_OFFSET = 2.0F;
   Coords.Values[SHAPE_COORD_PEAKS_VALLEYS] =
       1.0F - fabsf((FOLD_SCALE * fabsf(Weirdness)) - FOLD_OFFSET);
+  // The continentalness spline never reads continentalness (checked at load),
+  // so the placeholder is never seen.
+  Coords.Values[SHAPE_COORD_CONTINENTALNESS] = 0.0F;
+  Coords.Values[SHAPE_COORD_CONTINENTALNESS] =
+      EvaluateSpline(&State->Data, State->Data.ContinentalnessRoot, &Coords);
   return Coords;
+}
+
+// Lowest numeric value in spline Index and the splines nested in it.
+static float SplineMinimum(const ShapeData *Data, int Index) {
+  const Spline *Curve = &Data->Splines[Index];
+  float Lowest = INFINITY;
+  for (int Idx = 0; Idx < Curve->PointCount; Idx++) {
+    const SplinePoint *Point = &Data->Points[Curve->FirstPoint + Idx];
+    float Value = (Point->Child != SPLINE_NONE)
+                      ? SplineMinimum(Data, Point->Child)
+                      : Point->Value;
+    Lowest = fminf(Lowest, Value);
+  }
+  return Lowest;
+}
+
+float GetShapeFloorBound(void) {
+  const ShapeData *Data = &GetShapeState()->Data;
+  return SplineMinimum(Data, Data->BaseRoot);
 }
 
 // Splines and the jagged term, before any landform modifier.

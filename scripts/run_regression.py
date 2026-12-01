@@ -58,11 +58,12 @@ def chunk_layer(position_y: float) -> int:
     return math.floor(float(position_y) / CHUNK_SIZE)
 
 
-def load_layers(center_y: int, render_distance: int) -> list[int]:
+def load_layers(center_y: int, render_distance: int, reference_y: int = SEA_CHUNK_Y) -> list[int]:
     """Active chunk layers for a load centre layer, as ComputeLayerWindow and
-    BuildLoadVolume produce them."""
+    BuildLoadVolume produce them. reference_y is the layer the downward bias
+    counts from: the sea-level chunk, or the ocean floor's under deep water."""
     vertical = min(render_distance, VERTICAL_RENDER_RADIUS)
-    depth = min((SEA_CHUNK_Y - 1) - center_y, vertical)
+    depth = min((reference_y - 1) - center_y, vertical)
     shift = max(0, min(depth * DEPTH_SHIFT_PER_LAYER, vertical - MIN_UP_LAYERS))
     lo = center_y - (vertical + shift)
     hi = center_y + (vertical - shift)
@@ -83,9 +84,9 @@ def load_layers(center_y: int, render_distance: int) -> list[int]:
     return sorted(layers)
 
 
-def load_window(center_y: int, render_distance: int) -> tuple[int, int, int]:
+def load_window(center_y: int, render_distance: int, reference_y: int = SEA_CHUNK_Y) -> tuple[int, int, int]:
     """(lo, hi, layers) as the state dump's loadWindow reports them."""
-    layers = load_layers(center_y, render_distance)
+    layers = load_layers(center_y, render_distance, reference_y)
     return layers[0], layers[-1], len(layers)
 
 
@@ -619,36 +620,38 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # borders open cells, and frustum fallback for frames whose sight lines
     # reach the open sky above the loaded columns (most R=32 poses), which the
     # horizon cull then trims (R=16 after_walk, R=32 spawn and after_walk).
-    6: {
+    # Version 7 (continents and oceans): the spawn sits on a mountain inland of
+    # its continent's coast; recorded from repeated identical runs.
+    7: {
         8: {
-            "spawn": 414,
-            "far": 205,
-            "after_ticks": 205,
-            "landed": 292,
-            "after_walk": 222,
-            "after_break": 235,
-            "after_place": 235,
-            "after_jump": 235,
+            "spawn": 321,
+            "far": 221,
+            "after_ticks": 221,
+            "landed": 221,
+            "after_walk": 89,
+            "after_break": 161,
+            "after_place": 161,
+            "after_jump": 161,
         },
         16: {
-            "spawn": 957,
-            "far": 607,
-            "after_ticks": 607,
-            "landed": 892,
-            "after_walk": 986,
-            "after_break": 682,
-            "after_place": 682,
-            "after_jump": 682,
+            "spawn": 976,
+            "far": 588,
+            "after_ticks": 588,
+            "landed": 791,
+            "after_walk": 1164,
+            "after_break": 476,
+            "after_place": 476,
+            "after_jump": 476,
         },
         32: {
-            "spawn": 3094,
-            "far": 1749,
-            "after_ticks": 1749,
-            "landed": 3585,
-            "after_walk": 2515,
-            "after_break": 3014,
-            "after_place": 3014,
-            "after_jump": 3023,
+            "spawn": 2985,
+            "far": 798,
+            "after_ticks": 798,
+            "landed": 3662,
+            "after_walk": 2381,
+            "after_break": 816,
+            "after_place": 816,
+            "after_jump": 818,
         },
     },
 }
@@ -675,7 +678,12 @@ def assert_load_window(state: dict[str, Any], label: str, render_distance: int) 
     if window is None:
         return
     center_y = chunk_layer(state["player"]["position"]["y"])
-    lo, hi, layers = load_window(center_y, render_distance)
+    reference_y = window.get("referenceY", SEA_CHUNK_Y)
+    require(
+        reference_y <= SEA_CHUNK_Y,
+        f"{label}: loadWindow.referenceY {reference_y} lies above the sea-level chunk {SEA_CHUNK_Y}",
+    )
+    lo, hi, layers = load_window(center_y, render_distance, reference_y)
     actual = (window.get("lo"), window.get("hi"), window.get("layers"))
     require(
         actual == (lo, hi, layers),
@@ -777,8 +785,8 @@ def assert_idle_profiler(state: dict[str, Any], label: str) -> None:
 
 def verify_smoke(out_dir: Path, run_log: str, render_distance: int) -> None:
     require("Noclip activated" in run_log, "smoke: missing 'Noclip activated' in run.log")
-    require("Tp to X:0.0 Y:80.0 Z:0.0" in run_log, "smoke: missing teleport confirmation in run.log")
-    require("X:0.0 Y:80.0 Z:0.0" in run_log, "smoke: missing /pos output in run.log")
+    require("Tp to X:0.0 Y:360.0 Z:0.0" in run_log, "smoke: missing teleport confirmation in run.log")
+    require("X:0.0 Y:360.0 Z:0.0" in run_log, "smoke: missing /pos output in run.log")
     require(
         f"World Seed: {EXPECTED_SEED}" in run_log,
         f"smoke: expected 'World Seed: {EXPECTED_SEED}' in run.log",
@@ -1027,7 +1035,16 @@ BIOME_MAP_SIDE = 1024
 # entry fails instead of judging the new world against older numbers.
 # Version 6 measured on the regression seed: 24 distinct biomes, largest land
 # share 0.142, ocean match 1.0, peak match 0.94, modifier agreement >= 0.957.
+# Version 7: 24 distinct biomes, largest land share 0.152 (Plains), ocean match
+# 1.0, peak match 0.907, modifier agreement >= 0.961.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    7: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Shattered Hills", "Desert"),
+        "modifierMinAgreement": 0.95,
+    },
     6: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1134,19 +1151,18 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
 # lower value (better merging) passes, a higher one means translucent faces
 # stopped merging.
 EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
-    6: {
-        # Calibrated with per-column terrain bands, which load the ocean down to
-        # its floor: the disc's edge shows taller water walls at R=16 and 32,
-        # and rock left unloaded under a band hides the faces it used to show
-        # at R=8. Runs used to report a few extra quads at the cylinder's outer
-        # edge depending on eviction order after the /tp, so R=8 and R=16 keep
-        # the same small slack as before; a real loss of translucent merging
-        # jumps to >300,000 vertices.
-        8: 6396,
-        # Nominal 140424.
-        16: 140488,
+    7: {
+        # Calibrated over the continental shelf of translucent.mgs (water about
+        # 45 deep, coast about 1k blocks away). R=8 and R=16 keep the small
+        # slack the version 6 ceilings had for quads at the cylinder's outer
+        # edge that depend on eviction order after the /tp; a real loss of
+        # translucent merging multiplies the count.
+        # Nominal 2544.
+        8: 2608,
+        # Nominal 13832.
+        16: 13896,
         # Exact.
-        32: 1244744,
+        32: 50476,
     },
 }
 

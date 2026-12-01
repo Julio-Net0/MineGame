@@ -247,6 +247,9 @@ typedef struct {
   int Lo;
   int Hi;
   int Count;
+  // Layer the downward bias counts from: the sea-level chunk, or the centre
+  // column's ocean floor chunk where that lies deeper.
+  int ReferenceY;
 } LoadLayerRange;
 
 void WorldGetLoadLayerRange(World *WorldVal, Vec3 Center, int RenderDist,

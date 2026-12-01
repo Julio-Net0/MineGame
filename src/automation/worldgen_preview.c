@@ -469,7 +469,8 @@ enum {
 static const float SHAPE_QUANTILES[SHAPE_QUANTILE_COUNT] = {0.05F, 0.25F, 0.5F,
                                                             0.75F, 0.95F};
 static const char *const SHAPE_COORD_KEYS[SHAPE_COORD_COUNT] = {
-    "continentalness", "erosion", "weirdness", "peaksValleys"};
+    "continentalness", "erosion", "weirdness", "peaksValleys", "coast",
+    "continentalnessNoise"};
 
 typedef struct {
   float Quantiles[SHAPE_COORD_COUNT][SHAPE_QUANTILE_COUNT];
@@ -931,7 +932,8 @@ static const float ATLAS_SLOPE_BIN_WIDTH = 0.01F;
 static const float ATLAS_SLOPE_COARSE_EDGES[ATLAS_SLOPE_COARSE_BINS] = {
     0.0F, 0.05F, 0.1F, 0.2F, 0.35F, 0.5F, 0.7F, 1.0F, 1.4F, 2.0F};
 // Land components at least this wide (equivalent diameter, blocks) count as
-// continents; smaller ones are islands. Provisional until the B1 tuning.
+// continents; smaller ones are islands. Checked at the B1 tuning: 3000 and
+// 4000 moved the continent gap by under 10%.
 static const double ATLAS_CONTINENT_DIAMETER = 2000.0;
 static const double ATLAS_ISLAND_EDGES[ATLAS_ISLAND_BINS + 1] = {
     0.0, 100.0, 300.0, 700.0, 1500.0, 2000.0};
@@ -956,6 +958,8 @@ typedef struct {
   uint64_t Seed;
   bool Biomes;
   int *Surface;
+  // Signed coast distance of the continent field at the sampled column.
+  float *Coast;
   unsigned char *Land;
   unsigned char *Biome;
 } AtlasGrid;
@@ -1032,6 +1036,7 @@ static void *AtlasSampleRows(void *Arg) {
       int Surface = GetPreliminarySurface(X, Z, Grid->Seed);
       size_t Cell = AtlasCell(Grid, Px, Pz);
       Grid->Surface[Cell] = Surface;
+      Grid->Coast[Cell] = SampleCoastDistance(X, Z, Grid->Seed);
       Grid->Land[Cell] = (Surface > SEA_LEVEL) ? 1U : 0U;
       if (Grid->Biomes) {
         Grid->Biome[Cell] =
@@ -1816,9 +1821,56 @@ static bool AtlasAddSlope(cJSON *Node, const AtlasGrid *Grid) {
   return true;
 }
 
+static void AddCoastQuantiles(cJSON *Node, const char *Key, float *Values,
+                              int Count) {
+  static const double QUANTILES[] = {0.1, 0.5, 0.9};
+  static const char *const NAMES[] = {"p10", "p50", "p90"};
+  cJSON *Entry = cJSON_CreateObject();
+  if (Entry == NULL) {
+    return;
+  }
+  qsort(Values, (size_t)Count, sizeof(float), CompareFloats);
+  cJSON_AddNumberToObject(Entry, "samples", Count);
+  for (size_t Idx = 0; Count > 0 && Idx < sizeof(QUANTILES) / sizeof(QUANTILES[0]);
+       Idx++) {
+    int Rank = (int)(QUANTILES[Idx] * (double)(Count - 1));
+    cJSON_AddNumberToObject(Entry, NAMES[Idx], (double)Values[Rank]);
+  }
+  cJSON_AddItemToObject(Node, Key, Entry);
+}
+
+// Quantiles of the signed coast distance (blocks, positive inland) over land
+// and over sea columns: how far inland the land reaches and how wide the
+// shelves and abyssal plains are, for tuning the coast and height splines.
+static bool AtlasAddCoast(cJSON *Node, const AtlasGrid *Grid) {
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  float *Land = (float *)malloc(Count * sizeof(float));
+  float *Sea = (float *)malloc(Count * sizeof(float));
+  if (Land == NULL || Sea == NULL) {
+    free(Land);
+    free(Sea);
+    return false;
+  }
+  int LandCount = 0;
+  int SeaCount = 0;
+  for (size_t Cell = 0; Cell < Count; Cell++) {
+    if (Grid->Land[Cell]) {
+      Land[LandCount++] = Grid->Coast[Cell];
+    } else {
+      Sea[SeaCount++] = Grid->Coast[Cell];
+    }
+  }
+  AddCoastQuantiles(Node, "land", Land, LandCount);
+  AddCoastQuantiles(Node, "sea", Sea, SeaCount);
+  free(Land);
+  free(Sea);
+  return true;
+}
+
 static const AtlasMetric ATLAS_METRICS[] = {
     {"ocean", false, AtlasAddOcean},
     {"land", false, AtlasAddLand},
+    {"coast", false, AtlasAddCoast},
     {"height", false, AtlasAddHeight},
     {"slope", false, AtlasAddSlope},
     {"biomes", true, AtlasAddBiomes},
@@ -1880,11 +1932,12 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
                     .Biomes = Biomes};
   size_t Count = (size_t)Grid.Side * (size_t)Grid.Side;
   Grid.Surface = (int *)malloc(Count * sizeof(int));
+  Grid.Coast = (float *)malloc(Count * sizeof(float));
   Grid.Land = (unsigned char *)malloc(Count);
   Grid.Biome = Biomes ? (unsigned char *)malloc(Count) : NULL;
   cJSON *Root = cJSON_CreateObject();
   cJSON *Layers = cJSON_CreateArray();
-  bool Ok = Grid.Surface != NULL && Grid.Land != NULL &&
+  bool Ok = Grid.Surface != NULL && Grid.Coast != NULL && Grid.Land != NULL &&
             (!Biomes || Grid.Biome != NULL) && Root != NULL && Layers != NULL;
 
   if (Ok) {
@@ -1928,6 +1981,7 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   cJSON_Delete(Root);
   cJSON_Delete(Layers);
   free(Grid.Surface);
+  free(Grid.Coast);
   free(Grid.Land);
   free(Grid.Biome);
   if (!Ok) {

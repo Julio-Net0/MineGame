@@ -32,7 +32,7 @@ enum {
   // which puts the test layers -1 and -2 under the shell.
   SEA_SEARCH_STEP = 32,
   SEA_SEARCH_REACH = 1024,
-  SEA_COLUMN_MAX_SURFACE = -40
+  SEA_COLUMN_MAX_SURFACE = -150
 };
 
 static int SeaColumnX;
@@ -1052,10 +1052,13 @@ enum {
   CONTAIN_REGION_COUNT = 12,
   CONTAIN_LOGGED_LEAKS = 6,
   // Coast search grid, in columns, and how far a column's surface must reach
-  // below and above its water level to count as coast.
+  // below and above its water level to count as coast. Continent coasts are
+  // gentle and lie far apart, so the grid reaches 32k blocks and only columns
+  // within CONTAIN_COAST_BAND blocks of the continent coast are generated.
   CONTAIN_SEARCH_STEP = 24,
-  CONTAIN_SEARCH_REACH = 960,
-  CONTAIN_COAST_MARGIN = 6
+  CONTAIN_SEARCH_REACH = 2048,
+  CONTAIN_COAST_MARGIN = 1,
+  CONTAIN_COAST_BAND = 192
 };
 
 typedef struct {
@@ -1089,6 +1092,12 @@ static int FindContainRegions(uint64_t Seed,
       for (int Dz = -Ring; Dz <= Ring && Found < CONTAIN_REGION_COUNT;
            Dz += CONTAIN_SEARCH_STEP) {
         if (abs(Dx) != Ring && abs(Dz) != Ring) {
+          continue;
+        }
+        int Centre = CHUNK_SIZE / 2;
+        float Coast = SampleCoastDistance((Dx * CHUNK_SIZE) + Centre,
+                                          (Dz * CHUNK_SIZE) + Centre, Seed);
+        if (fabsf(Coast) > (float)CONTAIN_COAST_BAND) {
           continue;
         }
         ColumnEntryFill(&Entry, Dx, Dz, Seed);
@@ -1278,10 +1287,42 @@ static bool CheckWaterContainment(SelfTestScratch *Scratch, uint64_t Seed) {
   return true;
 }
 
+// Oceans cover about two thirds of the world, so the spawn search has to leave
+// the origin: every one of SPAWN_TEST_SEEDS seeds must spawn on dry land.
+static bool CheckSpawnOnLand(void) {
+  enum { SPAWN_TEST_SEEDS = 20 };
+  const uint64_t FIRST_SEED = 0x5EED0000B1A00001ULL;
+  int FarthestX = 0;
+  int FarthestZ = 0;
+  for (int Index = 0; Index < SPAWN_TEST_SEEDS; Index++) {
+    uint64_t Seed = FIRST_SEED + (uint64_t)Index;
+    SpawnPoint Spawn = FindSpawnColumn(Seed);
+    int WaterLevel = GetColumnWaterLevel(Spawn.X, Spawn.Z, Seed);
+    if (Spawn.Surface <= WaterLevel) {
+      LogError("WORLDGEN_TEST: FAIL seed %llu spawns at (%d, %d) with terrain "
+               "top %d at or under water level %d",
+               (unsigned long long)Seed, Spawn.X, Spawn.Z, Spawn.Surface,
+               WaterLevel);
+      return false;
+    }
+    if (abs(Spawn.X) + abs(Spawn.Z) > abs(FarthestX) + abs(FarthestZ)) {
+      FarthestX = Spawn.X;
+      FarthestZ = Spawn.Z;
+    }
+  }
+  // The cache now holds a test seed; the world seed's spawn is searched again
+  // on its next request.
+  LogInfo("WORLDGEN_TEST: ok %d seeds spawn on dry land (farthest spawn at "
+          "(%d, %d))",
+          SPAWN_TEST_SEEDS, FarthestX, FarthestZ);
+  return true;
+}
+
 static bool RunChecks(SelfTestScratch *Scratch) {
   enum { PREPARED_SAMPLES = 512 };
   if (!RunNoiseChecks() || !CheckSplines() ||
-      !CheckShapeModifiers(GetWorldSeed()) || !CheckFluidRows()) {
+      !CheckShapeModifiers(GetWorldSeed()) || !CheckFluidRows() ||
+      !CheckSpawnOnLand()) {
     return false;
   }
   if (!NoisePreparedMatches(PREPARED_SAMPLES)) {

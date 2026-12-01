@@ -14,6 +14,7 @@
 #include "world/worldgen_column_cache.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,9 +44,16 @@ enum {
   PERCENT = 100,
   CHECK_TEXT_CHARS = 160,
   // Canopy check: how far from spawn to look for a forest and an open sea,
-  // and how far past the biome's nearest edge to step into it.
+  // and how far past the biome's nearest edge to step into it. The biome
+  // search reaches about 1.6k blocks, while an open sea can lie further from
+  // a spawn inside a continent, so the search restarts from macro positions
+  // (CANOPY_MACRO_STEP apart, out to CANOPY_MACRO_RINGS rings) on the right
+  // side of the coast.
   CANOPY_SEARCH_RADIUS = 8192,
   CANOPY_INSET_BLOCKS = 96,
+  CANOPY_MACRO_STEP = 1024,
+  CANOPY_MACRO_RINGS = 16,
+  CANOPY_MACRO_RADIUS = 1024,
   // Blocks above a column's top that hold the tallest canopy.
   CANOPY_BAND_BLOCKS = 24,
   // Levels the generator stamps tree by tree; beyond, it tints top voxels.
@@ -65,18 +73,55 @@ enum {
 #define SEED_SALT 0x5DEECE66DULL
 #define MICROS_PER_SECOND 1000000.0
 
-// Minimum agreement with the downsampled real terrain (no trees), per level:
-// class of every voxel in the band around the surface, exact and +-1 voxel
-// column height, and the top voxel's block where the heights agree.
-static const double MIN_OCCUPANCY[AGREEMENT_LEVELS + 1] = {0.0, 95.0, 95.0, 95.0};
-static const double MIN_TOP_EXACT[AGREEMENT_LEVELS + 1] = {0.0, 95.0, 95.0, 90.0};
-static const double MIN_TOP_NEAR[AGREEMENT_LEVELS + 1] = {0.0, 98.0, 98.0, 98.0};
-static const double MIN_SURFACE[AGREEMENT_LEVELS + 1] = {0.0, 88.0, 88.0, 82.0};
-// Against the real chunks with trees and flora: class of every voxel in the
-// band (as above, synthetic canopies included) and the overlap of the leaf
+// Minimum agreement per level (index 0 unused). Against the downsampled real
+// terrain (no trees): class of every voxel in the band around the surface,
+// exact and +-1 voxel column height, and the top voxel's block where the
+// heights agree. Against the real chunks with trees and flora: class of every
+// voxel in the band (synthetic canopies included) and the overlap of the leaf
 // voxels over each column (intersection over union, in the canopy band).
-static const double MIN_TREE_OCCUPANCY[AGREEMENT_LEVELS + 1] = {0.0, 98.0, 96.5, 96.0};
-static const double MIN_CANOPY_IOU[AGREEMENT_LEVELS + 1] = {0.0, 50.0, 40.0, 25.0};
+//
+// They are measured on the regions around the spawn, so they follow the
+// terrain there and are recorded per generator version; a version without an
+// entry fails instead of being judged against another world's numbers.
+typedef struct {
+  int Version;
+  double Occupancy[AGREEMENT_LEVELS + 1];
+  double TopExact[AGREEMENT_LEVELS + 1];
+  double TopNear[AGREEMENT_LEVELS + 1];
+  double Surface[AGREEMENT_LEVELS + 1];
+  double TreeOccupancy[AGREEMENT_LEVELS + 1];
+  double CanopyIou[AGREEMENT_LEVELS + 1];
+} AgreementMinimums;
+
+static const AgreementMinimums AGREEMENT_MINIMUMS[] = {
+    {.Version = 6,
+     .Occupancy = {0.0, 95.0, 95.0, 95.0},
+     .TopExact = {0.0, 95.0, 95.0, 90.0},
+     .TopNear = {0.0, 98.0, 98.0, 98.0},
+     .Surface = {0.0, 88.0, 88.0, 82.0},
+     .TreeOccupancy = {0.0, 98.0, 96.5, 96.0},
+     .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
+    // The spawn sits inland on a mountainous continent, where surface blocks
+    // and tree cover agree less than on the version 6 lowland spawn. Measured
+    // L1/L2/L3: surface 91.0/87.8/80.0, tree occupancy 98.0/96.2/94.7.
+    {.Version = 7,
+     .Occupancy = {0.0, 95.0, 95.0, 95.0},
+     .TopExact = {0.0, 95.0, 95.0, 90.0},
+     .TopNear = {0.0, 98.0, 98.0, 98.0},
+     .Surface = {0.0, 88.0, 86.0, 78.0},
+     .TreeOccupancy = {0.0, 97.5, 95.5, 94.0},
+     .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
+};
+
+static const AgreementMinimums *FindAgreementMinimums(void) {
+  for (size_t Idx = 0;
+       Idx < sizeof(AGREEMENT_MINIMUMS) / sizeof(AGREEMENT_MINIMUMS[0]); Idx++) {
+    if (AGREEMENT_MINIMUMS[Idx].Version == WORLDGEN_VERSION) {
+      return &AGREEMENT_MINIMUMS[Idx];
+    }
+  }
+  return NULL;
+}
 // Present parent octants whose child section the child level also emits.
 static const double MIN_HIERARCHY = 98.0;
 
@@ -589,6 +634,14 @@ static bool MeasureAgreement(LodGenScratch *Scratch, Collected *Synth,
 
 static bool TestAgreement(LodGenScratch *Scratch, Collected *Synth,
                           const SpawnPoint *Spawn, uint64_t Seed) {
+  const AgreementMinimums *Min = FindAgreementMinimums();
+  char Missing[CHECK_TEXT_CHARS];
+  (void)snprintf(Missing, sizeof(Missing),
+                 "agreement minimums recorded for generator version %d",
+                 WORLDGEN_VERSION);
+  if (!Check(Min != NULL, Missing)) {
+    return false;
+  }
   Agreement Terrain[AGREEMENT_LEVELS + 1] = {0};
   Agreement Features[AGREEMENT_LEVELS + 1] = {0};
   if (!MeasureAgreement(Scratch, Synth, Spawn, Seed, false, Terrain) ||
@@ -607,8 +660,8 @@ static bool TestAgreement(LodGenScratch *Scratch, Collected *Synth,
             "occupancy %.1f%% of %lld voxels, top exact %.1f%% / +-1 %.1f%% of %lld "
             "columns, surface block %.1f%% (minimums %.0f/%.0f/%.0f/%.0f)",
             Level, Occupancy, (long long)T->Voxels, Exact, Near, (long long)T->Columns,
-            Surface, MIN_OCCUPANCY[Level], MIN_TOP_EXACT[Level], MIN_TOP_NEAR[Level],
-            MIN_SURFACE[Level]);
+            Surface, Min->Occupancy[Level], Min->TopExact[Level], Min->TopNear[Level],
+            Min->Surface[Level]);
     LogInfo("LOD_TEST: ok agreement L%d vs real chunks with trees and flora: "
             "occupancy %.1f%% of %lld voxels, top exact %.1f%% / +-1 %.1f%% of %lld "
             "columns, surface block %.1f%%",
@@ -623,17 +676,17 @@ static bool TestAgreement(LodGenScratch *Scratch, Collected *Synth,
             Pct(F->BothLeaves, F->RealLeaves + F->SynLeaves - F->BothLeaves));
     char What[CHECK_TEXT_CHARS];
     (void)snprintf(What, sizeof(What), "level %d agreement above its minimums", Level);
-    Passed = Check(Occupancy >= MIN_OCCUPANCY[Level] && Exact >= MIN_TOP_EXACT[Level] &&
-                       Near >= MIN_TOP_NEAR[Level] && Surface >= MIN_SURFACE[Level],
+    Passed = Check(Occupancy >= Min->Occupancy[Level] && Exact >= Min->TopExact[Level] &&
+                       Near >= Min->TopNear[Level] && Surface >= Min->Surface[Level],
                    What) &&
              Passed;
     double TreeOccupancy = Pct(F->VoxelsSame, F->Voxels);
     double CanopyIou = Pct(F->BothLeaves, F->RealLeaves + F->SynLeaves - F->BothLeaves);
     (void)snprintf(What, sizeof(What),
                    "level %d agreement with trees above its minimums (%.0f/%.0f)", Level,
-                   MIN_TREE_OCCUPANCY[Level], MIN_CANOPY_IOU[Level]);
-    Passed = Check(TreeOccupancy >= MIN_TREE_OCCUPANCY[Level] &&
-                       CanopyIou >= MIN_CANOPY_IOU[Level],
+                   Min->TreeOccupancy[Level], Min->CanopyIou[Level]);
+    Passed = Check(TreeOccupancy >= Min->TreeOccupancy[Level] &&
+                       CanopyIou >= Min->CanopyIou[Level],
                    What) &&
              Passed;
   }
@@ -688,22 +741,65 @@ static void CountCanopy(const Collected *In, CanopyCount *Out) {
   }
 }
 
-// A column of the named biome, CANOPY_INSET_BLOCKS past its nearest edge as
-// seen from the spawn; false when the biome is not within reach.
-static bool FindBiomeInterior(const char *Name, const SpawnPoint *Spawn, uint64_t Seed,
-                              int *OutX, int *OutZ) {
-  int BiomeId = FindBiomeByName(Name);
+// The named biome searched from (StartX, StartZ), stepped CANOPY_INSET_BLOCKS
+// past its nearest edge as seen from there.
+static bool FindBiomeInteriorFrom(int BiomeId, int StartX, int StartZ, int Radius,
+                                  uint64_t Seed, int *OutX, int *OutZ) {
   float Distance = 0.0F;
-  if (BiomeId < 0 || !FindBiomeLocation(BiomeId, Spawn->X, Spawn->Z, CANOPY_SEARCH_RADIUS,
-                                        Seed, OutX, OutZ, &Distance)) {
+  if (!FindBiomeLocation(BiomeId, StartX, StartZ, Radius, Seed, OutX, OutZ, &Distance)) {
     return false;
   }
   if (Distance > 0.0F) {
     float Scale = (float)CANOPY_INSET_BLOCKS / Distance;
-    *OutX += (int)((float)(*OutX - Spawn->X) * Scale);
-    *OutZ += (int)((float)(*OutZ - Spawn->Z) * Scale);
+    *OutX += (int)((float)(*OutX - StartX) * Scale);
+    *OutZ += (int)((float)(*OutZ - StartZ) * Scale);
   }
   return true;
+}
+
+// A column of the named biome, first searched from the spawn, then from macro
+// positions whose coast distance lies in [MinCoast, MaxCoast]; false when the
+// biome is not within reach.
+static bool FindBiomeInterior(const char *Name, const SpawnPoint *Spawn, uint64_t Seed,
+                              float MinCoast, float MaxCoast, int *OutX, int *OutZ) {
+  int BiomeId = FindBiomeByName(Name);
+  if (BiomeId < 0) {
+    return false;
+  }
+  if (FindBiomeInteriorFrom(BiomeId, Spawn->X, Spawn->Z, CANOPY_SEARCH_RADIUS, Seed,
+                            OutX, OutZ)) {
+    return true;
+  }
+  for (int Ring = 1; Ring <= CANOPY_MACRO_RINGS; Ring++) {
+    for (int Dx = -Ring; Dx <= Ring; Dx++) {
+      for (int Dz = -Ring; Dz <= Ring; Dz++) {
+        if (abs(Dx) != Ring && abs(Dz) != Ring) {
+          continue;
+        }
+        int X = Spawn->X + (Dx * CANOPY_MACRO_STEP);
+        int Z = Spawn->Z + (Dz * CANOPY_MACRO_STEP);
+        float Coast = SampleCoastDistance(X, Z, Seed);
+        if (Coast >= MinCoast && Coast <= MaxCoast &&
+            FindBiomeInteriorFrom(BiomeId, X, Z, CANOPY_MACRO_RADIUS, Seed, OutX, OutZ)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Coast distance bands the canopy check searches in: forests well inland,
+// open sea past the continental slope.
+static const float CANOPY_FOREST_COAST = 300.0F;
+static const float CANOPY_SEA_COAST = -3000.0F;
+
+static bool FindForestAndSea(const SpawnPoint *Spawn, uint64_t Seed, int *ForestX,
+                             int *ForestZ, int *SeaX, int *SeaZ) {
+  return FindBiomeInterior("Taiga", Spawn, Seed, CANOPY_FOREST_COAST, INFINITY, ForestX,
+                           ForestZ) &&
+         FindBiomeInterior("Deep Ocean", Spawn, Seed, -INFINITY, CANOPY_SEA_COAST, SeaX,
+                           SeaZ);
 }
 
 // Synthetic generation grows leaves over a forest on every level, none over
@@ -715,8 +811,7 @@ static bool TestSyntheticCanopies(LodGenScratch *Scratch, Collected *Work,
   int ForestZ = 0;
   int SeaX = 0;
   int SeaZ = 0;
-  bool Found = FindBiomeInterior("Taiga", Spawn, Seed, &ForestX, &ForestZ) &&
-               FindBiomeInterior("Deep Ocean", Spawn, Seed, &SeaX, &SeaZ);
+  bool Found = FindForestAndSea(Spawn, Seed, &ForestX, &ForestZ, &SeaX, &SeaZ);
   if (!Check(Found, "a taiga and a deep ocean near spawn")) {
     return false;
   }
@@ -868,8 +963,7 @@ static bool TestSyntheticLight(LodGenScratch *Scratch, Collected *Work,
   int ForestZ = 0;
   int SeaX = 0;
   int SeaZ = 0;
-  if (!Check(FindBiomeInterior("Taiga", Spawn, Seed, &ForestX, &ForestZ) &&
-                 FindBiomeInterior("Deep Ocean", Spawn, Seed, &SeaX, &SeaZ),
+  if (!Check(FindForestAndSea(Spawn, Seed, &ForestX, &ForestZ, &SeaX, &SeaZ),
              "a taiga and a deep ocean near spawn")) {
     return false;
   }

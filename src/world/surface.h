@@ -25,9 +25,13 @@ typedef struct {
   Vec3 FeetPosition;
 } SpawnPoint;
 
-// First column whose terrain top is above sea level, in a fixed square spiral
-// from (0, 0) searched up to SPAWN_SEARCH_RADIUS; (0, 0) if none qualifies.
-// Deterministic per seed.
+// Deterministic per seed. A macro search walks square rings 256 blocks apart
+// around (0, 0), out to 32k blocks, to the first position at least 300 blocks
+// inland of the continent coast (SampleCoastDistance); a block-by-block spiral
+// around it (radius SPAWN_SEARCH_RADIUS) then picks the first column whose
+// terrain top is above its water level. Without such a position the spiral
+// runs around the deepest-inland one seen; only a world with no dry land
+// within reach spawns on the water at (0, 0), with an error logged.
 SpawnPoint FindSpawnColumn(uint64_t Seed);
 
 #endif

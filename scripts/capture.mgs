@@ -5,7 +5,7 @@
 # Writes automation_out/spawn.png and automation_out/spawn_wireframe.png.
 
 /noclip 1
-/tp 0 80 0
+/tp 0 360 0
 
 # wait frames is all there is until `wait loaded` arrives, so this is a guess at
 # how long the world needs, not a guarantee that it finished loading.

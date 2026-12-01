@@ -255,8 +255,9 @@ int GetTerrainTopWithDepth(int X, int Z, uint64_t Seed, int MaxBelow,
 
 // On a lattice column the blend weights of the three other lattice columns are
 // zero, so only this column's shape and one corner per row matter. The scan
-// starts at that shape's own bound, or at the sea level when lower, since a
-// flood barrier can only stand at or below the sea.
+// starts at that shape's own bound, as GetTerrainTop's does: a flood barrier
+// stands only below Surface - ShellBase, under that bound, so deep ocean water
+// above the floor is skipped instead of scanned.
 int GetTerrainTopOnLattice(int X, int Z, uint64_t Seed) {
   if (X % DENSITY_CELL_XZ != 0 || Z % DENSITY_CELL_XZ != 0) {
     return GetTerrainTop(X, Z, Seed);
@@ -268,9 +269,6 @@ int GetTerrainTopOnLattice(int X, int Z, uint64_t Seed) {
   }
   ColumnShape Shape = EvaluateColumnShape(X, Z, Seed);
   float Highest = Shape.Base + (TERRAIN_NOISE_BOUND * Shape.Variation);
-  if (Highest < (float)SEA_LEVEL) {
-    Highest = (float)SEA_LEVEL;
-  }
   int Start = GetGenerationCeiling() - 1;
   if (Highest < (float)Start) {
     Start = (int)floorf(Highest);

@@ -188,10 +188,14 @@ A 2D simplex noise written for the worldgen v2 macro fields (`src/core/noise_gra
 
 ### Noise CDF tables
 
-A CDF table maps a field's value to `u` in `[0, 1]` with a uniform distribution, so a threshold on `u` sets an exact area share (for example the ocean share) whatever the field's octaves, gain or warp. Build one offline from a file holding a single noise field object:
+A CDF table maps a field's value to `u` in `[0, 1]` with a uniform distribution, so a threshold on `u` sets an exact area share (for example the ocean share) whatever the field's octaves, gain or warp. Build one offline from a file holding a single noise field object, or from one object of a file with `file.json#key`:
 
 ```powershell
 build/MineGameServer.exe --noise-cdf path/to/field.json path/to/field_cdf.json
+```
+
+```powershell
+cd build; ./MineGameServer.exe --noise-cdf "assets/worldgen/noise.json#continent" ../assets/worldgen/continent_cdf.json
 ```
 
 The builder samples 64 seeds × 65536 positions within ±4e6 blocks. The output JSON holds:
@@ -206,6 +210,28 @@ The builder samples 64 seeds × 65536 positions within ±4e6 blocks. The output 
 | `quantileBits` | The same 257 values as IEEE-754 bit patterns (16 hex digits each). **Only these are loaded**, so a table is bit-identical on every platform. |
 
 Loading a table for a field whose description hashes differently logs an error and fails. Rebuild the table after any change to the field.
+
+## Continents
+
+Land and sea come from two `gradient` fields in `noise.json` and the `continent` object of `assets/worldgen/terrain_shape.json`:
+
+```json
+"continent": {
+  "oceanShare": 0.68,
+  "cdf": "assets/worldgen/continent_cdf.json",
+  "minGradient": 0.0001,
+  "coastClamp": 8000,
+  "channelCdf": "assets/worldgen/continent_channel_cdf.json",
+  "channelDepth": 1.0,
+  "channelWidth": 0.5
+}
+```
+
+- The continent value is `v = n - channelDepth * bump(m / channelWidth)`, where `n` is the `continent` field, `m` the `continentChannel` field and `bump(x) = (1 - x^2)^2` for `|x| < 1`. The channels cut ocean along the zero lines of `m`, which keeps continents apart where `n` alone would join them.
+- The threshold `t` is solved at load from both CDF tables so that `oceanShare` of the world lies below it. Rebuild both tables after any change to either field.
+- The signed coast distance in blocks is `S = (v - t) / max(|grad v|, minGradient)`, clamped to `±coastClamp`, positive on land. It is evaluated exactly on a 32-block grid and blended bilinearly between grid nodes; every caller (shape, biomes, spawn, LOD, atlas) reads that blend.
+
+Two spline coordinates carry it: `coast` (S) and `continentalness_noise` (the older `continentalness` noise field, now an inland detail input). The `continentalness` root spline maps them to the continentalness axis that biome selection and the landform modifiers read; it may not read `continentalness` itself. `baseHeight` uses `coast` for the bathymetry (abyss, continental slope, shelf, shoreface) and nests the land splines at `coast` 0.
 
 ## Block ids and texture limits
 

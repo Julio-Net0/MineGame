@@ -7,14 +7,14 @@
 # is the number to compare across meshing changes; the screenshots show whether
 # water and glass still blend correctly.
 #
-# (304, 160) is the nearest Deep Ocean column for the deterministic script seed
-# (from "/locate biome deep_ocean").
+# (-2752, 1808) lies on the continental shelf about 1k blocks off the spawn
+# continent of the deterministic script seed, over water about 45 blocks deep.
 
 # The teleports leave earlier terrain behind as LOD on the horizon, where this
 # 1:1 check expects open sky: LOD drawing stays off for the whole scenario.
 lod off
 /noclip 1
-/tp 304 40 160
+/tp -2752 40 1808
 look 0 -60
 wait loaded
 # Lets the "Tp to" chat line finish fading (80 ticks) on loads that settle
@@ -47,26 +47,26 @@ hotbar 9
 # A row of four glass blocks standing on the water surface (Y = 0), placed by
 # looking straight down at the water from just above it.
 look 0 -89
-/tp 302 3 160
+/tp -2754 3 1808
 wait ticks 1
 press place
 wait ticks 2
-/tp 303 3 160
+/tp -2753 3 1808
 wait ticks 1
 press place
 wait ticks 2
-/tp 304 3 160
+/tp -2752 3 1808
 wait ticks 1
 press place
 wait ticks 2
-/tp 305 3 160
+/tp -2751 3 1808
 wait ticks 1
 press place
 wait ticks 2
 wait loaded
 
 # Look back at the row across the water, so glass is seen in front of water.
-/tp 303.5 4 166
+/tp -2752.5 4 1814
 look 180 -20
 wait frames 2
 wait loaded

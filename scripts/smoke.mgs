@@ -7,7 +7,7 @@
 # its end; 2 means a statement failed, 3 means the timeout elapsed first.
 
 /noclip 1
-/tp 0 80 0
+/tp 0 360 0
 
 wait frames 60
 

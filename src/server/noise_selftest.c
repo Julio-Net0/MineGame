@@ -981,16 +981,26 @@ bool RunNoiseCdfBuilder(const char *DescPath, const char *OutPath) {
   enum { SEEDS = 64, SAMPLES_PER_SEED = 65536 };
   const int64_t SPAN = 4000000;
   const double MEDIAN = 0.5;
-  char *Text = ReadTextFile(DescPath);
+  // "file.json#key" reads the field object stored under key, so a table can be
+  // built straight from noise.json.
+  char FilePath[FILEIO_MAX_PATH];
+  (void)snprintf(FilePath, sizeof(FilePath), "%s", DescPath);
+  char *Key = strrchr(FilePath, '#');
+  if (Key != NULL) {
+    *Key++ = '\0';
+  }
+  char *Text = ReadTextFile(FilePath);
   cJSON *Root = (Text != NULL) ? cJSON_Parse(Text) : NULL;
   free(Text);
-  if (cJSON_IsObject(Root) == 0) {
+  const cJSON *Field =
+      (Key != NULL) ? cJSON_GetObjectItemCaseSensitive(Root, Key) : Root;
+  if (cJSON_IsObject(Field) == 0) {
     LogError("NOISE_CDF: %s is missing or not a JSON object", DescPath);
     cJSON_Delete(Root);
     return false;
   }
   NoiseFieldDesc Desc = NoiseDefaultDesc();
-  ReadNoiseFieldDesc(Root, &Desc, DescPath);
+  ReadNoiseFieldDesc(Field, &Desc, FilePath);
   cJSON_Delete(Root);
 
   NoiseCdfSampling Sampling = {.FirstSeed = 1,

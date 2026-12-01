@@ -1,4 +1,22 @@
 {
+  "continent": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 5,
+    "wavelength": 30000,
+    "lacunarity": 2.0,
+    "gain": 0.45,
+    "warp": { "amplitude": 4000, "wavelength": 40000, "octaves": 3, "lacunarity": 2.0, "gain": 0.5 }
+  },
+  "continentChannel": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 48000,
+    "lacunarity": 2.0,
+    "gain": 0.5,
+    "warp": { "amplitude": 2000, "wavelength": 24000, "octaves": 2, "lacunarity": 2.0, "gain": 0.5 }
+  },
   "continentalness": {
     "kind": "opensimplex2",
     "fractal": "fbm",

@@ -27,11 +27,19 @@ enum {
 // bound safe, and the worldgen self-test checks it on its samples.
 #define TERRAIN_NOISE_BOUND 1.1F
 
+// The first four are the axes biome selection and the landform modifiers read.
+// Since worldgen v2 continentalness is no longer a noise of its own: the
+// "continentalness" spline derives it from the coast distance and the old
+// continentalness noise, so those readers keep working on giant continents.
 typedef enum {
   SHAPE_COORD_CONTINENTALNESS = 0,
   SHAPE_COORD_EROSION,
   SHAPE_COORD_WEIRDNESS,
   SHAPE_COORD_PEAKS_VALLEYS,
+  // Signed distance to the nearest continent coast in blocks, positive inland.
+  SHAPE_COORD_COAST,
+  // The v6 continentalness noise, now an inland detail input.
+  SHAPE_COORD_CONTINENTALNESS_NOISE,
   SHAPE_COORD_COUNT
 } ShapeCoordinate;
 
@@ -63,6 +71,17 @@ void LoadTerrainNoise(const char *FilePath);
 void LoadTerrainShape(const char *FilePath);
 
 ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed);
+
+// Signed coast distance of the continent field at a block column: a
+// first-order estimate (n - t) / |grad n| in blocks, positive on continents,
+// clamped to the configured range. t is the field value below which the
+// configured ocean share of the world lies (from the field's CDF table). Reads
+// only the continent field, so spawn search can scan wide areas cheaply.
+float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed);
+
+// Deepest point the base height spline can reach (its lowest numeric value),
+// for consumers that must bound the ocean floor, such as the LOD hand-off.
+float GetShapeFloorBound(void);
 
 // The one shape function: the column cache, the preliminary surface, and the
 // density probe all call it, so they cannot diverge.

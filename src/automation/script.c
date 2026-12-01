@@ -1690,6 +1690,7 @@ static void ScriptAddChunksJson(cJSON *Root, const ScriptContext *Ctx) {
     cJSON_AddNumberToObject(WindowNode, "lo", Window.Lo);
     cJSON_AddNumberToObject(WindowNode, "hi", Window.Hi);
     cJSON_AddNumberToObject(WindowNode, "layers", Window.Count);
+    cJSON_AddNumberToObject(WindowNode, "referenceY", Window.ReferenceY);
     cJSON_AddItemToObject(Root, "loadWindow", WindowNode);
   }
 
