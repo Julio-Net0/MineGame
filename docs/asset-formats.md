@@ -137,6 +137,76 @@ Biomes are stored **one id per 4×4×4 block cell**, sampled at the cell's centr
 
 The biome map is **derived, never saved**. It is recomputed from the seed whenever a chunk is generated or read back from disk, so changing any file here changes the world without touching the save format. Existing terrain in saved chunks keeps its blocks and will not match a retuned palette until those chunks are regenerated.
 
+## Noise fields
+
+Every noise field object in `assets/worldgen/*.json` (`noise.json`, `caves.json`, `shape_modifiers.json`) and the climate objects in `assets/biome_params.json` share one format. Keys left out keep the field's built-in default.
+
+```json
+{
+  "kind": "gradient",
+  "fractal": "fbm",
+  "octaves": 5,
+  "wavelength": 28000,
+  "lacunarity": 2.0,
+  "gain": 0.5,
+  "warp": { "amplitude": 7000, "wavelength": 56000, "octaves": 3 }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `opensimplex2`, `opensimplex2s`, `perlin`, `value`, `cellular` (FastNoiseLite, float precision) or `gradient` (the engine's own 2D simplex, see below). |
+| `fractal` | `none`, `fbm`, `ridged` or `pingpong`. `gradient` supports `fbm` and `ridged` (each octave `1 - 2|n|`); `none` means one octave, and `pingpong` reads as `fbm`. |
+| `octaves` | Octave count (at most 16 for `gradient`). |
+| `frequency` | Cycles per block of the first octave. |
+| `wavelength` | Blocks per cycle of the first octave, a whole number. The same scale as `frequency` written the other way round. **Give one of the two.** If both are present, the loader logs an error and uses `wavelength`. A `gradient` field rounds every octave's wavelength to whole blocks (`1 / frequency` is rounded too). |
+| `lacunarity` | Frequency multiplier per octave. |
+| `gain` | Amplitude multiplier per octave. |
+| `improveXZ` | Rotates 3D sampling so horizontal slices show no lattice alignment. |
+| `warp` | Domain warp, optional; see below. |
+
+### `warp`
+
+Displaces the sampling position before the field is read. Off unless `amplitude` is non-zero.
+
+| Field | Meaning |
+|---|---|
+| `amplitude` | Largest displacement, in blocks. |
+| `frequency` / `wavelength` | Scale of the displacement noise; the same one-of-two rule as the field. |
+| `octaves`, `lacunarity`, `gain` | Fractal settings of the displacement noise. |
+
+FastNoiseLite kinds warp with FastNoiseLite's OpenSimplex2 gradient warp (progressive fractal above one octave). `gradient` fields warp with two independent fBm layers of their own and add the displacement to the in-cell fraction, never to the absolute coordinate.
+
+### `gradient` kind
+
+A 2D simplex noise written for the worldgen v2 macro fields (`src/core/noise_grad.h`):
+
+- **Exact at any distance.** A position is an int64 block plus a double offset; every octave has an integer wavelength and a Pythagorean-triple rotation, and the simplex skew is rational, so the lattice cell is found by exact integer arithmetic. Values do not degrade at ±3e7 blocks, unlike the float FastNoiseLite kinds, which lose precision past about 1e6.
+- **Analytic gradient.** `NoiseSampleGrad2D` returns the value and its derivative per block (through the warp as well), so coast distance, slope and river distance need no finite differences.
+- **Bit-identical on every platform.** Basic IEEE double operations only: no libm transcendental functions and no floating-point contraction. The `--test-noise` self-test pins known answers bit for bit.
+- 3D sampling reads the (X, Z) plane.
+
+### Noise CDF tables
+
+A CDF table maps a field's value to `u` in `[0, 1]` with a uniform distribution, so a threshold on `u` sets an exact area share (for example the ocean share) whatever the field's octaves, gain or warp. Build one offline from a file holding a single noise field object:
+
+```powershell
+build/MineGameServer.exe --noise-cdf path/to/field.json path/to/field_cdf.json
+```
+
+The builder samples 64 seeds × 65536 positions within ±4e6 blocks. The output JSON holds:
+
+| Field | Meaning |
+|---|---|
+| `format`, `version` | `"minegame-noise-cdf"`, `1`. |
+| `sourceHash` | 16 hex digits identifying the field description (kind, fractal, octaves, wavelength or frequency, lacunarity, gain, `improveXZ`, warp; not the salt). |
+| `source` | A readable copy of the field description. |
+| `seeds`, `samplesPerSeed`, `bins` | The sampling, with `bins` = 256. |
+| `quantiles` | 257 readable values: the value below which `i / 256` of all samples lie. |
+| `quantileBits` | The same 257 values as IEEE-754 bit patterns (16 hex digits each). **Only these are loaded**, so a table is bit-identical on every platform. |
+
+Loading a table for a field whose description hashes differently logs an error and fails. Rebuild the table after any change to the field.
+
 ## Block ids and texture limits
 
 A block's `"id"` is its registry slot, `0`–`4095`, and is stored as a 16-bit value in chunks, saves and network packets. Ids must be unique: a file whose id is already taken is rejected with an error naming the block that holds it, and the first block keeps the slot. Saves store raw ids, so changing a block's id changes what existing worlds contain.

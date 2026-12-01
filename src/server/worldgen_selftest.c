@@ -2,6 +2,7 @@
 #include "core/log.h"
 #include "core/noise.h"
 #include "persistence/world_save.h"
+#include "server/noise_selftest.h"
 #include "world/chunk.h"
 #include "world/feature.h"
 #include "world/block_system.h"
@@ -1279,8 +1280,8 @@ static bool CheckWaterContainment(SelfTestScratch *Scratch, uint64_t Seed) {
 
 static bool RunChecks(SelfTestScratch *Scratch) {
   enum { PREPARED_SAMPLES = 512 };
-  if (!CheckSplines() || !CheckShapeModifiers(GetWorldSeed()) ||
-      !CheckFluidRows()) {
+  if (!RunNoiseChecks() || !CheckSplines() ||
+      !CheckShapeModifiers(GetWorldSeed()) || !CheckFluidRows()) {
     return false;
   }
   if (!NoisePreparedMatches(PREPARED_SAMPLES)) {

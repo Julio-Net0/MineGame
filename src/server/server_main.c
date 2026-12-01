@@ -5,6 +5,7 @@
 #include "platform/os_time.h"
 #include "server/light_selftest.h"
 #include "server/lod_selftest.h"
+#include "server/noise_selftest.h"
 #include "server/protocol_selftest.h"
 #include "server/worldgen_selftest.h"
 #include "server/server.h"
@@ -37,6 +38,9 @@ typedef struct {
   bool TestWorldgen;
   bool TestLod;
   bool TestLight;
+  bool TestNoise;
+  const char *NoiseCdfDesc;
+  const char *NoiseCdfOut;
   bool ShowHelp;
   int CoreCount;
   double CpuSlowdown;
@@ -121,6 +125,9 @@ static ServerLaunchOptions ParseServerOptions(int Argc, char **Argv) {
       .TestWorldgen = false,
       .TestLod = false,
       .TestLight = false,
+      .TestNoise = false,
+      .NoiseCdfDesc = (const char *)0,
+      .NoiseCdfOut = (const char *)0,
       .ShowHelp = false,
       .CoreCount = 0,
       .CpuSlowdown = 1.0,
@@ -155,6 +162,20 @@ static ServerLaunchOptions ParseServerOptions(int Argc, char **Argv) {
     }
     if (strcmp(Arg, "--test-light") == 0) {
       Options.TestLight = true;
+      continue;
+    }
+    if (strcmp(Arg, "--test-noise") == 0) {
+      Options.TestNoise = true;
+      continue;
+    }
+    if (strcmp(Arg, "--noise-cdf") == 0) {
+      if (Idx + 2 >= Argc || IsFlagToken(Argv[Idx + 1]) ||
+          IsFlagToken(Argv[Idx + 2])) {
+        LogWarn("SERVER: --noise-cdf needs <desc.json> <out.json>; ignoring");
+        continue;
+      }
+      Options.NoiseCdfDesc = Argv[++Idx];
+      Options.NoiseCdfOut = Argv[++Idx];
       continue;
     }
 
@@ -304,7 +325,9 @@ static void PrintServerHelp(const char *ProgramName) {
       "  --test-protocol              Run protocol codec self-test\n"
       "  --test-worldgen              Run worldgen self-test\n"
       "  --test-lod                   Run LOD self-test\n"
-      "  --test-light                 Run sky light self-test\n",
+      "  --test-light                 Run sky light self-test\n"
+      "  --test-noise                 Run noise toolkit self-test and bench\n"
+      "  --noise-cdf <desc> <out>     Build a noise CDF quantile table\n",
       Name, MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE, CHUNK_WORKER_MAX_THREADS,
       MIN_CPU_SLOWDOWN, MAX_CPU_SLOWDOWN,
       SERVER_DEFAULT_SETTLE_TIMEOUT_SECONDS);
@@ -323,6 +346,20 @@ int main(int Argc, char **Argv) {
 
   if (Options.TestProtocol && !RunProtocolCodecSelfTest()) {
     return EXIT_FAILURE;
+  }
+
+  // The noise toolkit needs no world, so these run before the server starts.
+  if (Options.TestNoise) {
+    if (!RunNoiseSelfTest()) {
+      return EXIT_FAILURE;
+    }
+    LogInfo("NOISE_TEST: PASS");
+    return EXIT_SUCCESS;
+  }
+  if (Options.NoiseCdfDesc != (const char *)0) {
+    return RunNoiseCdfBuilder(Options.NoiseCdfDesc, Options.NoiseCdfOut)
+               ? EXIT_SUCCESS
+               : EXIT_FAILURE;
   }
 
   ServerState Server = {0};

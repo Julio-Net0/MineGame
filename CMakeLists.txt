@@ -118,6 +118,9 @@ set(MINEGAME_SIM_SOURCES
   src/core/fileio.c
   src/core/log.c
   src/core/noise.c
+  src/core/noise_grad.c
+  src/core/noise_eroder.c
+  src/core/noise_cdf.c
   src/core/profiler.c
   src/third_party/cJSON.c
 )
@@ -167,6 +170,7 @@ add_executable(MineGameServer
   src/server/lod_gen_selftest.c
   src/server/lod_cache_selftest.c
   src/server/light_selftest.c
+  src/server/noise_selftest.c
   ${MINEGAME_SIM_SOURCES}
 )
 

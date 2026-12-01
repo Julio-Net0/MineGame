@@ -119,6 +119,47 @@ static void ReadFloat(const cJSON *Object, const char *Key, float *Out) {
   }
 }
 
+// "wavelength" (whole blocks) and "frequency" name the same scale; a file that
+// gives both is an error, and the wavelength wins.
+static void ReadScale(const cJSON *Object, int *Wavelength, float *Frequency,
+                      const char *Where, const char *FilePath) {
+  const cJSON *WavelengthItem =
+      cJSON_GetObjectItemCaseSensitive(Object, "wavelength");
+  const cJSON *FrequencyItem =
+      cJSON_GetObjectItemCaseSensitive(Object, "frequency");
+  bool HasWavelength = cJSON_IsNumber(WavelengthItem) != 0;
+  if (HasWavelength && cJSON_IsNumber(FrequencyItem) != 0) {
+    LogError("SHAPE: %s in %s sets both \"wavelength\" and \"frequency\"; "
+             "using the wavelength",
+             Where, FilePath);
+  }
+  if (HasWavelength) {
+    if (WavelengthItem->valueint > 0) {
+      *Wavelength = WavelengthItem->valueint;
+    } else {
+      LogError("SHAPE: %s in %s has a non-positive wavelength, keeping %d",
+               Where, FilePath, *Wavelength);
+    }
+    return;
+  }
+  if (cJSON_IsNumber(FrequencyItem) != 0) {
+    *Frequency = (float)FrequencyItem->valuedouble;
+    *Wavelength = 0;
+  }
+}
+
+static void ReadNoiseWarpDesc(const cJSON *Object, NoiseWarpDesc *Warp,
+                              const char *FilePath) {
+  ReadFloat(Object, "amplitude", &Warp->Amplitude);
+  ReadScale(Object, &Warp->Wavelength, &Warp->Frequency, "a warp", FilePath);
+  const cJSON *OctavesItem = cJSON_GetObjectItemCaseSensitive(Object, "octaves");
+  if (cJSON_IsNumber(OctavesItem) != 0 && OctavesItem->valueint > 0) {
+    Warp->Octaves = OctavesItem->valueint;
+  }
+  ReadFloat(Object, "lacunarity", &Warp->Lacunarity);
+  ReadFloat(Object, "gain", &Warp->Gain);
+}
+
 void ReadNoiseFieldDesc(const cJSON *Object, NoiseFieldDesc *Desc,
                         const char *FilePath) {
   const cJSON *KindItem = cJSON_GetObjectItemCaseSensitive(Object, "kind");
@@ -140,13 +181,19 @@ void ReadNoiseFieldDesc(const cJSON *Object, NoiseFieldDesc *Desc,
     Desc->Octaves = OctavesItem->valueint;
   }
 
-  ReadFloat(Object, "frequency", &Desc->Frequency);
+  ReadScale(Object, &Desc->Wavelength, &Desc->Frequency, "a noise field",
+            FilePath);
   ReadFloat(Object, "lacunarity", &Desc->Lacunarity);
   ReadFloat(Object, "gain", &Desc->Gain);
 
   const cJSON *RotateItem = cJSON_GetObjectItemCaseSensitive(Object, "improveXZ");
   if (cJSON_IsBool(RotateItem) != 0) {
     Desc->ImproveXZ = cJSON_IsTrue(RotateItem) != 0;
+  }
+
+  const cJSON *WarpItem = cJSON_GetObjectItemCaseSensitive(Object, "warp");
+  if (cJSON_IsObject(WarpItem) != 0) {
+    ReadNoiseWarpDesc(WarpItem, &Desc->Warp, FilePath);
   }
 }
 
