@@ -1020,14 +1020,23 @@ WORLDGEN_PREVIEW_SIZE = 256
 # One pixel per Y from the bedrock floor (-516) to the generation ceiling (640).
 WORLDGEN_SLICE_HEIGHT = 1157
 OVERWORLD_MIN_Y = -511
-# worldgen_biome_map world spawn spawn 8192 16: 512 samples per side.
-BIOME_MAP_SIDE = 512
-BIOME_MIN_DISTINCT = 14
-BIOME_MAX_LAND_SHARE = 0.35
-BIOME_MIN_FAMILY_MATCH = 0.9
-# Landform modifiers shipped in assets/worldgen/shape_modifiers.json.
-EXPECTED_MODIFIER_BIOMES = ("Badlands", "Stony Peaks", "Shattered Hills", "Desert")
-MODIFIER_MIN_AGREEMENT = 0.95
+# worldgen_biome_map world spawn spawn 32768 32: 1024 samples per side.
+BIOME_MAP_SIDE = 1024
+# Biome map thresholds per generator version (generatorVersion in
+# spawn_worldgen.json). Every terrain change re-records its own entry; a missing
+# entry fails instead of judging the new world against older numbers.
+# Version 6 measured on the regression seed: 24 distinct biomes, largest land
+# share 0.142, ocean match 1.0, peak match 0.94, modifier agreement >= 0.957.
+WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    6: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        # Landform modifiers shipped in assets/worldgen/shape_modifiers.json.
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Shattered Hills", "Desert"),
+        "modifierMinAgreement": 0.95,
+    },
+}
 # Ore veins shipped in assets/worldgen/filler.json; the spawn slice must show at
 # least this many kinds.
 ORE_MIN_KINDS = 4
@@ -1039,6 +1048,9 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
     assert_png(out_dir / "spawn_slice.png", WORLDGEN_PREVIEW_SIZE, WORLDGEN_SLICE_HEIGHT)
 
     stats = load_json(out_dir / "spawn_worldgen.json")
+    version = stats.get("generatorVersion")
+    limits = WORLDGEN_THRESHOLDS.get(version)
+    require(limits is not None, f"worldgen: no thresholds recorded for generator version {version}")
     require(stats["bedrockFloorComplete"] is True, "worldgen: a slice column has no bedrock at Y=-516")
     require(
         stats["solidAboveCeiling"] == 0,
@@ -1070,24 +1082,24 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
     assert_png(out_dir / "world_biomes.png", BIOME_MAP_SIDE, BIOME_MAP_SIDE)
     coverage = load_json(out_dir / "world_biomes.json")
     require(
-        coverage["distinctBiomes"] >= BIOME_MIN_DISTINCT,
-        f"worldgen: biome map shows {coverage['distinctBiomes']} biomes, expected at least {BIOME_MIN_DISTINCT}",
+        coverage["distinctBiomes"] >= limits["biomeMinDistinct"],
+        f"worldgen: biome map shows {coverage['distinctBiomes']} biomes, expected at least {limits['biomeMinDistinct']}",
     )
     largest = max(coverage["biomes"], key=lambda biome: biome["landFraction"])
     require(
-        largest["landFraction"] <= BIOME_MAX_LAND_SHARE,
-        f"worldgen: {largest['name']} covers {largest['landFraction']:.3f} of the land, above {BIOME_MAX_LAND_SHARE}",
+        largest["landFraction"] <= limits["biomeMaxLandShare"],
+        f"worldgen: {largest['name']} covers {largest['landFraction']:.3f} of the land, above {limits['biomeMaxLandShare']}",
     )
     require(
-        coverage["oceanWetFraction"] >= BIOME_MIN_FAMILY_MATCH,
+        coverage["oceanWetFraction"] >= limits["biomeMinFamilyMatch"],
         f"worldgen: only {coverage['oceanWetFraction']:.3f} of ocean-biome cells lie below sea level",
     )
     require(
-        coverage["peakHighFraction"] >= BIOME_MIN_FAMILY_MATCH,
+        coverage["peakHighFraction"] >= limits["biomeMinFamilyMatch"],
         f"worldgen: only {coverage['peakHighFraction']:.3f} of peak-biome cells lie above sea level + 64",
     )
     modifiers = {modifier["biome"]: modifier for modifier in coverage["modifiers"]}
-    for biome in EXPECTED_MODIFIER_BIOMES:
+    for biome in limits["modifierBiomes"]:
         modifier = modifiers.get(biome)
         require(modifier is not None, f"worldgen: no landform modifier for {biome}")
         require(
@@ -1095,7 +1107,7 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
             f"worldgen: the {biome} landform never reaches full weight on the biome map",
         )
         require(
-            modifier["biomeAgreement"] >= MODIFIER_MIN_AGREEMENT,
+            modifier["biomeAgreement"] >= limits["modifierMinAgreement"],
             f"worldgen: only {modifier['biomeAgreement']:.3f} of full-weight {biome} landform cells are {biome}",
         )
 

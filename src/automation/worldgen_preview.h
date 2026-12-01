@@ -6,7 +6,8 @@
 enum {
   WORLDGEN_PREVIEW_MIN_SIZE = 1,
   WORLDGEN_PREVIEW_MAX_SIZE = 1024,
-  WORLDGEN_PREVIEW_ERROR_CHARS = 256
+  WORLDGEN_PREVIEW_ERROR_CHARS = 256,
+  WORLDGEN_ATLAS_MAX_SIDE = 2048
 };
 
 // Renders the terrain around (CenterX, CenterZ) to images a reviewer or a test
@@ -34,5 +35,22 @@ bool WorldgenPreviewWrite(const char *OutDir, const char *Name, int CenterX,
 bool WorldgenBiomeMapWrite(const char *OutDir, const char *Name, int CenterX,
                            int CenterZ, int Size, int Step, char *Error,
                            int ErrorSize);
+
+// A world-scale atlas from the pure 2D samplers only (preliminary surface and
+// surface biome, never the 3D density), one sample per BlocksPerPixel blocks
+// at the biome-cell centre under each pixel:
+//   <Name>_mask.png     land / sea (sea: preliminary surface <= SEA_LEVEL)
+//   <Name>_relief.png   hillshaded surface with hypsometric and bathymetric
+//                       colours
+//   <Name>_biome.png    surface biome (only when Biomes is set)
+//   <Name>_atlas.json   ocean share, land components (continents, island size
+//                       bins, nearest-continent gap), height and slope
+//                       histograms, biome patch sizes, and timing
+// Sampling is spread over worker threads; the output does not depend on their
+// count. Size must be a positive multiple of BlocksPerPixel with at most
+// WORLDGEN_ATLAS_MAX_SIDE pixels per side.
+bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
+                        int CenterZ, int Size, int BlocksPerPixel, bool Biomes,
+                        char *Error, int ErrorSize);
 
 #endif

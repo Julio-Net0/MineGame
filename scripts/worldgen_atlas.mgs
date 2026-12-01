@@ -1,0 +1,23 @@
+# World atlas: continent, ocean, island and biome scale from the pure 2D
+# samplers (preliminary surface and surface biome; no 3D density). Run once per
+# fixed seed:
+#
+#   build/MineGame.exe --script scripts/worldgen_atlas.mgs --seed 16412814131703521744 --script-out automation_out/atlas_s1 --hidden
+#   build/MineGame.exe --script scripts/worldgen_atlas.mgs --seed 1 --script-out automation_out/atlas_s2 --hidden
+#   build/MineGame.exe --script scripts/worldgen_atlas.mgs --seed 20261201 --script-out automation_out/atlas_s3 --hidden
+#
+# Each pass writes <name>_mask.png, <name>_relief.png, <name>_biome.png (unless
+# "terrain") and <name>_atlas.json:
+#   world: 128k blocks at 128 blocks per pixel (1024 px): ocean share,
+#          continents and the nearest-continent gap.
+#   islands: 64k at 32 blocks per pixel (2048 px): island size
+#          bins, islands of 100-1500 blocks per 64k^2, 64k biome window.
+#          Append "terrain" to a line to skip its biome layer.
+#   spawn: 16k at 16 blocks per pixel (1024 px): biome patch sizes and the
+#          reference slope histogram.
+# The atlas never touches chunks, so it runs before the world loads.
+
+worldgen_atlas world spawn spawn 131072 128
+worldgen_atlas islands spawn spawn 65536 32
+worldgen_atlas spawn spawn spawn 16384 16
+quit

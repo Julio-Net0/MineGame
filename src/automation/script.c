@@ -57,7 +57,11 @@ enum {
   // worldgen_biome_map <name> <centerX> <centerZ> <size> <step> is the
   // longest form.
   WORLDGEN_BIOME_MAP_TOKENS = 6,
-  SCRIPT_MAX_TOKENS = WORLDGEN_BIOME_MAP_TOKENS,
+  // worldgen_atlas <name> <centerX> <centerZ> <size> <blocksPerPixel>
+  // [terrain] is the longest form.
+  WORLDGEN_ATLAS_MIN_TOKENS = 6,
+  WORLDGEN_ATLAS_MAX_TOKENS = 7,
+  SCRIPT_MAX_TOKENS = WORLDGEN_ATLAS_MAX_TOKENS,
   SCRIPT_LOG_LINE_CHARS = 512,
   SCRIPT_DECIMAL_BASE = 10,
 
@@ -119,6 +123,7 @@ typedef enum {
   SCRIPT_OP_INVENTORY,
   SCRIPT_OP_WORLDGEN_PREVIEW,
   SCRIPT_OP_WORLDGEN_BIOME_MAP,
+  SCRIPT_OP_WORLDGEN_ATLAS,
   SCRIPT_OP_SKYLIGHT_MAP,
   SCRIPT_OP_QUIT
 } ScriptOpKind;
@@ -166,12 +171,14 @@ typedef struct {
   int Index;
   float Yaw;
   float Pitch;
-  // worldgen_preview / worldgen_biome_map center column, or the
-  // generator-derived spawn column when PreviewAtSpawn is set; the size travels
-  // in Count and the biome map's step in Index.
+  // worldgen_preview / worldgen_biome_map / worldgen_atlas center column, or
+  // the generator-derived spawn column when PreviewAtSpawn is set; the size
+  // travels in Count and the biome map's step or the atlas's blocks per pixel
+  // in Index. PreviewTerrainOnly drops the atlas's biome layer.
   int PreviewX;
   int PreviewZ;
   bool PreviewAtSpawn;
+  bool PreviewTerrainOnly;
   char Name[SCRIPT_MAX_NAME];
   char Text[SCRIPT_MAX_TEXT];
 } ScriptStatement;
@@ -521,6 +528,63 @@ static bool ParseWorldgenBiomeMap(char **Tokens, int TokenCount, int LineNumber,
                          Tokens[1], LineText);
 }
 
+// "worldgen_atlas <name> <centerX|spawn> <centerZ|spawn> <size>
+// <blocksPerPixel> [terrain]".
+static bool ParseWorldgenAtlas(char **Tokens, int TokenCount, int LineNumber,
+                               const char *LineText) {
+  if (TokenCount < WORLDGEN_ATLAS_MIN_TOKENS ||
+      TokenCount > WORLDGEN_ATLAS_MAX_TOKENS) {
+    ParseError(LineNumber, "expected \"worldgen_atlas <name> <centerX> "
+                           "<centerZ> <size> <blocksPerPixel> [terrain]\" "
+                           "(center may be \"spawn spawn\")");
+    return false;
+  }
+  if (!IsSafeOutputName(Tokens[1])) {
+    ParseError(LineNumber, "worldgen_atlas name must be 1-63 characters of "
+                           "[A-Za-z0-9_-]");
+    return false;
+  }
+
+  int CenterX = 0;
+  int CenterZ = 0;
+  int Size = 0;
+  int BlocksPerPixel = 0;
+  bool AtSpawn = CompareString(Tokens[2], "spawn") == 0 &&
+                 CompareString(Tokens[3], "spawn") == 0;
+  if ((!AtSpawn && (!ParseSignedInt(Tokens[2], &CenterX) ||
+                    !ParseSignedInt(Tokens[3], &CenterZ))) ||
+      !ParseSignedInt(Tokens[4], &Size) ||
+      !ParseSignedInt(Tokens[WORLDGEN_ATLAS_MIN_TOKENS - 1], &BlocksPerPixel)) {
+    ParseError(LineNumber, "worldgen_atlas center must be two integers or "
+                           "\"spawn spawn\", and size and blocksPerPixel "
+                           "integers");
+    return false;
+  }
+  if (Size <= 0 || BlocksPerPixel <= 0 || Size % BlocksPerPixel != 0 ||
+      Size / BlocksPerPixel > WORLDGEN_ATLAS_MAX_SIDE) {
+    ParseError(LineNumber, "worldgen_atlas size must be a positive multiple of "
+                           "blocksPerPixel with size / blocksPerPixel <= 2048");
+    return false;
+  }
+  bool TerrainOnly = TokenCount == WORLDGEN_ATLAS_MAX_TOKENS;
+  if (TerrainOnly &&
+      CompareString(Tokens[WORLDGEN_ATLAS_MAX_TOKENS - 1], "terrain") != 0) {
+    ParseError(LineNumber, "worldgen_atlas optional last argument must be "
+                           "\"terrain\"");
+    return false;
+  }
+
+  return AppendStatement((ScriptStatement){.Kind = SCRIPT_OP_WORLDGEN_ATLAS,
+                                           .Line = LineNumber,
+                                           .Count = Size,
+                                           .Index = BlocksPerPixel,
+                                           .PreviewX = CenterX,
+                                           .PreviewZ = CenterZ,
+                                           .PreviewAtSpawn = AtSpawn,
+                                           .PreviewTerrainOnly = TerrainOnly},
+                         Tokens[1], LineText);
+}
+
 // "inventory <action> [argument]". Arguments are validated here; whether the
 // action can apply (the screen open, the entry present) is only known when the
 // statement runs.
@@ -840,6 +904,10 @@ static bool ParseStatement(char *Statement, int LineNumber) {
 
   if (CompareString(Tokens[0], "worldgen_biome_map") == 0) {
     return ParseWorldgenBiomeMap(Tokens, TokenCount, LineNumber, LineText);
+  }
+
+  if (CompareString(Tokens[0], "worldgen_atlas") == 0) {
+    return ParseWorldgenAtlas(Tokens, TokenCount, LineNumber, LineText);
   }
 
   // "skylight_map <name> [radius]": sky light heatmaps around the player.
@@ -2192,6 +2260,27 @@ void ScriptStep(ChatState *Chat, GameCamera *Camera, Player *PlayerVal,
       }
       ScriptLog("      | wrote %s_biomes.png and %s_biomes.json", Step->Name,
                 Step->Name);
+      break;
+    }
+    case SCRIPT_OP_WORLDGEN_ATLAS: {
+      char Reason[WORLDGEN_PREVIEW_ERROR_CHARS];
+      int CenterX = Step->PreviewX;
+      int CenterZ = Step->PreviewZ;
+      if (Step->PreviewAtSpawn) {
+        SpawnPoint Spawn = FindSpawnColumn(GetWorldSeed());
+        CenterX = Spawn.X;
+        CenterZ = Spawn.Z;
+      }
+      double Start = PlatformGetTime();
+      if (!WorldgenAtlasWrite(State->OutDir, Step->Name, CenterX, CenterZ,
+                              Step->Count, Step->Index,
+                              !Step->PreviewTerrainOnly, Reason,
+                              (int)sizeof(Reason))) {
+        ScriptFail(Step->Line, Reason);
+        return;
+      }
+      ScriptLog("      | wrote %s_atlas.json and its layers in %.2f s",
+                Step->Name, PlatformGetTime() - Start);
       break;
     }
     case SCRIPT_OP_SKYLIGHT_MAP: {

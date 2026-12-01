@@ -2,6 +2,7 @@
 #include "core/fileio.h"
 #include "core/hash.h"
 #include "persistence/world_save.h"
+#include "platform/os_limits.h"
 #include "platform/platform.h"
 #include "third_party/cJSON.h"
 #include "third_party/png_write.h"
@@ -17,7 +18,9 @@
 #include "world/terrain_shape.h"
 #include "world/worldgen_column_cache.h"
 #include "world/worldgen_strata.h"
+#include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -891,6 +894,1044 @@ bool WorldgenBiomeMapWrite(const char *OutDir, const char *Name, int CenterX,
   free(Coverage);
   if (!Ok) {
     SetError(Error, ErrorSize, "could not write the biome map for ", Name);
+  }
+  return Ok;
+}
+
+// ---------------------------------------------------------------------------
+// World atlas
+// ---------------------------------------------------------------------------
+
+enum {
+  ATLAS_MAX_THREADS = 16,
+  ATLAS_EDGE_NEIGHBORS = 4,
+  ATLAS_ALL_NEIGHBORS = 8,
+  // Surfaces are binned per block over [-ATLAS_HEIGHT_OFFSET,
+  // ATLAS_HEIGHT_OFFSET), wide enough for the bedrock floor and the ceiling.
+  ATLAS_HEIGHT_OFFSET = 1024,
+  ATLAS_HEIGHT_BINS = 2 * ATLAS_HEIGHT_OFFSET,
+  ATLAS_HISTOGRAM_STEP = 32,
+  // Fine slope bins of ATLAS_SLOPE_BIN_WIDTH; the last one takes the overflow.
+  ATLAS_SLOPE_FINE_BINS = 1000,
+  ATLAS_SLOPE_COARSE_BINS = 10,
+  ATLAS_ISLAND_BINS = 5,
+  // Continents beyond this many are left out of the gap measurement.
+  ATLAS_GAP_MAX_CONTINENTS = 256,
+  ATLAS_NO_SITE = -1,
+  ATLAS_SEED_CHARS = 32,
+  ATLAS_HYPSO_STOPS = 5,
+  ATLAS_BATHY_STOPS = 4,
+  // Islands per 64k x 64k blocks.
+  ATLAS_DENSITY_SIDE = 65536,
+  ATLAS_INITIAL_COMPONENTS = 1024
+};
+
+static const double ATLAS_PI = 3.14159265358979323846;
+static const float ATLAS_SLOPE_BIN_WIDTH = 0.01F;
+static const float ATLAS_SLOPE_COARSE_EDGES[ATLAS_SLOPE_COARSE_BINS] = {
+    0.0F, 0.05F, 0.1F, 0.2F, 0.35F, 0.5F, 0.7F, 1.0F, 1.4F, 2.0F};
+// Land components at least this wide (equivalent diameter, blocks) count as
+// continents; smaller ones are islands. Provisional until the B1 tuning.
+static const double ATLAS_CONTINENT_DIAMETER = 2000.0;
+static const double ATLAS_ISLAND_EDGES[ATLAS_ISLAND_BINS + 1] = {
+    0.0, 100.0, 300.0, 700.0, 1500.0, 2000.0};
+static const double ATLAS_ISLAND_GATE_MIN = 100.0;
+static const double ATLAS_ISLAND_GATE_MAX = 1500.0;
+// Biome patches narrower than this (equivalent diameter, blocks) are speckle.
+static const double ATLAS_SPECKLE_DIAMETER = 64.0;
+static const double ATLAS_P50 = 0.5;
+static const double ATLAS_P90 = 0.9;
+static const double ATLAS_P95 = 0.95;
+static const double ATLAS_P99 = 0.99;
+static const double ATLAS_MICROS_PER_SECOND = 1000000.0;
+
+static const char *const ATLAS_OCEAN_DEFINITION =
+    "preliminary surface <= SEA_LEVEL at the biome-cell centre of the pixel";
+
+typedef struct {
+  int OriginX;
+  int OriginZ;
+  int Side;
+  int Step;
+  uint64_t Seed;
+  bool Biomes;
+  int *Surface;
+  unsigned char *Land;
+  unsigned char *Biome;
+} AtlasGrid;
+
+typedef struct {
+  int Area;
+  int MinX;
+  int MaxX;
+  int MinZ;
+  int MaxZ;
+  bool Border;
+} AtlasComponent;
+
+typedef struct {
+  AtlasComponent *Items;
+  int Count;
+  int Capacity;
+} AtlasComponents;
+
+typedef struct {
+  double Diameter;
+  double Area;
+} AtlasPatch;
+
+// One PNG per entry. Later steps add their layers (rivers, climate) here.
+typedef struct {
+  const char *Suffix;
+  bool NeedsBiomes;
+  PreviewColor (*Color)(const AtlasGrid *Grid, int Px, int Pz);
+} AtlasLayer;
+
+// One JSON object per entry, under the entry's key.
+typedef struct {
+  const char *Key;
+  bool NeedsBiomes;
+  bool (*Add)(cJSON *Node, const AtlasGrid *Grid);
+} AtlasMetric;
+
+typedef struct {
+  AtlasGrid *Grid;
+  int FirstRow;
+  int RowStride;
+  double Seconds;
+} AtlasWorker;
+
+static size_t AtlasCell(const AtlasGrid *Grid, int Px, int Pz) {
+  return ((size_t)Pz * (size_t)Grid->Side) + (size_t)Px;
+}
+
+static int ClampInt(int Value, int Low, int High) {
+  if (Value < Low) {
+    return Low;
+  }
+  return (Value > High) ? High : Value;
+}
+
+static int AtlasSurfaceClamped(const AtlasGrid *Grid, int Px, int Pz) {
+  int X = ClampInt(Px, 0, Grid->Side - 1);
+  int Z = ClampInt(Pz, 0, Grid->Side - 1);
+  return Grid->Surface[AtlasCell(Grid, X, Z)];
+}
+
+// Each pixel samples the biome-cell centre under the pixel centre, exactly the
+// column worldgen_biome_map and the generator's biome map evaluate.
+static void *AtlasSampleRows(void *Arg) {
+  AtlasWorker *Worker = (AtlasWorker *)Arg;
+  AtlasGrid *Grid = Worker->Grid;
+  double Start = PlatformGetTime();
+  for (int Pz = Worker->FirstRow; Pz < Grid->Side; Pz += Worker->RowStride) {
+    int Z = BiomeCellCenter(Grid->OriginZ + (Pz * Grid->Step) + (Grid->Step / 2));
+    for (int Px = 0; Px < Grid->Side; Px++) {
+      int X =
+          BiomeCellCenter(Grid->OriginX + (Px * Grid->Step) + (Grid->Step / 2));
+      int Surface = GetPreliminarySurface(X, Z, Grid->Seed);
+      size_t Cell = AtlasCell(Grid, Px, Pz);
+      Grid->Surface[Cell] = Surface;
+      Grid->Land[Cell] = (Surface > SEA_LEVEL) ? 1U : 0U;
+      if (Grid->Biomes) {
+        Grid->Biome[Cell] =
+            (unsigned char)SampleBiomeAt(X, Surface, Z, Grid->Seed, NULL);
+      }
+    }
+  }
+  Worker->Seconds = PlatformGetTime() - Start;
+  return NULL;
+}
+
+// Rows are interleaved over the threads, and every pixel depends only on its
+// own column, so the result is independent of the thread count. Returns the
+// summed per-thread seconds.
+static double AtlasSample(AtlasGrid *Grid, int *OutThreads) {
+  int Threads = OsGetUsableLogicalProcessors();
+  Threads = (Threads > ATLAS_MAX_THREADS) ? ATLAS_MAX_THREADS : Threads;
+  Threads = (Threads > Grid->Side) ? Grid->Side : Threads;
+  Threads = (Threads < 1) ? 1 : Threads;
+
+  AtlasWorker Workers[ATLAS_MAX_THREADS];
+  pthread_t Handles[ATLAS_MAX_THREADS];
+  bool Started[ATLAS_MAX_THREADS] = {false};
+  for (int Idx = 0; Idx < Threads; Idx++) {
+    Workers[Idx] = (AtlasWorker){
+        .Grid = Grid, .FirstRow = Idx, .RowStride = Threads, .Seconds = 0.0};
+    Started[Idx] =
+        pthread_create(&Handles[Idx], NULL, AtlasSampleRows, &Workers[Idx]) == 0;
+    if (!Started[Idx]) {
+      (void)AtlasSampleRows(&Workers[Idx]);
+    }
+  }
+  double Seconds = 0.0;
+  for (int Idx = 0; Idx < Threads; Idx++) {
+    if (Started[Idx]) {
+      (void)pthread_join(Handles[Idx], NULL);
+    }
+    Seconds += Workers[Idx].Seconds;
+  }
+  *OutThreads = Threads;
+  return Seconds;
+}
+
+// ---- Layers ---------------------------------------------------------------
+
+typedef struct {
+  float Height;
+  PreviewColor Color;
+} AtlasColorStop;
+
+static PreviewColor LerpStops(const AtlasColorStop *Stops, int Count,
+                              float Height) {
+  if (Height <= Stops[0].Height) {
+    return Stops[0].Color;
+  }
+  for (int Idx = 1; Idx < Count; Idx++) {
+    if (Height <= Stops[Idx].Height) {
+      float T = (Height - Stops[Idx - 1].Height) /
+                (Stops[Idx].Height - Stops[Idx - 1].Height);
+      PreviewColor A = Stops[Idx - 1].Color;
+      PreviewColor B = Stops[Idx].Color;
+      return (PreviewColor){
+          (unsigned char)((float)A.R + (T * (float)(B.R - A.R))),
+          (unsigned char)((float)A.G + (T * (float)(B.G - A.G))),
+          (unsigned char)((float)A.B + (T * (float)(B.B - A.B)))};
+    }
+  }
+  return Stops[Count - 1].Color;
+}
+
+static PreviewColor ScaleColor(PreviewColor Color, float Factor) {
+  const float BYTE_MAX_F = 255.0F;
+  return (PreviewColor){
+      (unsigned char)fminf((float)Color.R * Factor, BYTE_MAX_F),
+      (unsigned char)fminf((float)Color.G * Factor, BYTE_MAX_F),
+      (unsigned char)fminf((float)Color.B * Factor, BYTE_MAX_F)};
+}
+
+static PreviewColor AtlasMaskColor(const AtlasGrid *Grid, int Px, int Pz) {
+  const PreviewColor LAND = {70, 150, 70};
+  const PreviewColor OCEAN = {20, 50, 140};
+  return Grid->Land[AtlasCell(Grid, Px, Pz)] ? LAND : OCEAN;
+}
+
+// Hypsometric land and bathymetric sea colours, shaded by a light from the
+// north-west. Relief is exaggerated with the pixel spacing so macro slopes
+// still read at coarse scales.
+static PreviewColor AtlasReliefColor(const AtlasGrid *Grid, int Px, int Pz) {
+  static const AtlasColorStop HYPSO[ATLAS_HYPSO_STOPS] = {
+      {0.0F, {80, 150, 80}},
+      {120.0F, {170, 175, 100}},
+      {280.0F, {150, 115, 80}},
+      {450.0F, {200, 195, 190}},
+      {640.0F, {250, 250, 250}}};
+  static const AtlasColorStop BATHY[ATLAS_BATHY_STOPS] = {
+      {-512.0F, {5, 10, 40}},
+      {-256.0F, {15, 35, 100}},
+      {-64.0F, {35, 85, 175}},
+      {0.0F, {100, 170, 225}}};
+  const float EXAGGERATION_PER_PIXEL = 0.125F;
+  const float AMBIENT = 0.35F;
+  const float DIRECT = 0.9F;
+  const float SEA_AMBIENT = 0.85F;
+  const float SEA_DIRECT = 0.2F;
+
+  float Exaggeration = fmaxf(1.0F, (float)Grid->Step * EXAGGERATION_PER_PIXEL);
+  float Spacing = (float)(2 * Grid->Step);
+  float Dx = (float)(AtlasSurfaceClamped(Grid, Px + 1, Pz) -
+                     AtlasSurfaceClamped(Grid, Px - 1, Pz)) /
+             Spacing * Exaggeration;
+  float Dz = (float)(AtlasSurfaceClamped(Grid, Px, Pz + 1) -
+                     AtlasSurfaceClamped(Grid, Px, Pz - 1)) /
+             Spacing * Exaggeration;
+  // Normal (-Dx, 1, -Dz) against the light (-1, 1, -1) / sqrt(3).
+  const float INV_SQRT3 = 0.57735026F;
+  float Length = sqrtf((Dx * Dx) + 1.0F + (Dz * Dz));
+  float Shade = fmaxf(0.0F, (Dx + 1.0F + Dz) * INV_SQRT3 / Length);
+
+  float Height = (float)Grid->Surface[AtlasCell(Grid, Px, Pz)];
+  if (Grid->Land[AtlasCell(Grid, Px, Pz)]) {
+    return ScaleColor(LerpStops(HYPSO, ATLAS_HYPSO_STOPS, Height),
+                      AMBIENT + (DIRECT * Shade));
+  }
+  return ScaleColor(LerpStops(BATHY, ATLAS_BATHY_STOPS, Height),
+                    SEA_AMBIENT + (SEA_DIRECT * Shade));
+}
+
+static PreviewColor AtlasBiomeColor(const AtlasGrid *Grid, int Px, int Pz) {
+  return BiomePreviewColor((int)Grid->Biome[AtlasCell(Grid, Px, Pz)]);
+}
+
+static const AtlasLayer ATLAS_LAYERS[] = {
+    {"mask", false, AtlasMaskColor},
+    {"relief", false, AtlasReliefColor},
+    {"biome", true, AtlasBiomeColor},
+};
+
+static bool AtlasWriteLayers(const char *OutDir, const char *Name,
+                             const AtlasGrid *Grid, cJSON *Written) {
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  unsigned char *Pixels = (unsigned char *)malloc(Count * RGB_CHANNELS);
+  if (Pixels == NULL) {
+    return false;
+  }
+  bool Ok = true;
+  for (size_t Layer = 0;
+       Ok && Layer < sizeof(ATLAS_LAYERS) / sizeof(ATLAS_LAYERS[0]); Layer++) {
+    const AtlasLayer *Desc = &ATLAS_LAYERS[Layer];
+    if (Desc->NeedsBiomes && !Grid->Biomes) {
+      continue;
+    }
+    for (int Pz = 0; Pz < Grid->Side; Pz++) {
+      for (int Px = 0; Px < Grid->Side; Px++) {
+        PutPixel(Pixels, Grid->Side, Px, Pz, Desc->Color(Grid, Px, Pz));
+      }
+    }
+    Ok = WritePng(OutDir, Name, Desc->Suffix, Grid->Side, Grid->Side, Pixels);
+    cJSON_AddItemToArray(Written, cJSON_CreateString(Desc->Suffix));
+  }
+  free(Pixels);
+  return Ok;
+}
+
+// ---- Shared metric helpers -------------------------------------------------
+
+// Components of equal Class values over Neighbors (ATLAS_EDGE_NEIGHBORS or
+// ATLAS_ALL_NEIGHBORS) connectivity. Cells whose class equals SkipClass stay
+// unlabeled (-1); pass -1 to label every cell. Stack must hold Side * Side
+// entries.
+static bool LabelComponents(int Side, const unsigned char *Class, int SkipClass,
+                            int Neighbors, int *Labels, int *Stack,
+                            AtlasComponents *Out) {
+  // Edge neighbours first, then the diagonals.
+  static const int NEIGHBOR_DX[ATLAS_ALL_NEIGHBORS] = {1, -1, 0, 0,
+                                                       1, 1, -1, -1};
+  static const int NEIGHBOR_DZ[ATLAS_ALL_NEIGHBORS] = {0, 0, 1, -1,
+                                                       1, -1, 1, -1};
+  int Count = Side * Side;
+  // All bits set reads back as -1 in every cell.
+  memset(Labels, UCHAR_MAX, (size_t)Count * sizeof(int));
+  for (int Start = 0; Start < Count; Start++) {
+    if (Labels[Start] >= 0 || (int)Class[Start] == SkipClass) {
+      continue;
+    }
+    if (Out->Count == Out->Capacity) {
+      int Capacity =
+          (Out->Capacity > 0) ? Out->Capacity * 2 : ATLAS_INITIAL_COMPONENTS;
+      AtlasComponent *Grown = (AtlasComponent *)realloc(
+          Out->Items, (size_t)Capacity * sizeof(AtlasComponent));
+      if (Grown == NULL) {
+        return false;
+      }
+      Out->Items = Grown;
+      Out->Capacity = Capacity;
+    }
+    int Id = Out->Count++;
+    AtlasComponent *Comp = &Out->Items[Id];
+    *Comp = (AtlasComponent){.Area = 0,
+                             .MinX = Start % Side,
+                             .MaxX = Start % Side,
+                             .MinZ = Start / Side,
+                             .MaxZ = Start / Side,
+                             .Border = false};
+    int Top = 0;
+    Stack[Top++] = Start;
+    Labels[Start] = Id;
+    while (Top > 0) {
+      int Cell = Stack[--Top];
+      int X = Cell % Side;
+      int Z = Cell / Side;
+      Comp->Area++;
+      Comp->MinX = (X < Comp->MinX) ? X : Comp->MinX;
+      Comp->MaxX = (X > Comp->MaxX) ? X : Comp->MaxX;
+      Comp->MinZ = (Z < Comp->MinZ) ? Z : Comp->MinZ;
+      Comp->MaxZ = (Z > Comp->MaxZ) ? Z : Comp->MaxZ;
+      Comp->Border = Comp->Border || X == 0 || Z == 0 || X == Side - 1 ||
+                     Z == Side - 1;
+      for (int Dir = 0; Dir < Neighbors; Dir++) {
+        int Nx = X + NEIGHBOR_DX[Dir];
+        int Nz = Z + NEIGHBOR_DZ[Dir];
+        if (Nx < 0 || Nz < 0 || Nx >= Side || Nz >= Side) {
+          continue;
+        }
+        int Next = (Nz * Side) + Nx;
+        if (Labels[Next] < 0 && Class[Next] == Class[Cell]) {
+          Labels[Next] = Id;
+          Stack[Top++] = Next;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+static double EquivalentDiameter(int AreaPixels, int Step) {
+  double Area = (double)AreaPixels * (double)Step * (double)Step;
+  return sqrt((double)4 * Area / ATLAS_PI);
+}
+
+static int ComparePatches(const void *Left, const void *Right) {
+  double A = ((const AtlasPatch *)Left)->Diameter;
+  double B = ((const AtlasPatch *)Right)->Diameter;
+  return (A > B) - (A < B);
+}
+
+// Quantile Q of sorted patches, counting each patch once (ByArea false) or
+// weighting it by its area (the patch a random point lies in).
+static double PatchQuantile(const AtlasPatch *Sorted, int Count, double Q,
+                            bool ByArea) {
+  if (Count == 0) {
+    return 0.0;
+  }
+  if (!ByArea) {
+    return Sorted[(int)(Q * (double)(Count - 1))].Diameter;
+  }
+  double Total = 0.0;
+  for (int Idx = 0; Idx < Count; Idx++) {
+    Total += Sorted[Idx].Area;
+  }
+  double Running = 0.0;
+  for (int Idx = 0; Idx < Count; Idx++) {
+    Running += Sorted[Idx].Area;
+    if (Running >= Q * Total) {
+      return Sorted[Idx].Diameter;
+    }
+  }
+  return Sorted[Count - 1].Diameter;
+}
+
+static void AddPatchQuantiles(cJSON *Node, const AtlasPatch *Sorted,
+                              int Count) {
+  cJSON_AddNumberToObject(Node, "count", Count);
+  cJSON_AddNumberToObject(Node, "eqDiameterP50",
+                          PatchQuantile(Sorted, Count, ATLAS_P50, false));
+  cJSON_AddNumberToObject(Node, "eqDiameterP90",
+                          PatchQuantile(Sorted, Count, ATLAS_P90, false));
+  cJSON_AddNumberToObject(
+      Node, "eqDiameterMax", (Count > 0) ? Sorted[Count - 1].Diameter : 0.0);
+  cJSON_AddNumberToObject(Node, "areaWeightedEqDiameterP50",
+                          PatchQuantile(Sorted, Count, ATLAS_P50, true));
+  cJSON_AddNumberToObject(Node, "areaWeightedEqDiameterP90",
+                          PatchQuantile(Sorted, Count, ATLAS_P90, true));
+}
+
+static int CompareDoubles(const void *Left, const void *Right) {
+  double A = *(const double *)Left;
+  double B = *(const double *)Right;
+  return (A > B) - (A < B);
+}
+
+static double SortedQuantile(const double *Sorted, int Count, double Q) {
+  return (Count > 0) ? Sorted[(int)(Q * (double)(Count - 1))] : 0.0;
+}
+
+// ---- Ocean ------------------------------------------------------------------
+
+static bool AtlasAddOcean(cJSON *Node, const AtlasGrid *Grid) {
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  size_t Ocean = 0;
+  for (size_t Cell = 0; Cell < Count; Cell++) {
+    Ocean += Grid->Land[Cell] ? 0U : 1U;
+  }
+  cJSON_AddStringToObject(Node, "definition", ATLAS_OCEAN_DEFINITION);
+  cJSON_AddNumberToObject(Node, "seaLevel", SEA_LEVEL);
+  cJSON_AddNumberToObject(Node, "share", (double)Ocean / (double)Count);
+  return true;
+}
+
+// ---- Land components, islands and continent gaps ----------------------------
+
+// Exact Euclidean feature transform (Felzenszwalb-Huttenlocher lower envelope
+// of parabolas): Nearest[cell] is the index of the closest site cell, or
+// ATLAS_NO_SITE when there is no site at all. ColumnRow and the envelope
+// buffers are scratch.
+static void NearestSiteTransform(int Side, const int *SiteOf, int *ColumnRow,
+                                 int *Nearest, int *Envelope,
+                                 double *Bounds) {
+  for (int X = 0; X < Side; X++) {
+    int Last = ATLAS_NO_SITE;
+    for (int Z = 0; Z < Side; Z++) {
+      Last = (SiteOf[(Z * Side) + X] >= 0) ? Z : Last;
+      ColumnRow[(Z * Side) + X] = Last;
+    }
+    Last = ATLAS_NO_SITE;
+    for (int Z = Side - 1; Z >= 0; Z--) {
+      Last = (SiteOf[(Z * Side) + X] >= 0) ? Z : Last;
+      int Above = ColumnRow[(Z * Side) + X];
+      if (Last >= 0 && (Above < 0 || (Last - Z) < (Z - Above))) {
+        ColumnRow[(Z * Side) + X] = Last;
+      }
+    }
+  }
+
+  for (int Z = 0; Z < Side; Z++) {
+    const int *Row = &ColumnRow[(size_t)Z * (size_t)Side];
+    int Hull = -1;
+    for (int Q = 0; Q < Side; Q++) {
+      if (Row[Q] < 0) {
+        continue;
+      }
+      double Fq = (double)((Row[Q] - Z) * (Row[Q] - Z)) + ((double)Q * Q);
+      double Cross = 0.0;
+      while (Hull >= 0) {
+        int V = Envelope[Hull];
+        double Fv = (double)((Row[V] - Z) * (Row[V] - Z)) + ((double)V * V);
+        Cross = (Fq - Fv) / (double)(2 * (Q - V));
+        if (Cross > Bounds[Hull]) {
+          break;
+        }
+        Hull--;
+      }
+      Hull++;
+      Envelope[Hull] = Q;
+      Bounds[Hull] = (Hull == 0) ? -HUGE_VAL : Cross;
+      Bounds[Hull + 1] = HUGE_VAL;
+    }
+    int Segment = 0;
+    for (int X = 0; X < Side; X++) {
+      if (Hull < 0) {
+        Nearest[(Z * Side) + X] = ATLAS_NO_SITE;
+        continue;
+      }
+      while (Segment < Hull && Bounds[Segment + 1] < (double)X) {
+        Segment++;
+      }
+      int SiteX = Envelope[Segment];
+      Nearest[(Z * Side) + X] = (Row[SiteX] * Side) + SiteX;
+    }
+  }
+}
+
+static double PixelDistance(int Side, int CellA, int CellB) {
+  int RowA = CellA / Side;
+  int RowB = CellB / Side;
+  double Dx = (double)((CellA % Side) - (CellB % Side));
+  double Dz = (double)(RowA - RowB);
+  return sqrt((Dx * Dx) + (Dz * Dz));
+}
+
+// Median, over continents, of the water gap to the nearest other continent.
+// The nearest-continent regions meet along Voronoi boundaries; the closest
+// pair of sites across a boundary is the gap between those two continents.
+static bool AddContinentGap(cJSON *Node, const AtlasGrid *Grid,
+                            const int *Labels, const int *ContinentOf,
+                            int Continents) {
+  int Side = Grid->Side;
+  size_t Count = (size_t)Side * (size_t)Side;
+  int *SiteOf = (int *)malloc(Count * sizeof(int));
+  int *ColumnRow = (int *)malloc(Count * sizeof(int));
+  int *Nearest = (int *)malloc(Count * sizeof(int));
+  int *Envelope = (int *)malloc((size_t)Side * sizeof(int));
+  double *Bounds = (double *)malloc(((size_t)Side + 1) * sizeof(double));
+  double *Gaps = (double *)malloc((size_t)Continents * (size_t)Continents *
+                                  sizeof(double));
+  double *Nearby = (double *)malloc((size_t)Continents * sizeof(double));
+  bool Ok = SiteOf != NULL && ColumnRow != NULL && Nearest != NULL &&
+            Envelope != NULL && Bounds != NULL && Gaps != NULL &&
+            Nearby != NULL;
+  if (Ok) {
+    for (size_t Cell = 0; Cell < Count; Cell++) {
+      SiteOf[Cell] = (Labels[Cell] >= 0) ? ContinentOf[Labels[Cell]] : -1;
+    }
+    memset(Nearest, UCHAR_MAX, Count * sizeof(int));
+    NearestSiteTransform(Side, SiteOf, ColumnRow, Nearest, Envelope, Bounds);
+    for (int Idx = 0; Idx < Continents * Continents; Idx++) {
+      Gaps[Idx] = HUGE_VAL;
+    }
+    for (size_t Cell = 0; Cell < Count; Cell++) {
+      int Here = Nearest[Cell];
+      if (Here < 0) {
+        continue;
+      }
+      bool HasRight =
+          Cell + 1 < Count && (Cell % (size_t)Side) + 1 < (size_t)Side;
+      bool HasBelow = Cell + (size_t)Side < Count;
+      int Others[2] = {HasRight ? Nearest[Cell + 1] : -1,
+                       HasBelow ? Nearest[Cell + (size_t)Side] : -1};
+      for (int Idx = 0; Idx < 2; Idx++) {
+        int There = Others[Idx];
+        if (There < 0 || SiteOf[There] == SiteOf[Here]) {
+          continue;
+        }
+        int A = SiteOf[Here];
+        int B = SiteOf[There];
+        double Gap = fmax(0.0, PixelDistance(Side, Here, There) - 1.0) *
+                     (double)Grid->Step;
+        Gaps[(A * Continents) + B] = fmin(Gaps[(A * Continents) + B], Gap);
+        Gaps[(B * Continents) + A] = fmin(Gaps[(B * Continents) + A], Gap);
+      }
+    }
+    int Measured = 0;
+    for (int A = 0; A < Continents; A++) {
+      double Best = HUGE_VAL;
+      for (int B = 0; B < Continents; B++) {
+        Best = fmin(Best, Gaps[(A * Continents) + B]);
+      }
+      if (Best < HUGE_VAL) {
+        Nearby[Measured++] = Best;
+      }
+    }
+    qsort(Nearby, (size_t)Measured, sizeof(double), CompareDoubles);
+    cJSON_AddNumberToObject(Node, "continentsWithNeighbour", Measured);
+    if (Measured > 0) {
+      cJSON_AddNumberToObject(Node, "nearestContinentGapP50",
+                              SortedQuantile(Nearby, Measured, ATLAS_P50));
+    } else {
+      cJSON_AddNullToObject(Node, "nearestContinentGapP50");
+    }
+  }
+  free(SiteOf);
+  free(ColumnRow);
+  free(Nearest);
+  free(Envelope);
+  free(Bounds);
+  free(Gaps);
+  free(Nearby);
+  return Ok;
+}
+
+static void AddIslands(cJSON *Node, const AtlasGrid *Grid,
+                       const AtlasComponents *Comps) {
+  int Bins[ATLAS_ISLAND_BINS] = {0};
+  int Gated = 0;
+  int Islands = 0;
+  for (int Idx = 0; Idx < Comps->Count; Idx++) {
+    const AtlasComponent *Comp = &Comps->Items[Idx];
+    double Diameter = EquivalentDiameter(Comp->Area, Grid->Step);
+    if (Comp->Border || Diameter >= ATLAS_CONTINENT_DIAMETER) {
+      continue;
+    }
+    Islands++;
+    Gated += (Diameter >= ATLAS_ISLAND_GATE_MIN &&
+              Diameter <= ATLAS_ISLAND_GATE_MAX)
+                 ? 1
+                 : 0;
+    for (int Bin = 0; Bin < ATLAS_ISLAND_BINS; Bin++) {
+      if (Diameter < ATLAS_ISLAND_EDGES[Bin + 1]) {
+        Bins[Bin]++;
+        break;
+      }
+    }
+  }
+  double Window = (double)Grid->Side * (double)Grid->Step;
+  double DensityArea = (double)ATLAS_DENSITY_SIDE * (double)ATLAS_DENSITY_SIDE;
+
+  cJSON *IslandNode = cJSON_CreateObject();
+  if (IslandNode == NULL) {
+    return;
+  }
+  cJSON_AddNumberToObject(IslandNode, "count", Islands);
+  cJSON_AddNumberToObject(IslandNode, "maxEqDiameter", ATLAS_CONTINENT_DIAMETER);
+  cJSON_AddNumberToObject(IslandNode, "minResolvableEqDiameter",
+                          EquivalentDiameter(1, Grid->Step));
+  cJSON *BinArray = cJSON_CreateArray();
+  for (int Bin = 0; BinArray != NULL && Bin < ATLAS_ISLAND_BINS; Bin++) {
+    cJSON *Entry = cJSON_CreateObject();
+    if (Entry == NULL) {
+      continue;
+    }
+    cJSON_AddNumberToObject(Entry, "minEqDiameter", ATLAS_ISLAND_EDGES[Bin]);
+    cJSON_AddNumberToObject(Entry, "maxEqDiameter", ATLAS_ISLAND_EDGES[Bin + 1]);
+    cJSON_AddNumberToObject(Entry, "count", Bins[Bin]);
+    cJSON_AddItemToArray(BinArray, Entry);
+  }
+  cJSON_AddItemToObject(IslandNode, "bins", BinArray);
+  cJSON_AddNumberToObject(IslandNode, "count100to1500", Gated);
+  cJSON_AddNumberToObject(IslandNode, "count100to1500Per64kSquared",
+                          (double)Gated * DensityArea / (Window * Window));
+  cJSON_AddItemToObject(Node, "islands", IslandNode);
+}
+
+// Land is 8-connected (and the sea therefore 4-connected), so land touching
+// only at a pixel corner is one landmass rather than two a fraction of a
+// pixel apart.
+static bool AtlasAddLand(cJSON *Node, const AtlasGrid *Grid) {
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  int *Labels = (int *)malloc(Count * sizeof(int));
+  int *Stack = (int *)malloc(Count * sizeof(int));
+  AtlasComponents Comps = {NULL, 0, 0};
+  bool Ok = Labels != NULL && Stack != NULL &&
+            LabelComponents(Grid->Side, Grid->Land, 0, ATLAS_ALL_NEIGHBORS,
+                            Labels, Stack, &Comps);
+  free(Stack);
+
+  AtlasPatch *Continents = NULL;
+  int *ContinentOf = NULL;
+  if (Ok) {
+    Continents = (AtlasPatch *)malloc(
+        ((size_t)Comps.Count + 1) * sizeof(AtlasPatch));
+    ContinentOf = (int *)malloc(((size_t)Comps.Count + 1) * sizeof(int));
+    Ok = Continents != NULL && ContinentOf != NULL;
+  }
+  if (Ok) {
+    int LandArea = 0;
+    int Largest = 0;
+    int BorderCount = 0;
+    int ContinentCount = 0;
+    double *Extents = (double *)malloc(((size_t)Comps.Count + 1) *
+                                       sizeof(double));
+    Ok = Extents != NULL;
+    for (int Idx = 0; Ok && Idx < Comps.Count; Idx++) {
+      const AtlasComponent *Comp = &Comps.Items[Idx];
+      LandArea += Comp->Area;
+      Largest = (Comp->Area > Largest) ? Comp->Area : Largest;
+      BorderCount += Comp->Border ? 1 : 0;
+      double Diameter = EquivalentDiameter(Comp->Area, Grid->Step);
+      ContinentOf[Idx] = -1;
+      if (Diameter >= ATLAS_CONTINENT_DIAMETER) {
+        int Span = ((Comp->MaxX - Comp->MinX) > (Comp->MaxZ - Comp->MinZ))
+                       ? (Comp->MaxX - Comp->MinX)
+                       : (Comp->MaxZ - Comp->MinZ);
+        Extents[ContinentCount] = (double)(Span + 1) * (double)Grid->Step;
+        Continents[ContinentCount] =
+            (AtlasPatch){Diameter, (double)Comp->Area};
+        if (ContinentCount < ATLAS_GAP_MAX_CONTINENTS) {
+          ContinentOf[Idx] = ContinentCount;
+        }
+        ContinentCount++;
+      }
+    }
+    if (Ok) {
+      cJSON_AddNumberToObject(Node, "connectivity", ATLAS_ALL_NEIGHBORS);
+      cJSON_AddNumberToObject(Node, "componentCount", Comps.Count);
+      cJSON_AddNumberToObject(Node, "borderTouching", BorderCount);
+      cJSON_AddNumberToObject(Node, "largestShareOfLand",
+                              (LandArea > 0) ? (double)Largest / LandArea : 0.0);
+      cJSON *ContinentNode = cJSON_CreateObject();
+      if (ContinentNode != NULL) {
+        qsort(Continents, (size_t)ContinentCount, sizeof(AtlasPatch),
+              ComparePatches);
+        qsort(Extents, (size_t)ContinentCount, sizeof(double), CompareDoubles);
+        cJSON_AddNumberToObject(ContinentNode, "minEqDiameter",
+                                ATLAS_CONTINENT_DIAMETER);
+        AddPatchQuantiles(ContinentNode, Continents, ContinentCount);
+        cJSON_AddNumberToObject(ContinentNode, "extentP50",
+                                SortedQuantile(Extents, ContinentCount, ATLAS_P50));
+        cJSON_AddNumberToObject(ContinentNode, "extentP90",
+                                SortedQuantile(Extents, ContinentCount, ATLAS_P90));
+        cJSON_AddNumberToObject(
+            ContinentNode, "extentMax",
+            (ContinentCount > 0) ? Extents[ContinentCount - 1] : 0.0);
+        int GapContinents = (ContinentCount < ATLAS_GAP_MAX_CONTINENTS)
+                                ? ContinentCount
+                                : ATLAS_GAP_MAX_CONTINENTS;
+        Ok = AddContinentGap(ContinentNode, Grid, Labels, ContinentOf,
+                             GapContinents > 0 ? GapContinents : 1);
+        cJSON_AddItemToObject(Node, "continents", ContinentNode);
+      }
+      AddIslands(Node, Grid, &Comps);
+    }
+    free(Extents);
+  }
+  free(Labels);
+  free(Comps.Items);
+  free(Continents);
+  free(ContinentOf);
+  return Ok;
+}
+
+// ---- Biome patches -----------------------------------------------------------
+
+static bool AtlasAddBiomes(cJSON *Node, const AtlasGrid *Grid) {
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  int *Labels = (int *)malloc(Count * sizeof(int));
+  int *Stack = (int *)malloc(Count * sizeof(int));
+  AtlasComponents Comps = {NULL, 0, 0};
+  bool Ok = Labels != NULL && Stack != NULL &&
+            LabelComponents(Grid->Side, Grid->Biome, -1, ATLAS_EDGE_NEIGHBORS,
+                            Labels, Stack, &Comps);
+  free(Labels);
+  free(Stack);
+  AtlasPatch *Patches =
+      Ok ? (AtlasPatch *)malloc(((size_t)Comps.Count + 1) * sizeof(AtlasPatch))
+         : NULL;
+  Ok = Ok && Patches != NULL;
+  if (Ok) {
+    bool Seen[BIOME_REGISTRY_SIZE] = {false};
+    int Distinct = 0;
+    double Speckle = 0.0;
+    for (size_t Cell = 0; Cell < Count; Cell++) {
+      int Id = Grid->Biome[Cell];
+      Distinct += (Id < BIOME_REGISTRY_SIZE && !Seen[Id]) ? 1 : 0;
+      if (Id < BIOME_REGISTRY_SIZE) {
+        Seen[Id] = true;
+      }
+    }
+    for (int Idx = 0; Idx < Comps.Count; Idx++) {
+      double Diameter = EquivalentDiameter(Comps.Items[Idx].Area, Grid->Step);
+      Patches[Idx] = (AtlasPatch){Diameter, (double)Comps.Items[Idx].Area};
+      Speckle += (Diameter < ATLAS_SPECKLE_DIAMETER)
+                     ? (double)Comps.Items[Idx].Area
+                     : 0.0;
+    }
+    qsort(Patches, (size_t)Comps.Count, sizeof(AtlasPatch), ComparePatches);
+    cJSON_AddNumberToObject(Node, "distinct", Distinct);
+    AddPatchQuantiles(Node, Patches, Comps.Count);
+    cJSON_AddNumberToObject(Node, "speckleMaxEqDiameter", ATLAS_SPECKLE_DIAMETER);
+    cJSON_AddNumberToObject(Node, "speckleAreaShare", Speckle / (double)Count);
+  }
+  free(Patches);
+  free(Comps.Items);
+  return Ok;
+}
+
+// ---- Height and slope histograms --------------------------------------------
+
+// Smallest height whose cumulative count reaches Q of Total, over Bins[First,
+// Last).
+static int HistogramQuantile(const int *Bins, int First, int Last, int Total,
+                             double Q) {
+  long long Running = 0;
+  for (int Bin = First; Bin < Last; Bin++) {
+    Running += Bins[Bin];
+    if ((double)Running >= Q * (double)Total && Running > 0) {
+      return Bin - ATLAS_HEIGHT_OFFSET;
+    }
+  }
+  return Last - 1 - ATLAS_HEIGHT_OFFSET;
+}
+
+static bool AtlasAddHeight(cJSON *Node, const AtlasGrid *Grid) {
+  int *Bins = (int *)calloc(ATLAS_HEIGHT_BINS, sizeof(int));
+  if (Bins == NULL) {
+    return false;
+  }
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  int LandCount = 0;
+  int SeaCount = 0;
+  int LandMax = SEA_LEVEL;
+  int SeaMin = SEA_LEVEL;
+  for (size_t Cell = 0; Cell < Count; Cell++) {
+    int Surface = Grid->Surface[Cell];
+    int Bin = Surface + ATLAS_HEIGHT_OFFSET;
+    Bins[ClampInt(Bin, 0, ATLAS_HEIGHT_BINS - 1)]++;
+    if (Grid->Land[Cell]) {
+      LandMax = (LandCount == 0 || Surface > LandMax) ? Surface : LandMax;
+      LandCount++;
+    } else {
+      SeaMin = (SeaCount == 0 || Surface < SeaMin) ? Surface : SeaMin;
+      SeaCount++;
+    }
+  }
+  int SeaTop = SEA_LEVEL + ATLAS_HEIGHT_OFFSET + 1;
+  cJSON_AddNumberToObject(
+      Node, "landP50",
+      HistogramQuantile(Bins, SeaTop, ATLAS_HEIGHT_BINS, LandCount, ATLAS_P50));
+  cJSON_AddNumberToObject(
+      Node, "landP95",
+      HistogramQuantile(Bins, SeaTop, ATLAS_HEIGHT_BINS, LandCount, ATLAS_P95));
+  cJSON_AddNumberToObject(
+      Node, "landP99",
+      HistogramQuantile(Bins, SeaTop, ATLAS_HEIGHT_BINS, LandCount, ATLAS_P99));
+  cJSON_AddNumberToObject(Node, "landMax", LandMax);
+  cJSON_AddNumberToObject(
+      Node, "seaP50", HistogramQuantile(Bins, 0, SeaTop, SeaCount, ATLAS_P50));
+  cJSON_AddNumberToObject(Node, "seaMin", SeaMin);
+  cJSON_AddNumberToObject(Node, "binSize", ATLAS_HISTOGRAM_STEP);
+  cJSON *Histogram = cJSON_CreateArray();
+  for (int First = 0; Histogram != NULL && First < ATLAS_HEIGHT_BINS;
+       First += ATLAS_HISTOGRAM_STEP) {
+    int Sum = 0;
+    for (int Bin = First; Bin < First + ATLAS_HISTOGRAM_STEP; Bin++) {
+      Sum += Bins[Bin];
+    }
+    if (Sum == 0) {
+      continue;
+    }
+    cJSON *Entry = cJSON_CreateObject();
+    if (Entry == NULL) {
+      continue;
+    }
+    cJSON_AddNumberToObject(Entry, "min", First - ATLAS_HEIGHT_OFFSET);
+    cJSON_AddNumberToObject(Entry, "fraction", (double)Sum / (double)Count);
+    cJSON_AddItemToArray(Histogram, Entry);
+  }
+  cJSON_AddItemToObject(Node, "histogram", Histogram);
+  free(Bins);
+  return true;
+}
+
+static double SlopeQuantile(const int *Fine, int Total, double Q) {
+  long long Running = 0;
+  for (int Bin = 0; Bin < ATLAS_SLOPE_FINE_BINS; Bin++) {
+    Running += Fine[Bin];
+    if ((double)Running >= Q * (double)Total && Running > 0) {
+      return (double)Bin * (double)ATLAS_SLOPE_BIN_WIDTH;
+    }
+  }
+  return (double)ATLAS_SLOPE_FINE_BINS * (double)ATLAS_SLOPE_BIN_WIDTH;
+}
+
+// Rise per block over land, from central differences at the pixel spacing:
+// a terrain slope only at fine spacing; at coarse spacing it measures the
+// smoothed macro gradient.
+static bool AtlasAddSlope(cJSON *Node, const AtlasGrid *Grid) {
+  int Fine[ATLAS_SLOPE_FINE_BINS] = {0};
+  int Coarse[ATLAS_SLOPE_COARSE_BINS] = {0};
+  int Total = 0;
+  float Spacing = (float)(2 * Grid->Step);
+  for (int Pz = 1; Pz < Grid->Side - 1; Pz++) {
+    for (int Px = 1; Px < Grid->Side - 1; Px++) {
+      if (!Grid->Land[AtlasCell(Grid, Px, Pz)]) {
+        continue;
+      }
+      float Dx = (float)(Grid->Surface[AtlasCell(Grid, Px + 1, Pz)] -
+                         Grid->Surface[AtlasCell(Grid, Px - 1, Pz)]) /
+                 Spacing;
+      float Dz = (float)(Grid->Surface[AtlasCell(Grid, Px, Pz + 1)] -
+                         Grid->Surface[AtlasCell(Grid, Px, Pz - 1)]) /
+                 Spacing;
+      float Slope = sqrtf((Dx * Dx) + (Dz * Dz));
+      int Bin = (int)(Slope / ATLAS_SLOPE_BIN_WIDTH);
+      Fine[(Bin < ATLAS_SLOPE_FINE_BINS) ? Bin : ATLAS_SLOPE_FINE_BINS - 1]++;
+      int Band = ATLAS_SLOPE_COARSE_BINS - 1;
+      while (Band > 0 && Slope < ATLAS_SLOPE_COARSE_EDGES[Band]) {
+        Band--;
+      }
+      Coarse[Band]++;
+      Total++;
+    }
+  }
+  cJSON_AddNumberToObject(Node, "blocksPerPixel", Grid->Step);
+  cJSON_AddNumberToObject(Node, "landSamples", Total);
+  cJSON_AddNumberToObject(Node, "p50", SlopeQuantile(Fine, Total, ATLAS_P50));
+  cJSON_AddNumberToObject(Node, "p90", SlopeQuantile(Fine, Total, ATLAS_P90));
+  cJSON_AddNumberToObject(Node, "p99", SlopeQuantile(Fine, Total, ATLAS_P99));
+  cJSON *Histogram = cJSON_CreateArray();
+  for (int Band = 0; Histogram != NULL && Band < ATLAS_SLOPE_COARSE_BINS;
+       Band++) {
+    cJSON *Entry = cJSON_CreateObject();
+    if (Entry == NULL) {
+      continue;
+    }
+    cJSON_AddNumberToObject(Entry, "min",
+                            (double)ATLAS_SLOPE_COARSE_EDGES[Band]);
+    cJSON_AddNumberToObject(
+        Entry, "fraction",
+        (Total > 0) ? (double)Coarse[Band] / (double)Total : 0.0);
+    cJSON_AddItemToArray(Histogram, Entry);
+  }
+  cJSON_AddItemToObject(Node, "histogram", Histogram);
+  return true;
+}
+
+static const AtlasMetric ATLAS_METRICS[] = {
+    {"ocean", false, AtlasAddOcean},
+    {"land", false, AtlasAddLand},
+    {"height", false, AtlasAddHeight},
+    {"slope", false, AtlasAddSlope},
+    {"biomes", true, AtlasAddBiomes},
+};
+
+// ---- Driver -------------------------------------------------------------------
+
+static bool WriteJsonFile(const char *OutDir, const char *Name,
+                          const char *Suffix, cJSON *Root) {
+  char *Text = cJSON_Print(Root);
+  if (Text == NULL) {
+    return false;
+  }
+  char Path[FILEIO_MAX_PATH];
+  int Written = snprintf(Path, sizeof(Path), "%s/%s_%s.json", OutDir, Name,
+                         Suffix);
+  bool Ok = false;
+  if (Written >= 0 && (size_t)Written < sizeof(Path)) {
+    FILE *File = fopen(Path, "wb");
+    if (File != NULL) {
+      Ok = fputs(Text, File) >= 0;
+      Ok = (fclose(File) == 0) && Ok;
+    }
+  }
+  cJSON_free(Text);
+  return Ok;
+}
+
+static void AddAtlasHeader(cJSON *Root, const AtlasGrid *Grid, int CenterX,
+                           int CenterZ, int Size) {
+  char SeedText[ATLAS_SEED_CHARS];
+  (void)snprintf(SeedText, sizeof(SeedText), "%llu",
+                 (unsigned long long)Grid->Seed);
+  cJSON_AddNumberToObject(Root, "generatorVersion", WORLDGEN_VERSION);
+  cJSON_AddStringToObject(Root, "seed", SeedText);
+  cJSON_AddNumberToObject(Root, "centerX", CenterX);
+  cJSON_AddNumberToObject(Root, "centerZ", CenterZ);
+  cJSON_AddNumberToObject(Root, "sizeBlocks", Size);
+  cJSON_AddNumberToObject(Root, "blocksPerPixel", Grid->Step);
+  cJSON_AddNumberToObject(Root, "side", Grid->Side);
+  cJSON_AddBoolToObject(Root, "biomeLayer", Grid->Biomes);
+}
+
+bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
+                        int CenterZ, int Size, int BlocksPerPixel, bool Biomes,
+                        char *Error, int ErrorSize) {
+  if (Size <= 0 || BlocksPerPixel <= 0 || Size % BlocksPerPixel != 0 ||
+      Size / BlocksPerPixel > WORLDGEN_ATLAS_MAX_SIDE) {
+    SetError(Error, ErrorSize, "size must be a positive multiple of "
+                               "blocksPerPixel with at most 2048 pixels per side",
+             "");
+    return false;
+  }
+  AtlasGrid Grid = {.OriginX = CenterX - (Size / 2),
+                    .OriginZ = CenterZ - (Size / 2),
+                    .Side = Size / BlocksPerPixel,
+                    .Step = BlocksPerPixel,
+                    .Seed = GetWorldSeed(),
+                    .Biomes = Biomes};
+  size_t Count = (size_t)Grid.Side * (size_t)Grid.Side;
+  Grid.Surface = (int *)malloc(Count * sizeof(int));
+  Grid.Land = (unsigned char *)malloc(Count);
+  Grid.Biome = Biomes ? (unsigned char *)malloc(Count) : NULL;
+  cJSON *Root = cJSON_CreateObject();
+  cJSON *Layers = cJSON_CreateArray();
+  bool Ok = Grid.Surface != NULL && Grid.Land != NULL &&
+            (!Biomes || Grid.Biome != NULL) && Root != NULL && Layers != NULL;
+
+  if (Ok) {
+    double Start = PlatformGetTime();
+    int Threads = 1;
+    double ThreadSeconds = AtlasSample(&Grid, &Threads);
+    double SampleEnd = PlatformGetTime();
+
+    AddAtlasHeader(Root, &Grid, CenterX, CenterZ, Size);
+    for (size_t Idx = 0;
+         Ok && Idx < sizeof(ATLAS_METRICS) / sizeof(ATLAS_METRICS[0]); Idx++) {
+      const AtlasMetric *Metric = &ATLAS_METRICS[Idx];
+      if (Metric->NeedsBiomes && !Biomes) {
+        continue;
+      }
+      cJSON *Node = cJSON_CreateObject();
+      Ok = Node != NULL && Metric->Add(Node, &Grid);
+      cJSON_AddItemToObject(Root, Metric->Key, Node);
+    }
+    double MetricsEnd = PlatformGetTime();
+    Ok = Ok && AtlasWriteLayers(OutDir, Name, &Grid, Layers);
+    cJSON_AddItemToObject(Root, "layers", Layers);
+    Layers = NULL;
+    double End = PlatformGetTime();
+
+    cJSON *Timing = cJSON_CreateObject();
+    if (Timing != NULL) {
+      cJSON_AddNumberToObject(Timing, "samples", (double)Count);
+      cJSON_AddNumberToObject(Timing, "threads", Threads);
+      cJSON_AddNumberToObject(Timing, "sampleWallSeconds", SampleEnd - Start);
+      cJSON_AddNumberToObject(Timing, "microsPerSample",
+                              ThreadSeconds * ATLAS_MICROS_PER_SECOND /
+                                  (double)Count);
+      cJSON_AddNumberToObject(Timing, "metricsSeconds", MetricsEnd - SampleEnd);
+      cJSON_AddNumberToObject(Timing, "pngSeconds", End - MetricsEnd);
+      cJSON_AddNumberToObject(Timing, "totalSeconds", End - Start);
+      cJSON_AddItemToObject(Root, "timing", Timing);
+    }
+    Ok = Ok && WriteJsonFile(OutDir, Name, "atlas", Root);
+  }
+  cJSON_Delete(Root);
+  cJSON_Delete(Layers);
+  free(Grid.Surface);
+  free(Grid.Land);
+  free(Grid.Biome);
+  if (!Ok) {
+    SetError(Error, ErrorSize, "could not write the atlas for ", Name);
   }
   return Ok;
 }
