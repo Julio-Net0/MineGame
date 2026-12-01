@@ -88,7 +88,9 @@ const CaveParams *GetCaveParams(void);
 bool CavesEnabled(void);
 
 // Shell depth of a lattice column: how far below Base no cave may open.
-float CaveShellDepth(int LatticeX, int LatticeZ, float Base, uint64_t Seed);
+// WaterLevel is the column's water surface (ColumnShape.WaterLevel).
+float CaveShellDepth(int LatticeX, int LatticeZ, float Base, float WaterLevel,
+                     uint64_t Seed);
 
 // The Caves term at a grid corner, given the column's Base and shell depth.
 // Returns FLT_MAX where no cave can exist.
@@ -100,7 +102,9 @@ float CaveCornerDensity(float Base, float ShellDepth, int X, int Y, int Z,
 float CaveFloodLattice(int X, int Y, int Z, uint64_t Seed);
 
 // Whether Y can lie in the flood zone of any column: caves enabled, at or below
-// sea level, above lava. Cheap; callers test it before computing Surface.
+// sea level, above lava. Cheap; callers test it before computing Surface. The
+// flood zone is an aquifer bounded by the sea level everywhere, not by the
+// column's water level.
 bool CaveFloodPossible(int Y);
 
 // Whether an open position can hold cave water: CaveFloodPossible and below the
@@ -115,20 +119,20 @@ bool CaveFloodRows(int Surface, int *Lowest, int *Highest);
 // within BarrierBand of FloodThreshold, non-positive elsewhere.
 float CaveBarrierDensity(float Flood);
 
-// Fluid of a non-solid overworld position below the ceiling. Flooded means the
-// position is in the flood zone and its interpolated flood value exceeds
-// FloodThreshold.
-CaveFluid CaveFluidAt(int Y, int Surface, bool Flooded);
+// Fluid of a non-solid overworld position below the ceiling. WaterLevel is the
+// column's water level (GetColumnWaterLevel). Flooded means the position is in
+// the flood zone and its interpolated flood value exceeds FloodThreshold.
+CaveFluid CaveFluidAt(int Y, int Surface, int WaterLevel, bool Flooded);
 
-// The Y ranges in which CaveFluidAt(Y, Surface, false) answers each fluid:
-// water for WaterLow <= Y <= WaterHigh, otherwise lava for Y <= LavaHigh,
-// otherwise air. WaterLow comes from CaveFluidAt's own float comparison, so a
+// The Y ranges in which CaveFluidAt(Y, Surface, WaterLevel, false) answers
+// each fluid: water for WaterLow <= Y <= WaterHigh, otherwise lava for
+// Y <= LavaHigh, otherwise air. WaterLow comes from CaveFluidAt's own float comparison, so a
 // column's fluids can be filled by range without calling it per block.
 typedef struct {
   int WaterLow;
   int WaterHigh;
   int LavaHigh;
 } CaveFluidRows;
-CaveFluidRows CaveUnfloodedFluidRows(int Surface);
+CaveFluidRows CaveUnfloodedFluidRows(int Surface, int WaterLevel);
 
 #endif

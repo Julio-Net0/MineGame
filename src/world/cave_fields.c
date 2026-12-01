@@ -340,15 +340,16 @@ static float CheeseThreshold(const CaveParams *Params, int Y) {
           T);
 }
 
-// Where water can stand within ShellBase of the surface (sea floors, low
-// coasts) the shell is ShellUnderwater, so no cave reaches the water band. On
-// higher land the entrance field thins it so caves occasionally reach the
-// surface.
-float CaveShellDepth(int LatticeX, int LatticeZ, float Base, uint64_t Seed) {
+// Where water can stand within ShellBase of the surface (sea and lake floors,
+// low coasts and banks) the shell is ShellUnderwater, so no cave reaches the
+// water band. On higher land the entrance field thins it so caves occasionally
+// reach the surface.
+float CaveShellDepth(int LatticeX, int LatticeZ, float Base, float WaterLevel,
+                     uint64_t Seed) {
   const CaveState *State = GetCaveState();
   const CaveParams *Params = &State->Params;
   const float LAND_MARGIN = 2.0F;
-  if (Base <= (float)SEA_LEVEL + Params->ShellBase + LAND_MARGIN) {
+  if (Base <= WaterLevel + Params->ShellBase + LAND_MARGIN) {
     return Params->ShellUnderwater;
   }
   if (Params->EntranceDepth <= 0.0F) {
@@ -506,16 +507,16 @@ float CaveBarrierDensity(float Flood) {
 }
 
 // Oceans and lakes fill only the band within ShellBase of the surface, which
-// caves never reach, so a cave below sea level is not flooded by the sea.
-CaveFluidRows CaveUnfloodedFluidRows(int Surface) {
+// caves never reach, so a cave below the water level is not flooded by it.
+CaveFluidRows CaveUnfloodedFluidRows(int Surface, int WaterLevel) {
   return (CaveFluidRows){.WaterLow = HighestUnderShell(Surface) + 1,
-                         .WaterHigh = SEA_LEVEL,
+                         .WaterHigh = WaterLevel,
                          .LavaHigh = GetCaveState()->Params.LavaLevel};
 }
 
-CaveFluid CaveFluidAt(int Y, int Surface, bool Flooded) {
+CaveFluid CaveFluidAt(int Y, int Surface, int WaterLevel, bool Flooded) {
   const CaveParams *Params = &GetCaveState()->Params;
-  if (Y <= SEA_LEVEL && (float)Y >= (float)Surface - Params->ShellBase) {
+  if (Y <= WaterLevel && (float)Y >= (float)Surface - Params->ShellBase) {
     return CAVE_FLUID_WATER;
   }
   if (Y <= Params->LavaLevel) {

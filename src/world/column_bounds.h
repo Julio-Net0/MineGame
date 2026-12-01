@@ -30,6 +30,8 @@ typedef struct {
   // floor() of the column's BoundHigh and BoundLow, in blocks.
   int16_t HighBlock;
   int16_t LowBlock;
+  // The highest water level of the column (ColumnEntry.MaxWater).
+  int16_t WaterHigh;
   // The layer queries' answers, valid while LayerKey equals the table's.
   int16_t TopLayer;
   int16_t BottomLayer;

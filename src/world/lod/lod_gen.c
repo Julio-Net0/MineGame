@@ -8,6 +8,7 @@
 #include "world/lod/lod_store.h"
 #include "world/stone_filler.h"
 #include "world/terrain_density.h"
+#include "world/terrain_shape.h"
 #include "world/worldgen_strata.h"
 
 #include <limits.h>
@@ -61,6 +62,14 @@ typedef struct {
   int Top;
   // Voxel index (absolute, level units) of the top.
   int TopVoxel;
+  // Water level (block Y) of the column, the highest of the same corners.
+  int Water;
+  // The voxel holding the water level block row, the one a downsampled 1:1
+  // water surface fills too, so generated and ingested water cover the same
+  // shallows. Its top lies 2^L - 1 blocks above the 1:1 surface; lod.vert
+  // moves it onto the 1:1 sea's top on every level, so the levels and the
+  // chunks meet without a step.
+  int WaterVoxel;
 } ColumnTop;
 
 typedef struct {
@@ -81,8 +90,9 @@ typedef struct {
 } ColumnInfo;
 
 struct LodGenScratch {
-  // [RING_CORNERS]^2 shared or [RING_OWN]^2 own corner tops.
+  // [RING_CORNERS]^2 shared or [RING_OWN]^2 own corner tops and water levels.
   int CornerTops[RING_OWN][RING_OWN];
+  int CornerWater[RING_OWN][RING_OWN];
   ColumnTop Columns[RING_COLUMNS][RING_COLUMNS];
   ColumnInfo Info[LOD_SECTION_SIZE][LOD_SECTION_SIZE];
   BlockID FillerRow[LOD_SECTION_SIZE];
@@ -105,19 +115,28 @@ void LodGenScratchFree(LodGenScratch *Scratch) { free(Scratch); }
 static int MinInt(int A, int B) { return (A < B) ? A : B; }
 static int MaxInt(int A, int B) { return (A > B) ? A : B; }
 
-// The voxel holding the sea level block row, the one a downsampled 1:1 sea
-// fills too, so generated and ingested seas cover the same shallows. Its top
-// lies 2^L - 1 blocks above the 1:1 sea; lod.vert moves it onto the 1:1 sea's
-// top on every level, so the levels and the chunks meet without a step.
-static int SeaTopVoxel(int Level) { return LodFloorShift(SEA_LEVEL, Level); }
-
-static int SampleTop(int X, int Z, uint64_t Seed) {
+static void SampleCorner(LodGenScratch *S, int A, int B, int X, int Z,
+                         uint64_t Seed) {
   int Top = GetTerrainTopOnLattice(X, Z, Seed);
-  return (Top == INT_MIN) ? NO_TOP : Top;
+  S->CornerTops[A][B] = (Top == INT_MIN) ? NO_TOP : Top;
+  S->CornerWater[A][B] = GetColumnWaterLevel(X, Z, Seed);
 }
 
-static void SetColumn(LodGenScratch *S, int A, int B, int Level, int Top) {
-  S->Columns[A][B] = (ColumnTop){.Top = Top, .TopVoxel = LodFloorShift(Top, Level)};
+// Column (A, B) from the corners (CornerA..CornerA+1, CornerB..CornerB+1).
+static void SetColumn(LodGenScratch *S, int A, int B, int Level, int CornerA,
+                      int CornerB) {
+  int Top = MaxInt(MaxInt(S->CornerTops[CornerA][CornerB],
+                          S->CornerTops[CornerA][CornerB + 1]),
+                   MaxInt(S->CornerTops[CornerA + 1][CornerB],
+                          S->CornerTops[CornerA + 1][CornerB + 1]));
+  int Water = MaxInt(MaxInt(S->CornerWater[CornerA][CornerB],
+                            S->CornerWater[CornerA][CornerB + 1]),
+                     MaxInt(S->CornerWater[CornerA + 1][CornerB],
+                            S->CornerWater[CornerA + 1][CornerB + 1]));
+  S->Columns[A][B] = (ColumnTop){.Top = Top,
+                                 .TopVoxel = LodFloorShift(Top, Level),
+                                 .Water = Water,
+                                 .WaterVoxel = LodFloorShift(Water, Level)};
 }
 
 // A voxel column is as high as the highest of its four corner samples. Up to
@@ -132,35 +151,27 @@ static void SampleColumnTops(LodGenScratch *S, int Level, int OriginX,
       for (int B = 0; B < RING_OWN; B++) {
         int X = (((A / 2) - 1) * Step) + (((A & 1) != 0) ? Step - 1 : 0);
         int Z = (((B / 2) - 1) * Step) + (((B & 1) != 0) ? Step - 1 : 0);
-        S->CornerTops[A][B] = SampleTop(OriginX + X, OriginZ + Z, Seed);
+        SampleCorner(S, A, B, OriginX + X, OriginZ + Z, Seed);
       }
     }
     Out->TopSamples += RING_OWN * RING_OWN;
     for (int A = 0; A < RING_COLUMNS; A++) {
       for (int B = 0; B < RING_COLUMNS; B++) {
-        int Near = 2 * A;
-        int Far = Near + 1;
-        int Left = 2 * B;
-        int Right = Left + 1;
-        SetColumn(S, A, B, Level,
-                  MaxInt(MaxInt(S->CornerTops[Near][Left], S->CornerTops[Near][Right]),
-                         MaxInt(S->CornerTops[Far][Left], S->CornerTops[Far][Right])));
+        SetColumn(S, A, B, Level, 2 * A, 2 * B);
       }
     }
     return;
   }
   for (int A = 0; A < RING_CORNERS; A++) {
     for (int B = 0; B < RING_CORNERS; B++) {
-      S->CornerTops[A][B] =
-          SampleTop(OriginX + ((A - 1) * Step), OriginZ + ((B - 1) * Step), Seed);
+      SampleCorner(S, A, B, OriginX + ((A - 1) * Step),
+                   OriginZ + ((B - 1) * Step), Seed);
     }
   }
   Out->TopSamples += RING_CORNERS * RING_CORNERS;
   for (int A = 0; A < RING_COLUMNS; A++) {
     for (int B = 0; B < RING_COLUMNS; B++) {
-      SetColumn(S, A, B, Level,
-                MaxInt(MaxInt(S->CornerTops[A][B], S->CornerTops[A + 1][B]),
-                       MaxInt(S->CornerTops[A][B + 1], S->CornerTops[A + 1][B + 1])));
+      SetColumn(S, A, B, Level, A, B);
     }
   }
 }
@@ -179,7 +190,6 @@ static void ResolveColumns(LodGenScratch *S, int Level, int OriginX,
                            int OriginZ, uint64_t Seed, LodGenResult *Out) {
   int Step = 1 << Level;
   int Half = Step / 2;
-  int SeaVoxel = SeaTopVoxel(Level);
   for (int I = 0; I < LOD_SECTION_SIZE; I++) {
     for (int K = 0; K < LOD_SECTION_SIZE; K++) {
       const ColumnTop *Column = &S->Columns[I + 1][K + 1];
@@ -188,8 +198,8 @@ static void ResolveColumns(LodGenScratch *S, int Level, int OriginX,
       int Biome = SampleBiomeAt(CentreX, Column->Top, CentreZ, Seed, NULL);
       int SeaBiome = Biome;
       Out->BiomeSamples++;
-      if (Column->TopVoxel < SeaVoxel) {
-        SeaBiome = SampleBiomeAt(CentreX, SEA_LEVEL, CentreZ, Seed, NULL);
+      if (Column->TopVoxel < Column->WaterVoxel) {
+        SeaBiome = SampleBiomeAt(CentreX, Column->Water, CentreZ, Seed, NULL);
         Out->BiomeSamples++;
       }
       int Lowest = MinInt(MinInt(S->Columns[I][K + 1].TopVoxel,
@@ -360,7 +370,7 @@ static void StampCanopies(LodGenScratch *S, int Level, int OriginX, int OriginZ,
       int A = ClampInt(LodFloorShift(WorldX - OriginX, Level) + 1, 0, RING_COLUMNS - 1);
       int B = ClampInt(LodFloorShift(WorldZ - OriginZ, Level) + 1, 0, RING_COLUMNS - 1);
       int Base = AnchorTop(S, Level, A, B, WorldX - OriginX, WorldZ - OriginZ);
-      if (Base <= SEA_LEVEL) {
+      if (Base <= GetColumnWaterLevel(WorldX, WorldZ, Seed)) {
         continue;
       }
       const ColumnInfo *Home =
@@ -470,7 +480,8 @@ static void TintCanopies(LodGenScratch *S, int Level, int X, int Z, uint64_t See
   for (int I = 0; I < LOD_SECTION_SIZE; I++) {
     for (int K = 0; K < LOD_SECTION_SIZE; K++) {
       ColumnInfo *Info = &S->Info[I][K];
-      if (S->Columns[I + 1][K + 1].Top <= SEA_LEVEL) {
+      const ColumnTop *Column = &S->Columns[I + 1][K + 1];
+      if (Column->Top <= Column->Water) {
         continue;
       }
       if (Info->Surface != Stats.Biome) {
@@ -518,14 +529,13 @@ static void PlaceCanopies(LodGenScratch *S, int Level, int X, int Z, int OriginX
 // solid, leaf or water voxel.
 static void ColumnRange(const LodGenScratch *S, int Level, int *OutFirst,
                         int *OutLast) {
-  int SeaVoxel = SeaTopVoxel(Level);
   int Low = INT_MAX;
   int High = INT_MIN;
   for (int I = 0; I < LOD_SECTION_SIZE; I++) {
     for (int K = 0; K < LOD_SECTION_SIZE; K++) {
-      int TopVoxel = S->Columns[I + 1][K + 1].TopVoxel;
-      Low = MinInt(Low, MinInt(TopVoxel, S->Info[I][K].SideExposedAbove + 1));
-      High = MaxInt(High, MaxInt(S->Info[I][K].HighVoxel, SeaVoxel));
+      const ColumnTop *Column = &S->Columns[I + 1][K + 1];
+      Low = MinInt(Low, MinInt(Column->TopVoxel, S->Info[I][K].SideExposedAbove + 1));
+      High = MaxInt(High, MaxInt(S->Info[I][K].HighVoxel, Column->WaterVoxel));
     }
   }
   int First = LodFloorShift(Low - FLOOR_MARGIN_VOXELS, SECTION_SHIFT);
@@ -559,7 +569,8 @@ static BlockID FillerAt(LodGenScratch *S, int CentreX, int Y, int CentreZ,
   return (Row != 0) ? Row : FillerBlockAt(&S->Filler, CentreX, Y, CentreZ);
 }
 
-// Light at DepthBlocks below the sea surface block (0 or less: at or above it).
+// Light at DepthBlocks below the water surface block (0 or less: at or above
+// it).
 static unsigned DepthLight(int DepthBlocks) {
   int Light = SYNTHETIC_LIGHT_FULL - (SYNTHETIC_WATER_DIM * MaxInt(DepthBlocks, 0));
   return (unsigned)MaxInt(Light, 0);
@@ -580,22 +591,22 @@ static int LeavesAbove(uint64_t Mask, int Bit) {
 }
 
 // Light the faces of an exposed solid voxel show: the water in front of it
-// below the sea, the canopy over the top voxel, open sky otherwise.
+// below the water level, the canopy over the top voxel, open sky otherwise.
 static unsigned SolidLight(const ColumnInfo *Info, const ColumnTop *Column,
                            int Voxel, int Step) {
   if (Voxel == Column->TopVoxel) {
-    if (Column->Top < SEA_LEVEL) {
-      return DepthLight(SEA_LEVEL - Column->Top);
+    if (Column->Top < Column->Water) {
+      return DepthLight(Column->Water - Column->Top);
     }
     return (Info->CanopyMask != 0U)
                ? CanopyShade(__builtin_popcountll(Info->CanopyMask))
                : (unsigned)SYNTHETIC_LIGHT_FULL;
   }
-  return DepthLight(SEA_LEVEL - ((Voxel * Step) + Step - 1));
+  return DepthLight(Column->Water - ((Voxel * Step) + Step - 1));
 }
 
-static LodVoxel FluidVoxel(const ColumnInfo *Info, bool SeaSurface) {
-  BlockID Id = (Info->Frozen && SeaSurface)
+static LodVoxel FluidVoxel(const ColumnInfo *Info, bool WaterSurface) {
+  BlockID Id = (Info->Frozen && WaterSurface)
                    ? TerrainIceBlockId()
                    : TerrainFluidBlock(CAVE_FLUID_WATER);
   return LodCanonicalVoxel(Id, (unsigned)Info->SeaBiome);
@@ -611,7 +622,7 @@ static LodVoxel SolidVoxel(const LodGenScratch *S, const ColumnInfo *Info,
   int Y = (Column->TopVoxel == Voxel) ? Column->Top : (Voxel * Step) + Step - 1;
   int Depth = Column->Top - Y;
   if (Depth < Biome->SubsurfaceDepth) {
-    Id = TerrainPaletteBlock(Biome, Depth, Y, Info->Steep);
+    Id = TerrainPaletteBlock(Biome, Depth, Y, Column->Water, Info->Steep);
   }
   return LodCanonicalVoxel(Id, (unsigned)Info->SurfaceBiome);
 }
@@ -622,7 +633,6 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
                         int CentreX, int CentreZ, uint64_t Seed,
                         uint64_t *OutPresent) {
   int Step = 1 << Level;
-  int SeaVoxel = SeaTopVoxel(Level);
   int BaseVoxel = SectionY * LOD_SECTION_SIZE;
   // Rows that can hold rock under the surface layers resolve their filler
   // once, not once per column.
@@ -646,7 +656,7 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
     for (int K = 0; K < LOD_SECTION_SIZE; K++) {
       const ColumnTop *Column = &S->Columns[I + 1][K + 1];
       const ColumnInfo *Info = &S->Info[I][K];
-      if (Info->HighVoxel < BaseVoxel && SeaVoxel < BaseVoxel) {
+      if (Info->HighVoxel < BaseVoxel && Column->WaterVoxel < BaseVoxel) {
         for (int Row = 0; Row < LOD_SECTION_SIZE; Row++) {
           S->Voxels[LodVoxelIndex(I, Row, K)] = LOD_VOXEL_AIR;
         }
@@ -659,10 +669,10 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
         unsigned Light = 0;
         if (Voxel > Column->TopVoxel) {
           int Bit = Voxel - Column->TopVoxel - 1;
-          if (Voxel <= SeaVoxel) {
-            Value = FluidVoxel(Info, Voxel == SeaVoxel);
+          if (Voxel <= Column->WaterVoxel) {
+            Value = FluidVoxel(Info, Voxel == Column->WaterVoxel);
             Shown = true;
-            Light = DepthLight(SEA_LEVEL - ((Voxel * Step) + (Step / 2)));
+            Light = DepthLight(Column->Water - ((Voxel * Step) + (Step / 2)));
           } else if (Bit < CANOPY_MASK_BITS &&
                      ((Info->CanopyMask >> (unsigned)Bit) & 1U) != 0U) {
             Value = Info->CanopyLeaf;

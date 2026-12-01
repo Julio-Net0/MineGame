@@ -168,7 +168,7 @@ CaveFluid SampleTerrainFluid(int X, int Y, int Z, uint64_t Seed) {
     Flooded =
         ProbeFlood(&Cell, X, Y, Z, Seed) > GetCaveParams()->FloodThreshold;
   }
-  return CaveFluidAt(Y, Surface, Flooded);
+  return CaveFluidAt(Y, Surface, GetColumnWaterLevel(X, Z, Seed), Flooded);
 }
 
 int GetTerrainTop(int X, int Z, uint64_t Seed) {

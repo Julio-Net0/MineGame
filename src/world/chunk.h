@@ -162,10 +162,10 @@ BlockID TerrainStoneBlockId(void);
 BlockID TerrainIceBlockId(void);
 
 // The biome palette block terrain generation gives a solid block Depth blocks
-// below the column's top (0 <= Depth < SubsurfaceDepth); Steep is the slope
-// test's answer there.
+// below the column's top (0 <= Depth < SubsurfaceDepth); WaterLevel is the
+// column's water level and Steep the slope test's answer there.
 BlockID TerrainPaletteBlock(const BiomeType *Biome, int Depth, int GlobalY,
-                            bool Steep);
+                            int WaterLevel, bool Steep);
 
 struct ColumnEntry;
 struct CornerRowRing;
@@ -174,7 +174,7 @@ typedef enum {
   CUBE_CLASS_AIR = 0,
   CUBE_CLASS_SOLID,
   CUBE_CLASS_MIXED,
-  // Sea water throughout: no block solid, all below sea level and above the
+  // Water throughout: no block solid, all below the water level and above the
   // shell of every column.
   CUBE_CLASS_WATER,
   CUBE_CLASS_COUNT

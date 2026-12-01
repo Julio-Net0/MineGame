@@ -10,15 +10,16 @@ enum {
   SPAWN_DROP_HEIGHT = 3
 };
 
-// A column qualifies when its terrain top is above sea level. The preliminary
-// surface is checked first: it is far cheaper, and a column whose 2D estimate
-// lies under the sea is skipped without probing the 3D field.
+// A column qualifies when its terrain top is above its water level. The
+// preliminary surface is checked first: it is far cheaper, and a column whose
+// 2D estimate lies under water is skipped without probing the 3D field.
 static bool ColumnQualifies(int X, int Z, uint64_t Seed, int *OutTop) {
-  if (GetPreliminarySurface(X, Z, Seed) <= SEA_LEVEL) {
+  int WaterLevel = GetColumnWaterLevel(X, Z, Seed);
+  if (GetPreliminarySurface(X, Z, Seed) <= WaterLevel) {
     return false;
   }
   int Top = GetTerrainTop(X, Z, Seed);
-  if (Top <= SEA_LEVEL) {
+  if (Top <= WaterLevel) {
     return false;
   }
   *OutTop = Top;
@@ -63,7 +64,8 @@ static SpawnPoint SearchSpawnColumn(uint64_t Seed) {
     Spawn.Surface = GetTerrainTop(0, 0, Seed);
   }
 
-  int Ground = (Spawn.Surface > SEA_LEVEL) ? Spawn.Surface : SEA_LEVEL;
+  int WaterLevel = GetColumnWaterLevel(Spawn.X, Spawn.Z, Seed);
+  int Ground = (Spawn.Surface > WaterLevel) ? Spawn.Surface : WaterLevel;
   Spawn.FeetPosition = (Vec3){(float)Spawn.X,
                               (float)(Ground + SPAWN_DROP_HEIGHT),
                               (float)Spawn.Z};

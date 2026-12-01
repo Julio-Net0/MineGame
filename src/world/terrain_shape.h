@@ -2,6 +2,7 @@
 #define WORLD_TERRAIN_SHAPE_H
 
 #include "core/noise.h"
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -45,6 +46,9 @@ typedef struct {
   float Variation;
   // How far below Base no cave may open (see cave_fields.h).
   float ShellDepth;
+  // Water surface in blocks: every open block at or below it holds water.
+  // Sea level everywhere for now; rivers and lakes will raise it.
+  float WaterLevel;
 } ColumnShape;
 
 // Installs the built-in fields and shape. Must run before the loaders.
@@ -80,6 +84,27 @@ int GetPreliminarySurface(int GlobalX, int GlobalZ, uint64_t Seed);
 // Variation, floored. No terrain air (as opposed to cave air) can lie below it,
 // so biome depth is measured from here.
 int GetPreliminaryFloor(int GlobalX, int GlobalZ, uint64_t Seed);
+
+// The water level field at a lattice column, the value EvaluateColumnShape
+// stores in WaterLevel. Separate from the shape so readers that need only the
+// water do not pay for the splines.
+float EvaluateWaterLevel(int LatticeX, int LatticeZ, uint64_t Seed);
+
+// The water level of a block column: the same rule as the column cache, from
+// the four lattice corners around it. Every 1:1, probe, spawn, feature and
+// far LOD reader of water goes through this or the cached copy.
+int GetColumnWaterLevel(int GlobalX, int GlobalZ, uint64_t Seed);
+
+// Water surfaces are flat: every block column of a lattice cell takes the
+// highest of the cell's four corner levels, floored. Interpolating instead
+// would slope the water and leave bank columns dry beside a raised river
+// corner; the maximum only steps at lattice cell edges.
+static inline int ColumnWaterLevelFromCorners(float V00, float V10, float V01,
+                                              float V11) {
+  float High = (V00 > V10) ? V00 : V10;
+  float Far = (V01 > V11) ? V01 : V11;
+  return (int)floorf((High > Far) ? High : Far);
+}
 
 // Lowest level 3D noise may open at a lattice column; one expression shared by
 // the pure floor and the column cache so both give the same float.

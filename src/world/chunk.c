@@ -28,8 +28,6 @@ enum {
   BLOCK_AIR = 0
 };
 
-// SEA_LEVEL is declared in chunk.h so the feature pass shares one threshold.
-
 // Base blocks no biome owns, resolved once from the registry by name. Written
 // only by InitTerrainGeneration, before the workers start, and read-only after.
 typedef struct {
@@ -97,14 +95,14 @@ BlockID TerrainFluidBlock(int Fluid) {
 // exactly the old height-based rule, and it also gives overhang tops, cliff
 // faces, and cave floors their palette layers.
 static BlockID DeterminePaletteBlock(const BiomeType *Biome, int Depth,
-                                     int GlobalY, int Surface, bool Flooded,
-                                     bool Steep) {
+                                     int GlobalY, int Surface, int WaterLevel,
+                                     bool Flooded, bool Steep) {
   const TerrainBaseBlocks *Base = GetTerrainBaseBlocks();
 
   if (Depth < 0) {
-    CaveFluid Fluid = CaveFluidAt(GlobalY, Surface, Flooded);
-    // Flooded cave water never freezes; only the sea surface does.
-    if (Fluid == CAVE_FLUID_WATER && !Flooded && GlobalY == SEA_LEVEL &&
+    CaveFluid Fluid = CaveFluidAt(GlobalY, Surface, WaterLevel, Flooded);
+    // Flooded cave water never freezes; only the water surface does.
+    if (Fluid == CAVE_FLUID_WATER && !Flooded && GlobalY == WaterLevel &&
         Biome->FrozenWater) {
       return Base->IceId;
     }
@@ -114,8 +112,8 @@ static BlockID DeterminePaletteBlock(const BiomeType *Biome, int Depth,
     return (BlockID)Biome->SteepBlockId;
   }
   if (Depth == 0) {
-    return (GlobalY <= SEA_LEVEL + 1) ? (BlockID)Biome->UnderwaterBlockId
-                                      : (BlockID)Biome->SurfaceBlockId;
+    return (GlobalY <= WaterLevel + 1) ? (BlockID)Biome->UnderwaterBlockId
+                                       : (BlockID)Biome->SurfaceBlockId;
   }
   return (BlockID)Biome->SubsurfaceBlockId;
 }
@@ -123,9 +121,10 @@ static BlockID DeterminePaletteBlock(const BiomeType *Biome, int Depth,
 BlockID TerrainIceBlockId(void) { return GetTerrainBaseBlocks()->IceId; }
 
 BlockID TerrainPaletteBlock(const BiomeType *Biome, int Depth, int GlobalY,
-                            bool Steep) {
+                            int WaterLevel, bool Steep) {
   bool SteepLayer = Steep && Biome->SteepBlockId >= 0;
-  return DeterminePaletteBlock(Biome, Depth, GlobalY, 0, false, SteepLayer);
+  return DeterminePaletteBlock(Biome, Depth, GlobalY, 0, WaterLevel, false,
+                               SteepLayer);
 }
 
 unsigned char GetChunkBiomeAtLocal(const Chunk *ChunkVal, int LocalX, int LocalY,
@@ -259,13 +258,13 @@ static int EvaluateCubeCorners(const Chunk *ChunkVal,
   return Reused;
 }
 
-// Whether a cube none of whose blocks is solid is sea water throughout. Wholly
-// below sea level, no block takes the frozen sea surface; at or above every
-// column's surface minus the shell (the comparison CaveFluidAt makes), every
-// block is sea water; and the flood rows end below that line, so no flood
-// barrier rock reaches the cube or its padding.
+// Whether a cube none of whose blocks is solid is water throughout. Wholly
+// below every column's water level, no block takes the frozen water surface;
+// at or above every column's surface minus the shell (the comparison
+// CaveFluidAt makes), every block is water; and the flood rows end below that
+// line, so no flood barrier rock reaches the cube or its padding.
 static bool CubeIsSubmerged(int BaseY, const ColumnEntry *Column) {
-  return BaseY + CHUNK_SIZE - 1 < SEA_LEVEL &&
+  return BaseY + CHUNK_SIZE - 1 < Column->MinWater &&
          (float)BaseY >=
              (float)Column->MaxSurface - GetCaveParams()->ShellBase;
 }
@@ -275,9 +274,9 @@ static bool CubeIsSubmerged(int BaseY, const ColumnEntry *Column) {
 static CubeClass ClassifyByBounds(int BaseY, const ColumnEntry *Column,
                                   int Ceiling) {
   int PaddedTop = BaseY + CHUNK_SIZE - 1 + DENSITY_TOP_PADDING;
-  float HighestSolid = (Column->BoundHigh > (float)SEA_LEVEL)
+  float HighestSolid = (Column->BoundHigh > (float)Column->MaxWater)
                            ? Column->BoundHigh
-                           : (float)SEA_LEVEL;
+                           : (float)Column->MaxWater;
   if ((float)BaseY > HighestSolid) {
     return CUBE_CLASS_AIR;
   }
@@ -316,7 +315,8 @@ static CubeClass ClassifyByCorners(int BaseY, const ColumnEntry *Column,
     }
   }
 
-  if (AllNonSolid && BaseY > SEA_LEVEL && BaseY > GetCaveParams()->LavaLevel) {
+  if (AllNonSolid && BaseY > Column->MaxWater &&
+      BaseY > GetCaveParams()->LavaLevel) {
     return CUBE_CLASS_AIR;
   }
   if (AllNonSolid && CubeIsSubmerged(BaseY, Column)) {
@@ -637,19 +637,19 @@ static bool ColumnIsOpenFluid(const ColumnSlice *Slice, int LocalZ) {
 
 // An open, unflooded overworld block column, filled by fluid range instead of
 // block by block: the blocks DeterminePaletteBlock gives it, CaveFluidAt's
-// fluid and the frozen sea surface (FrozenSea: the biome at the sea level row
-// freezes). Returns how many blocks are not air.
+// fluid and the frozen water surface (FrozenWater: the biome at the water
+// level row freezes). Returns how many blocks are not air.
 static int FillFluidColumn(Chunk *ChunkVal, int LocalX, int LocalZ, int BaseY,
-                           int Surface, bool FrozenSea) {
+                           int Surface, int WaterLevel, bool FrozenWater) {
   const TerrainBaseBlocks *Base = GetTerrainBaseBlocks();
-  CaveFluidRows Rows = CaveUnfloodedFluidRows(Surface);
+  CaveFluidRows Rows = CaveUnfloodedFluidRows(Surface, WaterLevel);
   int SolidCount = 0;
   for (int LocalY = 0; LocalY < CHUNK_SIZE; LocalY++) {
     int GlobalY = BaseY + LocalY;
     BlockID BlockId = BLOCK_AIR;
     if (GlobalY >= Rows.WaterLow && GlobalY <= Rows.WaterHigh) {
-      BlockId = (FrozenSea && GlobalY == SEA_LEVEL) ? Base->IceId
-                                                    : Base->WaterId;
+      BlockId = (FrozenWater && GlobalY == WaterLevel) ? Base->IceId
+                                                       : Base->WaterId;
     } else if (GlobalY <= Rows.LavaHigh) {
       BlockId = Base->LavaId;
     }
@@ -684,12 +684,6 @@ static int FillCubePerBlock(Chunk *ChunkVal, const ColumnEntry *Column,
   for (int IdxY = 0; IdxY < CHUNK_SIZE; IdxY++) {
     AllOverworld &= (Layers[IdxY] == STRATUM_GEN_OVERWORLD);
   }
-  // The row holding the sea surface, where frozen biomes put ice, or -1.
-  int SeaRow = SEA_LEVEL - BaseY;
-  if (SeaRow < 0 || SeaRow >= CHUNK_SIZE) {
-    SeaRow = -1;
-  }
-
   // One biome per BIOME_CELL_SIZE^3 cell, so it is resolved per cell rather
   // than per block.
   const BiomeType *Biomes[BIOME_CELLS_PER_CHUNK][BIOME_CELLS_PER_CHUNK]
@@ -717,16 +711,20 @@ static int FillCubePerBlock(Chunk *ChunkVal, const ColumnEntry *Column,
     }
 
     for (int IdxZ = 0; IdxZ < CHUNK_SIZE; IdxZ++) {
+      int WaterLevel = ColumnEntryWaterLevel(Column, IdxX, IdxZ);
       // Most open columns (sky over land, the sea above its floor) need no
       // per-block decision at all.
       if (FluidColumns && Corners != NULL && AllOverworld &&
           ColumnIsOpenFluid(&Slice, IdxZ)) {
-        bool FrozenSea =
-            SeaRow >= 0 && Biomes[IdxX / BIOME_CELL_SIZE]
-                                 [SeaRow / BIOME_CELL_SIZE]
-                                 [IdxZ / BIOME_CELL_SIZE]->FrozenWater;
+        // The row holding the water surface, where frozen biomes put ice.
+        int WaterRow = WaterLevel - BaseY;
+        bool FrozenWater =
+            WaterRow >= 0 && WaterRow < CHUNK_SIZE &&
+            Biomes[IdxX / BIOME_CELL_SIZE][WaterRow / BIOME_CELL_SIZE]
+                  [IdxZ / BIOME_CELL_SIZE]->FrozenWater;
         SolidCount += FillFluidColumn(ChunkVal, IdxX, IdxZ, BaseY,
-                                      Column->Surface[IdxX][IdxZ], FrozenSea);
+                                      Column->Surface[IdxX][IdxZ], WaterLevel,
+                                      FrozenWater);
         continue;
       }
       int GlobalX = (ChunkVal->ChunkX * CHUNK_SIZE) + IdxX;
@@ -766,6 +764,7 @@ static int FillCubePerBlock(Chunk *ChunkVal, const ColumnEntry *Column,
                        IsSteepAt(Corners, IdxX, IdxY, IdxZ);
           BlockId = DeterminePaletteBlock(Biome, Depth, GlobalY,
                                           Column->Surface[IdxX][IdxZ],
+                                          WaterLevel,
                                           Slice.Flooded[IdxY][IdxZ], Steep);
           break;
         }

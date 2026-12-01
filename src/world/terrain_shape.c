@@ -5,6 +5,7 @@
 #include "core/noise.h"
 #include "third_party/cJSON.h"
 #include "world/cave_fields.h"
+#include "world/chunk.h"
 #include "world/shape_modifiers.h"
 #include <math.h>
 #include <stdio.h>
@@ -503,6 +504,7 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
     Shape.Base += Jaggedness * ((Jag >= 0.0F) ? Jag : (Jag * DIP_SCALE));
   }
   Shape.ShellDepth = 0.0F;
+  Shape.WaterLevel = 0.0F;
   return Shape;
 }
 
@@ -510,7 +512,9 @@ ColumnShape EvaluateColumnShapeUnmodified(int LatticeX, int LatticeZ,
                                           uint64_t Seed) {
   ShapeCoords Coords;
   ColumnShape Shape = SplineShape(LatticeX, LatticeZ, Seed, &Coords);
-  Shape.ShellDepth = CaveShellDepth(LatticeX, LatticeZ, Shape.Base, Seed);
+  Shape.WaterLevel = EvaluateWaterLevel(LatticeX, LatticeZ, Seed);
+  Shape.ShellDepth = CaveShellDepth(LatticeX, LatticeZ, Shape.Base,
+                                    Shape.WaterLevel, Seed);
   return Shape;
 }
 
@@ -559,8 +563,17 @@ static ColumnShape EvaluateColumnShapeFresh(int LatticeX, int LatticeZ,
   ColumnShape Shape = SplineShape(LatticeX, LatticeZ, Seed, &Coords);
   // Landforms last, so the cave shell follows the modified surface.
   ApplyShapeModifiers(LatticeX, LatticeZ, &Shape.Base, &Shape.Variation, Seed);
-  Shape.ShellDepth = CaveShellDepth(LatticeX, LatticeZ, Shape.Base, Seed);
+  Shape.WaterLevel = EvaluateWaterLevel(LatticeX, LatticeZ, Seed);
+  Shape.ShellDepth = CaveShellDepth(LatticeX, LatticeZ, Shape.Base,
+                                    Shape.WaterLevel, Seed);
   return Shape;
+}
+
+float EvaluateWaterLevel(int LatticeX, int LatticeZ, uint64_t Seed) {
+  (void)LatticeX;
+  (void)LatticeZ;
+  (void)Seed;
+  return (float)SEA_LEVEL;
 }
 
 float GetCeilingTaper(void) { return GetShapeState()->Data.CeilingTaper; }
@@ -659,6 +672,17 @@ int GetPreliminarySurface(int GlobalX, int GlobalZ, uint64_t Seed) {
                                   Z0 + SHAPE_LATTICE_STEP, Seed)
                   .Base;
   return (int)floorf(ShapeBilinear(B00, B10, B01, B11, Fx, Fz));
+}
+
+int GetColumnWaterLevel(int GlobalX, int GlobalZ, uint64_t Seed) {
+  int X0 = FloorToLattice(GlobalX);
+  int Z0 = FloorToLattice(GlobalZ);
+  int X1 = X0 + SHAPE_LATTICE_STEP;
+  int Z1 = Z0 + SHAPE_LATTICE_STEP;
+  return ColumnWaterLevelFromCorners(EvaluateWaterLevel(X0, Z0, Seed),
+                                     EvaluateWaterLevel(X1, Z0, Seed),
+                                     EvaluateWaterLevel(X0, Z1, Seed),
+                                     EvaluateWaterLevel(X1, Z1, Seed));
 }
 
 int GetPreliminaryFloor(int GlobalX, int GlobalZ, uint64_t Seed) {

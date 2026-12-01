@@ -83,9 +83,10 @@ int FeatureTerrainTop(int WorldX, int WorldZ, uint64_t Seed);
 // PlaceChunkFeatures it is deterministic in (worldX, worldZ, seed), writes only
 // this chunk's block data over air, and must run on the generate-only path. A
 // flora block is placed one voxel above the surface when the biome declares a
-// flora set, the surface is above sea level and is the biome's own surface
-// block, and both the surface and the voxel above it lie inside this chunk.
-// Column is the cache entry for this chunk's column; the surface comes from it.
+// flora set, the surface is above its column's water level and is the biome's
+// own surface block, and both the surface and the voxel above it lie inside
+// this chunk. Column is the cache entry for this chunk's column; the water
+// levels come from it.
 void PlaceChunkFlora(Chunk *ChunkVal, const struct ColumnEntry *Column);
 
 // Finds the nearest placed structure whose prefab name matches PrefabName

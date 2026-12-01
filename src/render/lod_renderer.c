@@ -114,7 +114,8 @@ typedef enum { WALK_NONE = 0, WALK_SELECTED, WALK_REFINED } WalkKind;
 // shows as a step along it, worse the lower the quality.
 #define HAND_OFF_REFINE 2.0F
 // Lowest terrain the hand-off band is measured for: ocean floors. Deeper
-// ground is hidden under the 1:1 area or seen only through caves.
+// ground is hidden under the 1:1 area or seen only through caves. Assumes
+// shallow seas; worldgen v2 step B1 derives it from the deep ocean floor.
 #define HAND_OFF_TERRAIN_FLOOR ((float)SEA_LEVEL - 64.0F)
 #define CACHE_HASH_X 0x9E3779B97F4A7C15ULL
 #define CACHE_HASH_Y 0xC2B2AE3D27D4EB4FULL

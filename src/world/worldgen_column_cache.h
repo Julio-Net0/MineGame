@@ -3,6 +3,7 @@
 
 #include "world/chunk.h"
 #include "world/chunk_worker.h"
+#include "world/terrain_shape.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -29,7 +30,8 @@ enum {
   // Slots 0..ThreadCount-1 belong to the workers; any other slot, this one
   // included, to the main thread (preview statement, self-tests).
   COLUMN_CACHE_MAIN_SLOT = CHUNK_WORKER_MAX_THREADS,
-  COLUMN_SHAPE_CORNERS = (CHUNK_SIZE / 4) + 1,
+  COLUMN_SHAPE_CORNERS = (CHUNK_SIZE / SHAPE_LATTICE_STEP) + 1,
+  COLUMN_WATER_CELLS = COLUMN_SHAPE_CORNERS - 1,
   // Columns the shared table covers beyond the render distance on each side:
   // the load ring past it and the structure pass's neighbour reach.
   COLUMN_TABLE_MARGIN = 3,
@@ -53,6 +55,11 @@ typedef struct ColumnEntry {
   // below BoundLow.
   float BoundHigh;
   float BoundLow;
+  // Water level of each lattice cell, shared by every block column in it
+  // (ColumnWaterLevelFromCorners), and the range over the cells.
+  int16_t CellWater[COLUMN_WATER_CELLS][COLUMN_WATER_CELLS];
+  int16_t MinWater;
+  int16_t MaxWater;
   int16_t Surface[CHUNK_SIZE][CHUNK_SIZE];
   // Climate of each biome cell column (Depth 0), and the biome it resolves to
   // anywhere in the surface depth band.
@@ -64,6 +71,14 @@ typedef struct ColumnEntry {
   int16_t MinSurface;
   int16_t MaxSurface;
 } ColumnEntry;
+
+// The water level of block column (LocalX, LocalZ), equal to
+// GetColumnWaterLevel there.
+static inline int ColumnEntryWaterLevel(const ColumnEntry *Entry, int LocalX,
+                                        int LocalZ) {
+  return Entry->CellWater[LocalX / SHAPE_LATTICE_STEP]
+                         [LocalZ / SHAPE_LATTICE_STEP];
+}
 
 typedef struct ColumnCache {
   ColumnEntry Entries[COLUMN_CACHE_ENTRIES];
@@ -153,10 +168,10 @@ void CornerRowRingStore(
 void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
                      uint64_t Seed);
 
-// The column's BoundHigh and BoundLow alone, bit-identical to what
+// The column's BoundHigh, BoundLow and MaxWater alone, bit-identical to what
 // ColumnEntryFill stores, without the surface and climate work.
 void ColumnDensityBounds(int ColumnX, int ColumnZ, uint64_t Seed,
-                         float *OutHigh, float *OutLow);
+                         float *OutHigh, float *OutLow, int *OutWaterHigh);
 
 // Totals across every slot. A miss is a column fill, in the shared table or a
 // private cache.

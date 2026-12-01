@@ -147,18 +147,22 @@ static bool ShapeCornersEqual(const ColumnEntry *Left,
     }
   }
   return Left->BoundHigh == Right->BoundHigh &&
-         Left->BoundLow == Right->BoundLow;
+         Left->BoundLow == Right->BoundLow &&
+         memcmp(Left->CellWater, Right->CellWater, sizeof(Left->CellWater)) ==
+             0 &&
+         Left->MinWater == Right->MinWater && Left->MaxWater == Right->MaxWater;
 }
 
-// Every cached block-column surface must equal the pure function, which blends
-// the same corners through its own lookups.
+// Every cached block-column surface and water level must equal the pure
+// function, which reads the same corners through its own lookups.
 static bool SurfacesMatchPure(const ColumnEntry *Entry, uint64_t Seed) {
   for (int LocalX = 0; LocalX < CHUNK_SIZE; LocalX++) {
     for (int LocalZ = 0; LocalZ < CHUNK_SIZE; LocalZ++) {
-      int Pure = GetPreliminarySurface((Entry->ColumnX * CHUNK_SIZE) + LocalX,
-                                       (Entry->ColumnZ * CHUNK_SIZE) + LocalZ,
-                                       Seed);
-      if (Entry->Surface[LocalX][LocalZ] != Pure) {
+      int X = (Entry->ColumnX * CHUNK_SIZE) + LocalX;
+      int Z = (Entry->ColumnZ * CHUNK_SIZE) + LocalZ;
+      if (Entry->Surface[LocalX][LocalZ] != GetPreliminarySurface(X, Z, Seed) ||
+          ColumnEntryWaterLevel(Entry, LocalX, LocalZ) !=
+              GetColumnWaterLevel(X, Z, Seed)) {
         return false;
       }
     }
@@ -447,8 +451,10 @@ static bool CheckColumn(SelfTestScratch *Scratch, int ColumnX, int ColumnZ,
   }
   float High = 0.0F;
   float Low = 0.0F;
-  ColumnDensityBounds(ColumnX, ColumnZ, Seed, &High, &Low);
-  if (High != Scratch->Fresh->BoundHigh || Low != Scratch->Fresh->BoundLow) {
+  int WaterHigh = 0;
+  ColumnDensityBounds(ColumnX, ColumnZ, Seed, &High, &Low, &WaterHigh);
+  if (High != Scratch->Fresh->BoundHigh || Low != Scratch->Fresh->BoundLow ||
+      WaterHigh != Scratch->Fresh->MaxWater) {
     LogError("WORLDGEN_TEST: FAIL column (%d, %d) density bounds differ from "
              "the cache entry's",
              ColumnX, ColumnZ);
@@ -980,19 +986,18 @@ static bool CheckCornerPlaneReuse(SelfTestScratch *Scratch, uint64_t Seed) {
   return Passed;
 }
 
-// The fluid ranges a column's open blocks are filled from must give exactly
-// what CaveFluidAt gives each block: swept over surfaces from below the lava
-// level to above the sea, around each one's shell, the sea and the lava level.
-static bool CheckFluidRows(void) {
+// The fluid ranges of one water level against CaveFluidAt: swept over surfaces
+// from below the lava level to above the sea, around each one's shell, the
+// water level and the lava level.
+static bool CheckFluidRowsAt(int WaterLevel, int *Checked) {
   enum { SURFACE_LO = -600, SURFACE_HI = 700, SPAN = 24 };
-  int Checked = 0;
   int LavaLevel = GetCaveParams()->LavaLevel;
   for (int Surface = SURFACE_LO; Surface <= SURFACE_HI; Surface++) {
-    CaveFluidRows Rows = CaveUnfloodedFluidRows(Surface);
-    const int CENTERS[3] = {Rows.WaterLow, SEA_LEVEL, LavaLevel};
+    CaveFluidRows Rows = CaveUnfloodedFluidRows(Surface, WaterLevel);
+    const int CENTERS[3] = {Rows.WaterLow, WaterLevel, LavaLevel};
     for (int Center = 0; Center < 3; Center++) {
       for (int Y = CENTERS[Center] - SPAN; Y <= CENTERS[Center] + SPAN; Y++) {
-        CaveFluid Expected = CaveFluidAt(Y, Surface, false);
+        CaveFluid Expected = CaveFluidAt(Y, Surface, WaterLevel, false);
         CaveFluid Ranged = CAVE_FLUID_AIR;
         if (Y >= Rows.WaterLow && Y <= Rows.WaterHigh) {
           Ranged = CAVE_FLUID_WATER;
@@ -1000,17 +1005,275 @@ static bool CheckFluidRows(void) {
           Ranged = CAVE_FLUID_LAVA;
         }
         if (Ranged != Expected) {
-          LogError("WORLDGEN_TEST: FAIL fluid rows of surface %d give %d at "
-                   "Y %d, CaveFluidAt gives %d",
-                   Surface, (int)Ranged, Y, (int)Expected);
+          LogError("WORLDGEN_TEST: FAIL fluid rows of surface %d, water level "
+                   "%d give %d at Y %d, CaveFluidAt gives %d",
+                   Surface, WaterLevel, (int)Ranged, Y, (int)Expected);
           return false;
         }
-        Checked++;
+        (*Checked)++;
       }
+    }
+  }
+  return true;
+}
+
+// The fluid ranges a column's open blocks are filled from must give exactly
+// what CaveFluidAt gives each block, for water levels at, above and below the
+// sea.
+static bool CheckFluidRows(void) {
+  const int WATER_LEVELS[] = {SEA_LEVEL, SEA_LEVEL + 83, SEA_LEVEL - 41};
+  int Checked = 0;
+  for (size_t Idx = 0; Idx < sizeof(WATER_LEVELS) / sizeof(WATER_LEVELS[0]);
+       Idx++) {
+    if (!CheckFluidRowsAt(WATER_LEVELS[Idx], &Checked)) {
+      return false;
     }
   }
   LogInfo("WORLDGEN_TEST: ok fluid rows agree with CaveFluidAt at %d positions",
           Checked);
+  return true;
+}
+
+// --- water containment ------------------------------------------------------
+//
+// No water cell may touch a non-solid, non-water cell on its own row: water
+// with a level above the sea (rivers, lakes) relies on it, since the world has
+// no fluid flow to hide a leak. Regions of columns are generated through the
+// worker path, from below their shallowest water band to their highest water
+// level, and every horizontal neighbour pair inside a region is checked. The
+// regions are the deep sea column's and coasts found on a grid, where the
+// water band meets cliffs, overhangs and caves.
+
+enum {
+  CONTAIN_REGION_SIDE = 4,
+  CONTAIN_REGION_BLOCKS = CONTAIN_REGION_SIDE * CHUNK_SIZE,
+  CONTAIN_MAX_CUBES_Y = 24,
+  CONTAIN_REGION_COUNT = 12,
+  CONTAIN_LOGGED_LEAKS = 6,
+  // Coast search grid, in columns, and how far a column's surface must reach
+  // below and above its water level to count as coast.
+  CONTAIN_SEARCH_STEP = 24,
+  CONTAIN_SEARCH_REACH = 960,
+  CONTAIN_COAST_MARGIN = 6
+};
+
+typedef struct {
+  BlockID *Blocks;
+  int CubeCount;
+  int LowChunkY;
+  int WaterCells;
+  int Leaks;
+  int UnderShellLeaks;
+} ContainRegion;
+
+static size_t ContainIndex(int X, int Y, int Z) {
+  return ((((size_t)Y * CONTAIN_REGION_BLOCKS) + (size_t)X) *
+          CONTAIN_REGION_BLOCKS) +
+         (size_t)Z;
+}
+
+// Lower corner columns of the regions: the deep sea column's, then coast
+// columns in grid search order. Returns how many were found.
+static int FindContainRegions(uint64_t Seed,
+                              int Origins[CONTAIN_REGION_COUNT][2]) {
+  // Static: a column entry is too large to want on the stack.
+  static ColumnEntry Entry;
+  Origins[0][0] = SeaColumnX - (CONTAIN_REGION_SIDE / 2);
+  Origins[0][1] = SeaColumnZ - (CONTAIN_REGION_SIDE / 2);
+  int Found = 1;
+  for (int Ring = 0; Ring <= CONTAIN_SEARCH_REACH && Found < CONTAIN_REGION_COUNT;
+       Ring += CONTAIN_SEARCH_STEP) {
+    for (int Dx = -Ring; Dx <= Ring && Found < CONTAIN_REGION_COUNT;
+         Dx += CONTAIN_SEARCH_STEP) {
+      for (int Dz = -Ring; Dz <= Ring && Found < CONTAIN_REGION_COUNT;
+           Dz += CONTAIN_SEARCH_STEP) {
+        if (abs(Dx) != Ring && abs(Dz) != Ring) {
+          continue;
+        }
+        ColumnEntryFill(&Entry, Dx, Dz, Seed);
+        if (Entry.MinSurface <= Entry.MinWater - CONTAIN_COAST_MARGIN &&
+            Entry.MaxSurface >= Entry.MaxWater + CONTAIN_COAST_MARGIN) {
+          Origins[Found][0] = Dx - (CONTAIN_REGION_SIDE / 2);
+          Origins[Found][1] = Dz - (CONTAIN_REGION_SIDE / 2);
+          Found++;
+        }
+      }
+    }
+  }
+  return Found;
+}
+
+// The cubes from below the lowest water band (surface minus shell) of the
+// region's columns to the cube holding their highest water level, generated
+// into Region->Blocks. False when out of memory.
+static bool GenerateContainRegion(SelfTestScratch *Scratch, int BaseColumnX,
+                                  int BaseColumnZ, uint64_t Seed,
+                                  ContainRegion *Region) {
+  ColumnCache *Cache = GetColumnCache(COLUMN_CACHE_MAIN_SLOT);
+  int LowY = 0;
+  int HighY = 0;
+  for (int Cx = 0; Cx < CONTAIN_REGION_SIDE; Cx++) {
+    for (int Cz = 0; Cz < CONTAIN_REGION_SIDE; Cz++) {
+      const ColumnEntry *Entry =
+          ColumnCacheLookup(Cache, BaseColumnX + Cx, BaseColumnZ + Cz, Seed);
+      int Low = (int)floorf((float)Entry->MinSurface -
+                            GetCaveParams()->ShellBase) -
+                1;
+      bool First = Cx == 0 && Cz == 0;
+      LowY = (First || Low < LowY) ? Low : LowY;
+      HighY = (First || Entry->MaxWater > HighY) ? Entry->MaxWater : HighY;
+    }
+  }
+  int HighChunkY = FloorDivChunk(HighY);
+  int LowChunkY = FloorDivChunk(LowY);
+  if (LowChunkY < HighChunkY - CONTAIN_MAX_CUBES_Y + 1) {
+    LowChunkY = HighChunkY - CONTAIN_MAX_CUBES_Y + 1;
+  }
+  Region->LowChunkY = LowChunkY;
+  Region->CubeCount = (LowChunkY <= HighChunkY) ? HighChunkY - LowChunkY + 1 : 0;
+  if (Region->CubeCount == 0) {
+    return true;
+  }
+  Region->Blocks = (BlockID *)malloc(
+      sizeof(BlockID) * ContainIndex(0, Region->CubeCount * CHUNK_SIZE, 0));
+  if (Region->Blocks == (BlockID *)0) {
+    return false;
+  }
+  for (int CubeY = 0; CubeY < Region->CubeCount; CubeY++) {
+    for (int Cx = 0; Cx < CONTAIN_REGION_SIDE; Cx++) {
+      for (int Cz = 0; Cz < CONTAIN_REGION_SIDE; Cz++) {
+        const ColumnEntry *Entry =
+            ColumnCacheLookup(Cache, BaseColumnX + Cx, BaseColumnZ + Cz, Seed);
+        Chunk *Cube = Scratch->Reference;
+        (void)GenerateCube(Cube, BaseColumnX + Cx, LowChunkY + CubeY,
+                           BaseColumnZ + Cz, Entry, true, (float *)0);
+        for (int Lx = 0; Lx < CHUNK_SIZE; Lx++) {
+          for (int Ly = 0; Ly < CHUNK_SIZE; Ly++) {
+            for (int Lz = 0; Lz < CHUNK_SIZE; Lz++) {
+              Region->Blocks[ContainIndex((Cx * CHUNK_SIZE) + Lx,
+                                          (CubeY * CHUNK_SIZE) + Ly,
+                                          (Cz * CHUNK_SIZE) + Lz)] =
+                  ChunkGetLocal(Cube, Lx, Ly, Lz);
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Whether Block may stand beside water: water itself or anything solid.
+static bool BlockBoundsWater(BlockID Block, BlockID Water) {
+  if (Block == Water) {
+    return true;
+  }
+  if (Block == 0) {
+    return false;
+  }
+  const BlockType *Def = GetBlockDef((int)Block);
+  return Def != (const BlockType *)0 && Def->IsSolid;
+}
+
+// Counts the region's leaks, logging the first few with what lies under the
+// dry neighbour: below its surface minus the shell, only cave or overhang air
+// can be dry beside the sea's water band.
+static void CountContainLeaks(int BaseColumnX, int BaseColumnZ, uint64_t Seed,
+                              ContainRegion *Region, int *Logged) {
+  BlockID Water = TerrainFluidBlock(CAVE_FLUID_WATER);
+  const int STEP_X[2] = {1, 0};
+  const int STEP_Z[2] = {0, 1};
+  int Height = Region->CubeCount * CHUNK_SIZE;
+  for (int Y = 0; Y < Height; Y++) {
+    for (int X = 0; X < CONTAIN_REGION_BLOCKS; X++) {
+      for (int Z = 0; Z < CONTAIN_REGION_BLOCKS; Z++) {
+        BlockID Here = Region->Blocks[ContainIndex(X, Y, Z)];
+        Region->WaterCells += (Here == Water) ? 1 : 0;
+        for (int Side = 0; Side < 2; Side++) {
+          int NearX = X + STEP_X[Side];
+          int NearZ = Z + STEP_Z[Side];
+          if (NearX >= CONTAIN_REGION_BLOCKS || NearZ >= CONTAIN_REGION_BLOCKS) {
+            continue;
+          }
+          BlockID Near = Region->Blocks[ContainIndex(NearX, Y, NearZ)];
+          if ((Here == Water) == (Near == Water)) {
+            continue;
+          }
+          BlockID Other = (Here == Water) ? Near : Here;
+          if (BlockBoundsWater(Other, Water)) {
+            continue;
+          }
+          int DryX = (BaseColumnX * CHUNK_SIZE) + ((Here == Water) ? NearX : X);
+          int DryZ = (BaseColumnZ * CHUNK_SIZE) + ((Here == Water) ? NearZ : Z);
+          int GlobalY = (Region->LowChunkY * CHUNK_SIZE) + Y;
+          int DrySurface = GetPreliminarySurface(DryX, DryZ, Seed);
+          bool UnderShell =
+              (float)GlobalY < (float)DrySurface - GetCaveParams()->ShellBase;
+          Region->Leaks++;
+          Region->UnderShellLeaks += UnderShell ? 1 : 0;
+          if (*Logged < CONTAIN_LOGGED_LEAKS) {
+            (*Logged)++;
+            int DryWater = GetColumnWaterLevel(DryX, DryZ, Seed);
+            const char *Cause = "inside its water band";
+            if (GlobalY > DryWater) {
+              Cause = "above its water level (no bank)";
+            } else if (UnderShell) {
+              Cause = "under the shell (cave or overhang air)";
+            }
+            LogInfo("WORLDGEN_TEST: water leak: block %d at (%d, %d, %d) beside "
+                    "water; its surface %d, water level %d, %s",
+                    (int)Other, DryX, GlobalY, DryZ, DrySurface, DryWater,
+                    Cause);
+          }
+        }
+      }
+    }
+  }
+}
+
+static bool CheckWaterContainment(SelfTestScratch *Scratch, uint64_t Seed) {
+  int Origins[CONTAIN_REGION_COUNT][2];
+  int RegionCount = FindContainRegions(Seed, Origins);
+  int TotalWater = 0;
+  int TotalLeaks = 0;
+  int TotalUnderShell = 0;
+  int Logged = 0;
+  for (int Index = 0; Index < RegionCount; Index++) {
+    int BaseX = Origins[Index][0];
+    int BaseZ = Origins[Index][1];
+    ContainRegion Region = {.Blocks = (BlockID *)0};
+    if (!GenerateContainRegion(Scratch, BaseX, BaseZ, Seed, &Region)) {
+      LogError("WORLDGEN_TEST: FAIL out of memory for water containment");
+      return false;
+    }
+    if (Region.Blocks != (BlockID *)0) {
+      CountContainLeaks(BaseX, BaseZ, Seed, &Region, &Logged);
+      free(Region.Blocks);
+    }
+    LogInfo("WORLDGEN_TEST: water containment region %d at column (%d, %d), "
+            "cubes Y %d..%d: %d water cells, %d leaks (%d under the shell)",
+            Index, BaseX, BaseZ, Region.LowChunkY,
+            Region.LowChunkY + Region.CubeCount - 1, Region.WaterCells,
+            Region.Leaks, Region.UnderShellLeaks);
+    TotalWater += Region.WaterCells;
+    TotalLeaks += Region.Leaks;
+    TotalUnderShell += Region.UnderShellLeaks;
+  }
+  if (RegionCount < CONTAIN_REGION_COUNT || TotalWater == 0) {
+    LogError("WORLDGEN_TEST: FAIL only %d of %d containment regions found, "
+             "holding %d water cells",
+             RegionCount, CONTAIN_REGION_COUNT, TotalWater);
+    return false;
+  }
+  if (TotalLeaks > 0) {
+    LogError("WORLDGEN_TEST: FAIL %d water cells beside non-solid, non-water "
+             "blocks (%d under the shell)",
+             TotalLeaks, TotalUnderShell);
+    return false;
+  }
+  LogInfo("WORLDGEN_TEST: ok water containment: %d water cells in %d regions, "
+          "none beside a non-solid, non-water block",
+          TotalWater, RegionCount);
   return true;
 }
 
@@ -1049,7 +1312,8 @@ static bool RunChecks(SelfTestScratch *Scratch) {
   if (!CheckStructureRegion(Scratch, Seed) ||
       !CheckFloodRegion(Scratch, Seed) || !CheckFillerRegion(Scratch, Seed) ||
       !CheckModifierRegions(Scratch, Seed) ||
-      !CheckCornerPlaneReuse(Scratch, Seed)) {
+      !CheckCornerPlaneReuse(Scratch, Seed) ||
+      !CheckWaterContainment(Scratch, Seed)) {
     return false;
   }
 

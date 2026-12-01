@@ -105,20 +105,48 @@ static void AccumulateShapeBounds(const ColumnShape *Shape, bool First,
   *Low = (First || Shape->Base - Reach < *Low) ? Shape->Base - Reach : *Low;
 }
 
+// Water level of every lattice cell from its corners' levels, and the lowest
+// and highest of them. Shared by both producers of the cached water range.
+static void ResolveWaterCells(
+    const float Corners[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS],
+    int16_t Cells[COLUMN_WATER_CELLS][COLUMN_WATER_CELLS], int *OutMin,
+    int *OutMax) {
+  int Min = 0;
+  int Max = 0;
+  for (int CellX = 0; CellX < COLUMN_WATER_CELLS; CellX++) {
+    for (int CellZ = 0; CellZ < COLUMN_WATER_CELLS; CellZ++) {
+      int Level = ColumnWaterLevelFromCorners(
+          Corners[CellX][CellZ], Corners[CellX + 1][CellZ],
+          Corners[CellX][CellZ + 1], Corners[CellX + 1][CellZ + 1]);
+      Cells[CellX][CellZ] = (int16_t)Level;
+      bool First = CellX == 0 && CellZ == 0;
+      Min = (First || Level < Min) ? Level : Min;
+      Max = (First || Level > Max) ? Level : Max;
+    }
+  }
+  *OutMin = Min;
+  *OutMax = Max;
+}
+
 void ColumnDensityBounds(int ColumnX, int ColumnZ, uint64_t Seed,
-                         float *OutHigh, float *OutLow) {
+                         float *OutHigh, float *OutLow, int *OutWaterHigh) {
   int OriginX = ColumnX * CHUNK_SIZE;
   int OriginZ = ColumnZ * CHUNK_SIZE;
   float High = 0.0F;
   float Low = 0.0F;
+  float Water[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
   for (int CornerX = 0; CornerX < COLUMN_SHAPE_CORNERS; CornerX++) {
     for (int CornerZ = 0; CornerZ < COLUMN_SHAPE_CORNERS; CornerZ++) {
       ColumnShape Shape =
           EvaluateColumnShape(OriginX + (CornerX * SHAPE_LATTICE_STEP),
                               OriginZ + (CornerZ * SHAPE_LATTICE_STEP), Seed);
       AccumulateShapeBounds(&Shape, CornerX == 0 && CornerZ == 0, &High, &Low);
+      Water[CornerX][CornerZ] = Shape.WaterLevel;
     }
   }
+  int16_t Cells[COLUMN_WATER_CELLS][COLUMN_WATER_CELLS];
+  int WaterLow = 0;
+  ResolveWaterCells(Water, Cells, &WaterLow, OutWaterHigh);
   *OutHigh = High;
   *OutLow = Low;
 }
@@ -135,6 +163,7 @@ void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
 
   float BoundHigh = 0.0F;
   float BoundLow = 0.0F;
+  float Water[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
   for (int CornerX = 0; CornerX < COLUMN_SHAPE_CORNERS; CornerX++) {
     for (int CornerZ = 0; CornerZ < COLUMN_SHAPE_CORNERS; CornerZ++) {
       ColumnShape Shape =
@@ -143,12 +172,18 @@ void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
       Entry->CornerBase[CornerX][CornerZ] = Shape.Base;
       Entry->CornerVariation[CornerX][CornerZ] = Shape.Variation;
       Entry->CornerShell[CornerX][CornerZ] = Shape.ShellDepth;
+      Water[CornerX][CornerZ] = Shape.WaterLevel;
       AccumulateShapeBounds(&Shape, CornerX == 0 && CornerZ == 0, &BoundHigh,
                             &BoundLow);
     }
   }
   Entry->BoundHigh = BoundHigh;
   Entry->BoundLow = BoundLow;
+  int MinWater = 0;
+  int MaxWater = 0;
+  ResolveWaterCells(Water, Entry->CellWater, &MinWater, &MaxWater);
+  Entry->MinWater = (int16_t)MinWater;
+  Entry->MaxWater = (int16_t)MaxWater;
 
   // The same bilinear blend GetPreliminarySurface computes, from the same
   // corners, so the cached surface is bit-identical to the pure one.

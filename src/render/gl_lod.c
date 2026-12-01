@@ -336,6 +336,8 @@ static LodProgram LoadLodProgram(const char *FragmentPath, const LodFog *Fog,
   glUniform1f(glGetUniformLocation(Result.Program, "uHandOffRadius"),
               (float)LOD_HAND_OFF_RADIUS);
   glUniform1i(glGetUniformLocation(Result.Program, "uDrawSkirts"), DrawSkirts ? 1 : 0);
+  // lod.vert snaps water tops onto this one level. Water above the sea
+  // (worldgen v2 step B3 rivers and lakes) needs the column's own level.
   glUniform1i(glGetUniformLocation(Result.Program, "uSeaLevel"), SEA_LEVEL);
   glUseProgram(0);
   return Result;

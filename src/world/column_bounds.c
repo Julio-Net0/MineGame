@@ -50,11 +50,13 @@ static ColumnBoundsEntry *Resolve(ColumnBoundsTable *Table, int ColumnX,
   }
   float High = 0.0F;
   float Low = 0.0F;
-  ColumnDensityBounds(ColumnX, ColumnZ, Table->Seed, &High, &Low);
+  int WaterHigh = 0;
+  ColumnDensityBounds(ColumnX, ColumnZ, Table->Seed, &High, &Low, &WaterHigh);
   *Entry = (ColumnBoundsEntry){.ColumnX = ColumnX,
                                .ColumnZ = ColumnZ,
                                .HighBlock = (int16_t)floorf(High),
                                .LowBlock = (int16_t)floorf(Low),
+                               .WaterHigh = (int16_t)WaterHigh,
                                .LayerKey = 0U,
                                .Valid = true};
   Table->Computed++;
@@ -175,10 +177,10 @@ int ColumnBoundsPrefetch(ColumnBoundsTable *Table, int Budget) {
 // Mirrors the structure pass's skip test (CubeOutOfReach): a structure anchors
 // on a terrain top, which never lies above its column's BoundHigh, and is
 // stamped up to ReachAbove blocks over the cell above it. Terrain itself is
-// classified air only above max(BoundHigh, sea level). Flora sits one block
+// classified air only above max(BoundHigh, highest water level). Flora sits one block
 // over the surface, inside the structure term.
 static void ResolveLayers(ColumnBoundsTable *Table, ColumnBoundsEntry *Own) {
-  int Top = (Own->HighBlock > SEA_LEVEL) ? Own->HighBlock : SEA_LEVEL;
+  int Top = (Own->HighBlock > Own->WaterHigh) ? Own->HighBlock : Own->WaterHigh;
   int LowBlock = Own->LowBlock;
   int ColumnX = Own->ColumnX;
   int ColumnZ = Own->ColumnZ;

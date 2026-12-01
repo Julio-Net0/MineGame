@@ -168,6 +168,20 @@ static int CachedSurface(ColumnCache *Cache, int WorldX, int WorldZ,
   return Surface;
 }
 
+// GetColumnWaterLevel at (WorldX, WorldZ), read from the column's cache entry.
+static int CachedWaterLevel(ColumnCache *Cache, int WorldX, int WorldZ,
+                            uint64_t Seed) {
+  int ColumnX = FloorDiv(WorldX, CHUNK_SIZE);
+  int ColumnZ = FloorDiv(WorldZ, CHUNK_SIZE);
+  ColumnHandle Handle;
+  const ColumnEntry *Entry =
+      ColumnCacheAcquire(Cache, ColumnX, ColumnZ, Seed, &Handle);
+  int Level = ColumnEntryWaterLevel(Entry, WorldX - (ColumnX * CHUNK_SIZE),
+                                    WorldZ - (ColumnZ * CHUNK_SIZE));
+  ColumnCacheRelease(&Handle);
+  return Level;
+}
+
 // The biome SampleBiomeAt gives at (WorldX, Y, WorldZ), read from the column's
 // cache entry: the cell column's cached surface biome when the cell lies in the
 // surface depth band, otherwise a resolution of its cached climate. Either way
@@ -313,7 +327,10 @@ static bool ResolveCandidateFresh(int CellX, int CellZ, uint64_t Seed,
   // above it, wherever the 3D field put the ground.
   int SolidBelow = 0;
   Out->Surface = CachedTerrainTop(WorldX, WorldZ, Seed, &SolidBelow);
-  if (Out->Surface <= SEA_LEVEL || SolidBelow < GROUND_THICKNESS - 1) {
+  int WaterLevel = (Cache != NULL)
+                       ? CachedWaterLevel(Cache, WorldX, WorldZ, Seed)
+                       : GetColumnWaterLevel(WorldX, WorldZ, Seed);
+  if (Out->Surface <= WaterLevel || SolidBelow < GROUND_THICKNESS - 1) {
     return false;
   }
 
@@ -580,7 +597,8 @@ bool FindStructureByName(const char *PrefabName, int StartX, int StartZ,
               int SolidBelow = 0;
               int Surface =
                   CachedTerrainTop(CandX, CandZ, Seed, &SolidBelow);
-              if (Surface > SEA_LEVEL && SolidBelow >= GROUND_THICKNESS - 1) {
+              if (Surface > GetColumnWaterLevel(CandX, CandZ, Seed) &&
+                  SolidBelow >= GROUND_THICKNESS - 1) {
                 float Dx = (float)(CandX - StartX);
                 float Dz = (float)(CandZ - StartZ);
                 float Dist = sqrtf((Dx * Dx) + (Dz * Dz));
@@ -638,7 +656,7 @@ bool FindStructureByName(const char *PrefabName, int StartX, int StartZ,
                 int SolidBelow = 0;
                 int Surface =
                     CachedTerrainTop(CandX, CandZ, Seed, &SolidBelow);
-                if (Surface > SEA_LEVEL &&
+                if (Surface > GetColumnWaterLevel(CandX, CandZ, Seed) &&
                     SolidBelow >= GROUND_THICKNESS - 1) {
                   float Dx = (float)(CandX - StartX);
                   float Dz = (float)(CandZ - StartZ);
@@ -708,7 +726,6 @@ static int PickFloraBlock(const BiomeType *Biome, uint64_t Hash) {
 }
 
 void PlaceChunkFlora(Chunk *ChunkVal, const ColumnEntry *Column) {
-  (void)Column;
   // Uniform cubes hold no surface block with air above it inside the cube.
   if (ChunkVal->Blocks == (DenseBlockBuffer *)0) {
     return;
@@ -718,11 +735,11 @@ void PlaceChunkFlora(Chunk *ChunkVal, const ColumnEntry *Column) {
   const float DENSITY_SCALE = 65536.0F;
 
   // An all-air or all-solid cube holds no surface with air above it, and a
-  // cube wholly at or below sea level grows nothing.
+  // cube wholly at or below the water level of every column grows nothing.
   int BaseY = ChunkVal->ChunkY * CHUNK_SIZE;
   if (ChunkVal->SolidBlockCount == 0 ||
       ChunkVal->SolidBlockCount == (int)CHUNK_VOLUME ||
-      BaseY + CHUNK_SIZE - 1 <= SEA_LEVEL) {
+      BaseY + CHUNK_SIZE - 1 <= Column->MinWater) {
     return;
   }
 
@@ -731,8 +748,9 @@ void PlaceChunkFlora(Chunk *ChunkVal, const ColumnEntry *Column) {
       // The highest block of the biome's surface block with air above it, both
       // inside this cube; the flora voxel above the top row would belong to
       // the cube above, which this pass cannot write.
+      int WaterLevel = ColumnEntryWaterLevel(Column, Lx, Lz);
       for (int Ly = CHUNK_SIZE - 2; Ly >= 0; Ly--) {
-        if (BaseY + Ly <= SEA_LEVEL) {
+        if (BaseY + Ly <= WaterLevel) {
           break;
         }
         BlockID Ground = ChunkGetLocal(ChunkVal, Lx, Ly, Lz);
