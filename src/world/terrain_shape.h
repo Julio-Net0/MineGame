@@ -67,6 +67,9 @@ typedef struct {
   // The river bed material of a column inside a channel (RiverBed in
   // world/rivers.h), RIVER_BED_NONE elsewhere.
   int Bed;
+  // How far the river's bank and sill rule raised Base to hold a higher water
+  // level nearby, in blocks (0 when it did not).
+  float Levee;
 } ColumnShape;
 
 // Installs the built-in fields and shape. Must run before the loaders.

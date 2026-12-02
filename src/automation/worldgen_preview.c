@@ -932,6 +932,10 @@ enum {
   ATLAS_RIVER_NONE = 0,
   ATLAS_RIVER_DRAINS = 1,
   ATLAS_RIVER_ENDORHEIC = 2,
+  ATLAS_RIVER_LAKE = 3,
+  // Lake columns the levee survey checks around each lake, in blocks.
+  ATLAS_LEVEE_MARGIN = 32,
+  ATLAS_RIDGE_KINDS = 3,
   ATLAS_RIVER_LEVELS = 1024,
   // Coarser passes skip the river network; finer ones also measure ridges.
   ATLAS_RIVER_MAX_STEP = 256,
@@ -949,6 +953,9 @@ static const double ATLAS_PI = 3.14159265358979323846;
 static const double ATLAS_RIVER_SAMPLE = 4.0;
 static const double ATLAS_RIDGE_SAMPLE = 16.0;
 static const double ATLAS_RIDGE_LIMIT = 16.0;
+// Lake components at least this wide (equivalent diameter, blocks) count as
+// lakes; smaller ones as fragments of a lake's shore.
+static const double ATLAS_LAKE_MIN_DIAMETER = 64.0;
 static const float ATLAS_SLOPE_BIN_WIDTH = 0.01F;
 static const float ATLAS_SLOPE_COARSE_EDGES[ATLAS_SLOPE_COARSE_BINS] = {
     0.0F, 0.05F, 0.1F, 0.2F, 0.35F, 0.5F, 0.7F, 1.0F, 1.4F, 2.0F};
@@ -1000,6 +1007,10 @@ typedef struct {
   // River layer (ATLAS_RIVER_*) and the level of each river pixel.
   unsigned char *River;
   int16_t *RiverWater;
+  // The lake level and id of each pixel's column (RIVER_NO_WATER and 0 off
+  // lakes), sampled with the rest when rivers are rasterised.
+  int16_t *LakeWater;
+  uint32_t *LakeId;
   bool RiversRasterised;
   struct AtlasRiverStats *Rivers;
 } AtlasGrid;
@@ -1079,6 +1090,19 @@ static void *AtlasSampleRows(void *Arg) {
       Grid->Coast[Cell] = SampleCoastDistance(X, Z, Grid->Seed);
       Grid->Rugged[Cell] = SampleRuggedness(X, Z, Grid->Seed);
       Grid->Land[Cell] = (Surface > SEA_LEVEL) ? 1U : 0U;
+      if (Grid->LakeWater != NULL) {
+        Grid->LakeWater[Cell] = (int16_t)RIVER_NO_WATER;
+        Grid->LakeId[Cell] = 0;
+        int Level = RIVER_NO_WATER;
+        uint32_t Id = 0;
+        if (Grid->Land[Cell] &&
+            RiverLakeAt(FloorDiv(X, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP,
+                        FloorDiv(Z, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP,
+                        Grid->Seed, &Level, &Id)) {
+          Grid->LakeWater[Cell] = (int16_t)Level;
+          Grid->LakeId[Cell] = Id;
+        }
+      }
       if (Grid->Biomes) {
         Grid->Biome[Cell] =
             (unsigned char)SampleBiomeAt(X, Surface, Z, Grid->Seed, NULL);
@@ -1252,6 +1276,20 @@ typedef struct AtlasRiverStats {
   double *Ridge;
   int RidgeCount;
   int RidgeCapacity;
+  // Ridge crossings by link kind: normal, sink-breach gorge, lake (in or out
+  // of a sink lake); links wholly under one lake are submerged, not counted.
+  double *RidgeKind[ATLAS_RIDGE_KINDS];
+  int RidgeKindCount[ATLAS_RIDGE_KINDS];
+  int RidgeKindCapacity[ATLAS_RIDGE_KINDS];
+  int SubmergedLinks;
+  // Sinks inside the window by RiverSinkState, and the basins of lakes.
+  int SinkStates[RIVER_SINK_OVERSIZED + 1];
+  double *Levee;
+  int LeveeCount;
+  int LeveeCapacity;
+  float LeveeMax;
+  int LeveeMaxX;
+  int LeveeMaxZ;
   double *Perched;
   int PerchedCount;
   int PerchedCapacity;
@@ -1412,7 +1450,7 @@ static void CheckLinkLevels(AtlasRiverStats *Stats, const RiverNodeInfo *From,
 
 // Highest pre-river terrain along the link above its upstream level.
 static bool MeasureRidge(AtlasRiverStats *Stats, const RiverNodeInfo *From,
-                         const AtlasCurve *Curve, uint64_t Seed) {
+                         const AtlasCurve *Curve, int Kind, uint64_t Seed) {
   double Length = Curve->Length;
   int Steps = (int)ceil(Length / ATLAS_RIDGE_SAMPLE);
   Steps = (Steps < 1) ? 1 : Steps;
@@ -1433,8 +1471,11 @@ static bool MeasureRidge(AtlasRiverStats *Stats, const RiverNodeInfo *From,
   if (!(Highest > -INFINITY)) {
     return true;
   }
-  return PushDouble(&Stats->Ridge, &Stats->RidgeCount, &Stats->RidgeCapacity,
-                    (double)(Highest - (float)From->Water));
+  double Ridge = (double)(Highest - (float)From->Water);
+  return PushDouble(&Stats->RidgeKind[Kind], &Stats->RidgeKindCount[Kind],
+                    &Stats->RidgeKindCapacity[Kind], Ridge) &&
+         PushDouble(&Stats->Ridge, &Stats->RidgeCount, &Stats->RidgeCapacity,
+                    Ridge);
 }
 
 // Rasterises the river network over the window and gathers its statistics.
@@ -1462,6 +1503,8 @@ static bool AtlasRasterRivers(AtlasGrid *Grid) {
       if (Inside) {
         Stats->LandNodes++;
         Stats->EndorheicNodes += Node.Drains ? 0 : 1;
+        int BasinNodes = 0;
+        Stats->SinkStates[RiverSinkAt(CellX, CellZ, Grid->Seed, &BasinNodes)]++;
       }
       if (!Node.HasDown || Node.Accumulation < Source) {
         continue;
@@ -1489,14 +1532,35 @@ static bool AtlasRasterRivers(AtlasGrid *Grid) {
       KeepExample(Stats, ATLAS_EXAMPLE_HIGHEST, Node.Water, &Node);
       int Own = (int)floorf(Node.Base - Drop);
       Own = (Own > SEA_LEVEL) ? Own : SEA_LEVEL;
-      if (Node.Water > Own) {
+      if (Node.Water > Own && Node.LakeLevel == RIVER_NO_WATER) {
         Stats->PerchedNodes++;
         Ok = PushDouble(&Stats->Perched, &Stats->PerchedCount,
                         &Stats->PerchedCapacity, (double)(Node.Water - Own));
       }
-      if (Ok && Ridges) {
-        Ok = MeasureRidge(Stats, &Node, &SCurve, Grid->Seed);
+      bool Submerged = Node.LakeLevel != RIVER_NO_WATER &&
+                       Down.LakeLevel == Node.LakeLevel &&
+                       Down.LakeCellX == Node.LakeCellX &&
+                       Down.LakeCellZ == Node.LakeCellZ;
+      Stats->SubmergedLinks += Submerged ? 1 : 0;
+      if (Ok && Ridges && !Submerged) {
+        int Kind = 0;
+        if (Node.LakeLevel != RIVER_NO_WATER || Node.RouteLake) {
+          Kind = 2;
+        } else if (Node.Routed) {
+          Kind = 1;
+        }
+        Ok = MeasureRidge(Stats, &Node, &SCurve, Kind, Grid->Seed);
       }
+    }
+  }
+  // Lakes over the river layer: a pixel whose column holds a lake level
+  // above its surface.
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  for (size_t Pixel = 0; Pixel < Count; Pixel++) {
+    if (Grid->Land[Pixel] && Grid->LakeWater[Pixel] != RIVER_NO_WATER &&
+        Grid->Surface[Pixel] < Grid->LakeWater[Pixel]) {
+      Grid->River[Pixel] = ATLAS_RIVER_LAKE;
+      Grid->RiverWater[Pixel] = Grid->LakeWater[Pixel];
     }
   }
   Stats->NodeEvaluations = RiverNodeEvaluations() - EvaluationsBefore;
@@ -1507,8 +1571,12 @@ static bool AtlasRasterRivers(AtlasGrid *Grid) {
 static PreviewColor AtlasRiverColor(const AtlasGrid *Grid, int Px, int Pz) {
   const PreviewColor DRAINS = {40, 120, 255};
   const PreviewColor ENDORHEIC = {230, 60, 40};
+  const PreviewColor LAKE = {70, 200, 240};
   const float DIM = 0.8F;
   size_t Cell = AtlasCell(Grid, Px, Pz);
+  if (Grid->River[Cell] == ATLAS_RIVER_LAKE) {
+    return LAKE;
+  }
   if (Grid->River[Cell] == ATLAS_RIVER_DRAINS) {
     return DRAINS;
   }
@@ -2512,6 +2580,188 @@ static void AddDoubleQuantiles(cJSON *Node, const char *Key, double *Values,
   cJSON_AddItemToObject(Node, Key, Quantiles);
 }
 
+// The lattice columns around a lake (its pixel box plus ATLAS_LEVEE_MARGIN)
+// that lie outside every lake, nearest this one, and whose base the bank rule
+// raised: the levees that hold the lake where its basin's low ground crosses
+// the lake's edge.
+static bool SurveyLevees(const AtlasGrid *Grid, int MinPx, int MaxPx, int MinPz,
+                         int MaxPz) {
+  AtlasRiverStats *Stats = Grid->Rivers;
+  int LowX = FloorDiv(Grid->OriginX + (MinPx * Grid->Step) - ATLAS_LEVEE_MARGIN,
+                      SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
+  int HighX = Grid->OriginX + ((MaxPx + 1) * Grid->Step) + ATLAS_LEVEE_MARGIN;
+  int LowZ = FloorDiv(Grid->OriginZ + (MinPz * Grid->Step) - ATLAS_LEVEE_MARGIN,
+                      SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
+  int HighZ = Grid->OriginZ + ((MaxPz + 1) * Grid->Step) + ATLAS_LEVEE_MARGIN;
+  for (int Z = LowZ; Z <= HighZ; Z += SHAPE_LATTICE_STEP) {
+    for (int X = LowX; X <= HighX; X += SHAPE_LATTICE_STEP) {
+      RiverColumn River = SampleRiverColumnAt(X, Z, Grid->Seed);
+      if (River.Lake || !(River.LakeEdge < (float)ATLAS_LEVEE_MARGIN) ||
+          River.LakeEdge > River.Edge) {
+        continue;
+      }
+      ColumnShape Shape = EvaluateColumnShape(X, Z, Grid->Seed);
+      if (!(Shape.Levee > 0.0F)) {
+        continue;
+      }
+      if (!PushDouble(&Stats->Levee, &Stats->LeveeCount, &Stats->LeveeCapacity,
+                      (double)Shape.Levee)) {
+        return false;
+      }
+      if (Shape.Levee > Stats->LeveeMax) {
+        Stats->LeveeMax = Shape.Levee;
+        Stats->LeveeMaxX = X;
+        Stats->LeveeMaxZ = Z;
+      }
+    }
+  }
+  return true;
+}
+
+// Lakes as 8-connected pixels of one lake id: their count, area and size, and
+// the levee survey around each (fine passes only).
+static bool AddLakes(cJSON *Node, const AtlasGrid *Grid) {
+  static const char *const SINK_KEYS[RIVER_SINK_OVERSIZED + 1] = {
+      "notSinks", "endorheicSinks", "dryResolvedSinks", "lakeSinks",
+      "oversizedSinks"};
+  static const int NEIGHBOR_DX[ATLAS_ALL_NEIGHBORS] = {1, -1, 0, 0,
+                                                       1, 1, -1, -1};
+  static const int NEIGHBOR_DZ[ATLAS_ALL_NEIGHBORS] = {0, 0, 1, -1,
+                                                       1, -1, 1, -1};
+  const double DIAMETER_LIMIT = 512.0;
+  AtlasRiverStats *Stats = Grid->Rivers;
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  int *Labels = (int *)malloc(Count * sizeof(int));
+  int *Stack = (int *)malloc(Count * sizeof(int));
+  double *Diameters = NULL;
+  int DiameterCount = 0;
+  int DiameterCapacity = 0;
+  bool Ok = Labels != NULL && Stack != NULL;
+  long LandPixels = 0;
+  long LakePixels = 0;
+  int SinkLakes = 0;
+  int Ponds = 0;
+  int Fragments = 0;
+  // The largest sink lake and pond: area, a pixel of each, and its level.
+  int BestArea[2] = {0, 0};
+  int BestCell[2] = {0, 0};
+  bool Survey = Grid->Step <= ATLAS_RIDGE_MAX_STEP;
+  for (size_t Pixel = 0; Ok && Pixel < Count; Pixel++) {
+    Labels[Pixel] = -1;
+  }
+  for (size_t Start = 0; Ok && Start < Count; Start++) {
+    LandPixels += Grid->Land[Start] ? 1 : 0;
+    if (Grid->River[Start] != ATLAS_RIVER_LAKE || Labels[Start] >= 0) {
+      continue;
+    }
+    uint32_t Id = Grid->LakeId[Start];
+    int Area = 0;
+    int MinPx = Grid->Side;
+    int MaxPx = -1;
+    int MinPz = Grid->Side;
+    int MaxPz = -1;
+    int Top = 0;
+    Stack[Top++] = (int)Start;
+    Labels[Start] = (int)Start;
+    while (Top > 0) {
+      int Cell = Stack[--Top];
+      int Px = Cell % Grid->Side;
+      int Pz = Cell / Grid->Side;
+      Area++;
+      MinPx = (Px < MinPx) ? Px : MinPx;
+      MaxPx = (Px > MaxPx) ? Px : MaxPx;
+      MinPz = (Pz < MinPz) ? Pz : MinPz;
+      MaxPz = (Pz > MaxPz) ? Pz : MaxPz;
+      for (int Dir = 0; Dir < ATLAS_ALL_NEIGHBORS; Dir++) {
+        int Nx = Px + NEIGHBOR_DX[Dir];
+        int Nz = Pz + NEIGHBOR_DZ[Dir];
+        if (Nx < 0 || Nz < 0 || Nx >= Grid->Side || Nz >= Grid->Side) {
+          continue;
+        }
+        size_t Next = ((size_t)Nz * (size_t)Grid->Side) + (size_t)Nx;
+        if (Next < Count && Labels[Next] < 0 &&
+            Grid->River[Next] == ATLAS_RIVER_LAKE && Grid->LakeId[Next] == Id &&
+            Top < (int)Count) {
+          Labels[Next] = (int)Start;
+          Stack[Top++] = (int)Next;
+        }
+      }
+    }
+    LakePixels += Area;
+    int Kind = ((Id & RIVER_POND_ID_BIT) != 0U) ? 1 : 0;
+    if (Area > BestArea[Kind]) {
+      BestArea[Kind] = Area;
+      BestCell[Kind] = (int)Start;
+    }
+    double Diameter = EquivalentDiameter(Area, Grid->Step);
+    if (Diameter < ATLAS_LAKE_MIN_DIAMETER) {
+      Fragments++;
+    } else if ((Id & RIVER_POND_ID_BIT) != 0U) {
+      Ponds++;
+    } else {
+      SinkLakes++;
+    }
+    Ok = PushDouble(&Diameters, &DiameterCount, &DiameterCapacity,
+                    EquivalentDiameter(Area, Grid->Step));
+    if (Ok && Survey) {
+      Ok = SurveyLevees(Grid, MinPx, MaxPx, MinPz, MaxPz);
+    }
+  }
+  if (Ok) {
+    const double KILO = 1000.0;
+    double Extent = (double)Grid->Side * (double)Grid->Step;
+    double Scale = ((double)ATLAS_DENSITY_SIDE * (double)ATLAS_DENSITY_SIDE) /
+                   (Extent * Extent);
+    cJSON *Lakes = cJSON_CreateObject();
+    if (Lakes != NULL) {
+      for (int State = RIVER_SINK_ENDORHEIC; State <= RIVER_SINK_OVERSIZED; State++) {
+        cJSON_AddNumberToObject(Lakes, SINK_KEYS[State], Stats->SinkStates[State]);
+      }
+      cJSON_AddNumberToObject(Lakes, "sinkLakeComponents", SinkLakes);
+      cJSON_AddNumberToObject(Lakes, "pondComponents", Ponds);
+      cJSON_AddNumberToObject(Lakes, "minEqDiameter", ATLAS_LAKE_MIN_DIAMETER);
+      cJSON_AddNumberToObject(Lakes, "smallerFragments", Fragments);
+      cJSON_AddNumberToObject(Lakes, "lakesPer64kSquared",
+                              (double)(SinkLakes + Ponds) * Scale);
+      cJSON_AddNumberToObject(Lakes, "areaShareOfLand",
+                              (LandPixels > 0) ? (double)LakePixels / (double)LandPixels
+                                               : 0.0);
+      cJSON_AddNumberToObject(Lakes, "submergedLinks", Stats->SubmergedLinks);
+      AddDoubleQuantiles(Lakes, "eqDiameter", Diameters, DiameterCount,
+                         DIAMETER_LIMIT);
+      cJSON_AddBoolToObject(Lakes, "leveeSurveyed", Survey);
+      cJSON_AddNumberToObject(Lakes, "leveeColumns", Stats->LeveeCount);
+      cJSON_AddNumberToObject(Lakes, "leveeLengthKm",
+                              (double)Stats->LeveeCount * SHAPE_LATTICE_STEP / KILO);
+      AddDoubleQuantiles(Lakes, "leveeHeight", Stats->Levee, Stats->LeveeCount,
+                         ATLAS_RIDGE_LIMIT);
+      cJSON_AddNumberToObject(Lakes, "leveeMaxX", Stats->LeveeMaxX);
+      cJSON_AddNumberToObject(Lakes, "leveeMaxZ", Stats->LeveeMaxZ);
+      static const char *const BEST_KEYS[2] = {"largestSinkLake", "largestPond"};
+      for (int Kind = 0; Kind < 2; Kind++) {
+        cJSON *Best = (BestArea[Kind] > 0) ? cJSON_CreateObject() : NULL;
+        if (Best == NULL) {
+          continue;
+        }
+        int Px = BestCell[Kind] % Grid->Side;
+        int Pz = BestCell[Kind] / Grid->Side;
+        int CentreX = Grid->OriginX + (Px * Grid->Step) + (Grid->Step / 2);
+        int CentreZ = Grid->OriginZ + (Pz * Grid->Step) + (Grid->Step / 2);
+        cJSON_AddNumberToObject(Best, "x", CentreX);
+        cJSON_AddNumberToObject(Best, "z", CentreZ);
+        cJSON_AddNumberToObject(Best, "level", Grid->LakeWater[BestCell[Kind]]);
+        cJSON_AddNumberToObject(Best, "eqDiameter", EquivalentDiameter(BestArea[Kind], Grid->Step));
+        cJSON_AddItemToObject(Lakes, BEST_KEYS[Kind], Best);
+      }
+      cJSON_AddItemToObject(Node, "lakes", Lakes);
+    }
+  }
+  free(Labels);
+  free(Stack);
+  free(Diameters);
+  return Ok;
+}
+
 static bool AtlasAddRivers(cJSON *Node, const AtlasGrid *Grid) {
   AtlasRiverStats *Stats = Grid->Rivers;
   const double KILO = 1000.0;
@@ -2552,6 +2802,12 @@ static bool AtlasAddRivers(cJSON *Node, const AtlasGrid *Grid) {
                      ATLAS_RIDGE_LIMIT);
   AddDoubleQuantiles(Node, "ridgeCrossing", Stats->Ridge, Stats->RidgeCount,
                      ATLAS_RIDGE_LIMIT);
+  static const char *const RIDGE_KEYS[ATLAS_RIDGE_KINDS] = {
+      "ridgeCrossingNormal", "ridgeCrossingBreach", "ridgeCrossingLake"};
+  for (int Kind = 0; Kind < ATLAS_RIDGE_KINDS; Kind++) {
+    AddDoubleQuantiles(Node, RIDGE_KEYS[Kind], Stats->RidgeKind[Kind],
+                       Stats->RidgeKindCount[Kind], ATLAS_RIDGE_LIMIT);
+  }
   cJSON_AddNumberToObject(Node, "valleyCarveColumns", (double)Stats->ValleyCarves);
   cJSON_AddNumberToObject(Node, "canyonCapShare",
                           (Stats->ValleyCarves > 0U)
@@ -2582,7 +2838,8 @@ static bool AtlasAddRivers(cJSON *Node, const AtlasGrid *Grid) {
     cJSON_AddItemToObject(Examples, EXAMPLE_KEYS[Kind], Item);
   }
   cJSON_AddItemToObject(Node, "examples", Examples);
-  return AddRiverFlood(Node, Grid, false) && AddRiverFlood(Node, Grid, true);
+  return AddLakes(Node, Grid) && AddRiverFlood(Node, Grid, false) &&
+         AddRiverFlood(Node, Grid, true);
 }
 
 static const AtlasMetric ATLAS_METRICS[] = {
@@ -2658,12 +2915,16 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   Grid.Biome = Biomes ? (unsigned char *)malloc(Count) : NULL;
   Grid.River = (unsigned char *)calloc(Count, 1);
   Grid.RiverWater = (int16_t *)calloc(Count, sizeof(int16_t));
+  bool Lakes = RiversLoaded() && Grid.Step <= ATLAS_RIVER_MAX_STEP;
+  Grid.LakeWater = Lakes ? (int16_t *)calloc(Count, sizeof(int16_t)) : NULL;
+  Grid.LakeId = Lakes ? (uint32_t *)calloc(Count, sizeof(uint32_t)) : NULL;
   AtlasRiverStats RiverStats = {0};
   Grid.Rivers = &RiverStats;
   cJSON *Root = cJSON_CreateObject();
   cJSON *Layers = cJSON_CreateArray();
   bool Ok = Grid.Surface != NULL && Grid.Coast != NULL && Grid.Rugged != NULL &&
             Grid.Land != NULL && Grid.River != NULL && Grid.RiverWater != NULL &&
+            (!Lakes || (Grid.LakeWater != NULL && Grid.LakeId != NULL)) &&
             (!Biomes || Grid.Biome != NULL) && Root != NULL && Layers != NULL;
 
   if (Ok) {
@@ -2673,7 +2934,7 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
     double ThreadSeconds = AtlasSample(&Grid, &Threads);
     RiverCarveCounts(&RiverStats.ValleyCarves, &RiverStats.CappedCarves);
     double SampleEnd = PlatformGetTime();
-    if (RiversLoaded() && Grid.Step <= ATLAS_RIVER_MAX_STEP) {
+    if (Lakes) {
       Grid.RiversRasterised = true;
       Ok = AtlasRasterRivers(&Grid);
     }
@@ -2719,7 +2980,13 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   free(Grid.Biome);
   free(Grid.River);
   free(Grid.RiverWater);
+  free(Grid.LakeWater);
+  free(Grid.LakeId);
   free(RiverStats.Ridge);
+  for (int Kind = 0; Kind < ATLAS_RIDGE_KINDS; Kind++) {
+    free(RiverStats.RidgeKind[Kind]);
+  }
+  free(RiverStats.Levee);
   free(RiverStats.Perched);
   if (!Ok) {
     SetError(Error, ErrorSize, "could not write the atlas for ", Name);

@@ -22,16 +22,26 @@ enum {
   DIRECTIONS = 8,
   MAX_CANDIDATES = 8,
   MAX_VIA_CANDIDATES = 9,
+  MIN_POND_CELL = 256,
+  POND_RIM_SAMPLES = 16,
+  POND_MEMO_SLOTS = 256,
   // A sink is resolved over the cells within sinkReach of it (at most
   // MAX_SINK_REACH), so only sinks that close can route a node.
   MAX_SINK_REACH = 6,
   SINK_SIDE_MAX = (2 * MAX_SINK_REACH) + 1,
   SINK_REGION_MAX = SINK_SIDE_MAX * SINK_SIDE_MAX,
   SINK_SLOTS = 4096,
+  BASIN_WORD_BITS = 64,
+  BASIN_WORDS = (SINK_REGION_MAX + BASIN_WORD_BITS - 1) / BASIN_WORD_BITS,
+  // Sink lake states.
+  LAKE_NONE = 0,
+  LAKE_FILLED = 1,
+  LAKE_OVERSIZED = 2,
   NODE_SLOTS = 1 << 16,
   // Cells around a query point whose links are considered.
   LINK_CELL_REACH = 2,
   MAX_LINKS = ((2 * LINK_CELL_REACH) + 1) * ((2 * LINK_CELL_REACH) + 1),
+  LINK_NODES = MAX_LINKS,
   LINK_MEMO_SLOTS = 16,
   // Route subdivision: at most MAX_ROUTE_LEVELS halvings (2^levels + 1
   // control points) and MAX_ROUTE_SMOOTHING Chaikin passes, each doubling
@@ -88,6 +98,33 @@ typedef struct {
   int RouteSmoothing;
   float ShoreSample;
   float SillMargin;
+  // Sink lakes: a resolved sink's basin fills to its pour point unless it
+  // holds more than LakeMaxNodes nodes or would be deeper than LakeMaxDepth;
+  // never below LakeMinAboveSea over the sea.
+  int LakeMaxNodes;
+  float LakeMaxDepth;
+  float LakeMinAboveSea;
+  float LakeMinDepth;
+  // The level also stays below the lowest pre-river terrain on the edge of
+  // the basin's columns, sampled every LakePourSample blocks, plus a natural
+  // dam of at most LakePourDam blocks.
+  float LakePourSample;
+  float LakePourDam;
+  // Placed ponds: one chance in PondChance per PondCell grid cell, radius
+  // PondRadiusMin..PondRadiusMax at the lowest of PondCandidates points, level
+  // one below the lowest of PondRimSamples rim points; skipped when the rim
+  // varies more than PondMaxRimRange, the level lies less than PondMinAboveSea
+  // over the sea, or a river or sink lake lies within the radius plus
+  // PondClearance. Bowl PondDepth deep.
+  int PondCell;
+  float PondChance;
+  float PondRadiusMin;
+  float PondRadiusMax;
+  int PondCandidates;
+  float PondMaxRimRange;
+  float PondMinAboveSea;
+  float PondClearance;
+  float PondDepth;
   float BankSlope;
   float BankReach;
   float BankMargin;
@@ -193,6 +230,8 @@ static bool ParseRivers(const cJSON *Json, RiverParams *Out) {
   const cJSON *Meander = cJSON_GetObjectItemCaseSensitive(Json, "meander");
   const cJSON *Bed = cJSON_GetObjectItemCaseSensitive(Json, "bed");
   const cJSON *Route = cJSON_GetObjectItemCaseSensitive(Json, "route");
+  const cJSON *Lakes = cJSON_GetObjectItemCaseSensitive(Json, "lakes");
+  const cJSON *Ponds = cJSON_GetObjectItemCaseSensitive(Json, "ponds");
   *Out = (RiverParams){
       .CellSize = (int)ReadNumber(Json, "cellSize", 0.0F),
       .Candidates = (int)ReadNumber(Json, "candidates", 1.0F),
@@ -216,6 +255,21 @@ static bool ParseRivers(const cJSON *Json, RiverParams *Out) {
       .RouteSpread = ReadNumber(Route, "spread", 0.0F),
       .RouteSmoothing = (int)ReadNumber(Route, "smoothing", 0.0F),
       .SillMargin = ReadNumber(Banks, "sillMargin", 0.0F),
+      .LakeMaxNodes = (int)ReadNumber(Lakes, "maxNodes", 0.0F),
+      .LakeMaxDepth = ReadNumber(Lakes, "maxDepth", 0.0F),
+      .LakeMinAboveSea = ReadNumber(Lakes, "minAboveSea", 0.0F),
+      .LakeMinDepth = ReadNumber(Lakes, "minDepth", 0.0F),
+      .LakePourSample = ReadNumber(Lakes, "pourSample", 0.0F),
+      .LakePourDam = ReadNumber(Lakes, "pourDam", 0.0F),
+      .PondCell = (int)ReadNumber(Ponds, "cell", 0.0F),
+      .PondChance = ReadNumber(Ponds, "chance", 0.0F),
+      .PondRadiusMin = ReadNumber(Ponds, "radiusMin", 0.0F),
+      .PondRadiusMax = ReadNumber(Ponds, "radiusMax", 0.0F),
+      .PondCandidates = (int)ReadNumber(Ponds, "candidates", 1.0F),
+      .PondMaxRimRange = ReadNumber(Ponds, "maxRimRange", 0.0F),
+      .PondMinAboveSea = ReadNumber(Ponds, "minAboveSea", 0.0F),
+      .PondClearance = ReadNumber(Ponds, "clearance", 0.0F),
+      .PondDepth = ReadNumber(Ponds, "depth", 0.0F),
       .ShoreSample = ReadNumber(Json, "shoreSample", 0.0F),
       .BankSlope = ReadNumber(Banks, "slope", 0.0F),
       .BankReach = ReadNumber(Banks, "reach", 0.0F),
@@ -231,6 +285,7 @@ static bool ParseRivers(const cJSON *Json, RiverParams *Out) {
       .ClayAbove = ReadNumber(Bed, "clayAbove", 1.0F),
       .SandBelow = ReadNumber(Bed, "sandBelow", -1.0F)};
   const int MIN_CELL = 64;
+  const float BOTH_SIDES = 2.0F;
   return Out->CellSize >= MIN_CELL && Out->CellSize % SHAPE_LATTICE_STEP == 0 &&
          Out->Candidates >= 1 && Out->Candidates <= MAX_CANDIDATES &&
          Out->BaseCandidates >= 1 && Out->BaseCandidates <= Out->Candidates &&
@@ -240,6 +295,16 @@ static bool ParseRivers(const cJSON *Json, RiverParams *Out) {
          Out->RouteCandidates <= MAX_VIA_CANDIDATES && Out->RouteSpread >= 0.0F &&
          Out->RouteSmoothing >= 0 && Out->RouteSmoothing <= MAX_ROUTE_SMOOTHING &&
          Out->ShoreSample > 0.0F && Out->SillMargin > 0.0F &&
+         Out->LakeMaxNodes >= 0 && Out->LakeMaxDepth >= 0.0F &&
+         Out->LakeMinAboveSea >= 0.0F && Out->LakePourSample >= 1.0F &&
+         Out->LakePourDam >= 0.0F &&
+         Out->PondCell >= MIN_POND_CELL &&
+         Out->PondChance >= 0.0F && Out->PondChance <= 1.0F &&
+         Out->PondRadiusMin > 0.0F && Out->PondRadiusMax >= Out->PondRadiusMin &&
+         (Out->PondRadiusMax + Out->BankReach) * BOTH_SIDES < (float)Out->PondCell &&
+         Out->PondCandidates >= 1 && Out->PondCandidates <= MAX_CANDIDATES &&
+         Out->PondMaxRimRange >= 0.0F && Out->PondClearance >= 0.0F &&
+         Out->PondDepth >= 1.0F &&
          Out->MeanderWavelength > 0.0F &&
          Out->Jitter >= 0.0F && Out->Jitter <= 1.0F && Out->Lambda >= 0.0F &&
          Out->Drop >= 0.0F && Out->SourceAccumulation >= 1 &&
@@ -368,6 +433,13 @@ typedef struct {
   // Flow set by a sink's path (and that sink's height), not steepest descent.
   bool Routed;
   float SinkBase;
+  // The routing sink fills to a lake, so its path cuts no gorge.
+  bool RouteLake;
+  // The highest sink lake whose basin holds the node (RIVER_NO_WATER when
+  // none) and that sink's cell.
+  int32_t LakeLevel;
+  int LakeCellX;
+  int LakeCellZ;
   bool Drains;
   int16_t Accumulation;
   int32_t Water;
@@ -427,6 +499,10 @@ static void NodeStore(const NodeRecord *Record) {
       Entry->Flow = Record->Flow;
       Entry->Routed = Record->Routed;
       Entry->SinkBase = Record->SinkBase;
+      Entry->RouteLake = Record->RouteLake;
+      Entry->LakeLevel = Record->LakeLevel;
+      Entry->LakeCellX = Record->LakeCellX;
+      Entry->LakeCellZ = Record->LakeCellZ;
     }
     if ((New & STAGE_NATURAL) != 0U) {
       Entry->Natural = Record->Natural;
@@ -529,6 +605,10 @@ static NodeRecord NodeBasic(int CellX, int CellZ, uint64_t Seed) {
                         .Ocean = !(Coast > 0.0F),
                         .Routed = false,
                         .SinkBase = Base,
+                        .RouteLake = false,
+                        .LakeLevel = RIVER_NO_WATER,
+                        .LakeCellX = CellX,
+                        .LakeCellZ = CellZ,
                         .Drains = false,
                         .Accumulation = 0,
                         .Water = SEA_LEVEL,
@@ -589,14 +669,39 @@ static bool IsSink(const NodeRecord *Node) {
 // offsets from the sink, or Length 0 when its region holds no lower node.
 typedef struct {
   uint64_t Seed;
+  // The lake's basin: region cells (row-major over the sink's region) reached
+  // below the pour point.
+  uint64_t Basin[BASIN_WORDS];
   int CellX;
   int CellZ;
   int Length;
+  // The lake the basin fills to (LAKE_*), its level and node count.
+  int Lake;
+  int LakeLevel;
+  int BasinNodes;
+  // The path's last basin node and the node after it (cells), and the lowest
+  // point of the edge between their columns, where the outflow leaves.
+  int ExitFromX;
+  int ExitFromZ;
+  int ExitToX;
+  int ExitToZ;
+  int PourX;
+  int PourZ;
   bool Valid;
+  bool HasPour;
   // Offsets plus MAX_SINK_REACH, so they fit unsigned bytes.
   uint8_t PathX[SINK_REGION_MAX];
   uint8_t PathZ[SINK_REGION_MAX];
 } SinkRecord;
+
+static bool BasinHolds(const SinkRecord *Sink, int Side, int Rx, int Rz) {
+  if (Rx < 0 || Rz < 0 || Rx >= Side || Rz >= Side) {
+    return false;
+  }
+  int Bit = (Rz * Side) + Rx;
+  return ((Sink->Basin[Bit / BASIN_WORD_BITS] >> (unsigned)(Bit % BASIN_WORD_BITS)) &
+          1U) != 0U;
+}
 
 static int PathOffset(uint8_t Stored) { return (int)Stored - MAX_SINK_REACH; }
 
@@ -614,6 +719,11 @@ typedef struct {
   int Parent[SINK_REGION_MAX];
   bool Reached[SINK_REGION_MAX];
   bool Done[SINK_REGION_MAX];
+  // The basin's edges (region cell and direction to the node outside), in
+  // the order they are sampled.
+  int EdgeCell[SINK_REGION_MAX * DIRECTIONS];
+  int EdgeDir[SINK_REGION_MAX * DIRECTIONS];
+  float EdgeKey[SINK_REGION_MAX * DIRECTIONS];
 } FloodScratch;
 
 static bool PathLess(const FloodScratch *Flood, int A, int B) {
@@ -686,6 +796,105 @@ static int FloodToOutlet(FloodScratch *Flood, int Sink) {
   }
 }
 
+// Whether a lake at Level over a sink at SinkBase is deep enough and high
+// enough over the sea.
+static bool LakeHolds(const RiverParams *Params, int Level, float SinkBase) {
+  float Depth = (float)Level - SinkBase;
+  return Level >= SEA_LEVEL + (int)Params->LakeMinAboveSea &&
+         Depth >= Params->LakeMinDepth && Depth > 0.0F;
+}
+
+// The stretch of the bisector of nodes A and B (as offsets along it from their
+// midpoint, along the unit vector (UnitX, UnitZ)) where no node of the cells
+// around theirs lies nearer: where their columns meet. False when they share
+// no edge.
+static bool EdgeSpan(const RiverParams *Params, const NodeRecord *A,
+                     const NodeRecord *B, double UnitX, double UnitZ,
+                     uint64_t Seed, double *OutLow, double *OutHigh) {
+  double MidX = HALF * (double)(A->X + B->X);
+  double MidZ = HALF * (double)(A->Z + B->Z);
+  double Ax = (double)A->X - MidX;
+  double Az = (double)A->Z - MidZ;
+  double ToA = (Ax * Ax) + (Az * Az);
+  const double REACH_CELLS = 1.5;
+  double Low = -REACH_CELLS * (double)Params->CellSize;
+  double High = REACH_CELLS * (double)Params->CellSize;
+  int MinX = ((A->CellX < B->CellX) ? A->CellX : B->CellX) - 1;
+  int MaxX = ((A->CellX > B->CellX) ? A->CellX : B->CellX) + 1;
+  int MinZ = ((A->CellZ < B->CellZ) ? A->CellZ : B->CellZ) - 1;
+  int MaxZ = ((A->CellZ > B->CellZ) ? A->CellZ : B->CellZ) + 1;
+  for (int CellZ = MinZ; CellZ <= MaxZ && Low <= High; CellZ++) {
+    for (int CellX = MinX; CellX <= MaxX && Low <= High; CellX++) {
+      if ((CellX == A->CellX && CellZ == A->CellZ) ||
+          (CellX == B->CellX && CellZ == B->CellZ)) {
+        continue;
+      }
+      NodeRecord Other = NodeBasic(CellX, CellZ, Seed);
+      double Cx = (double)Other.X - MidX;
+      double Cz = (double)Other.Z - MidZ;
+      // At P = T * Unit: |P - C|^2 - |P - A|^2 = Slope * T + Offset >= 0.
+      const double TWICE = 2.0;
+      double Slope = TWICE * ((UnitX * (Ax - Cx)) + (UnitZ * (Az - Cz)));
+      double Offset = (Cx * Cx) + (Cz * Cz) - ToA;
+      if (Slope > 0.0) {
+        Low = fmax(Low, -Offset / Slope);
+      } else if (Slope < 0.0) {
+        High = fmin(High, -Offset / Slope);
+      } else if (Offset < 0.0) {
+        return false;
+      }
+    }
+  }
+  *OutLow = Low;
+  *OutHigh = High;
+  return Low <= High;
+}
+
+// The lowest pre-river terrain on the edge between the columns of nodes A and
+// B, sampled every LakePourSample blocks along it (INFINITY when they share
+// no edge), and its column. Stops early below Stop.
+static float EdgeLowest(const RiverParams *Params, const NodeRecord *A,
+                        const NodeRecord *B, uint64_t Seed, float Stop,
+                        int *OutX, int *OutZ) {
+  double MidX = HALF * (double)(A->X + B->X);
+  double MidZ = HALF * (double)(A->Z + B->Z);
+  double UnitX = -(double)(B->Z - A->Z);
+  double UnitZ = (double)(B->X - A->X);
+  double Span = sqrt((UnitX * UnitX) + (UnitZ * UnitZ));
+  float Lowest = INFINITY;
+  double Low = 0.0;
+  double High = 0.0;
+  if (Span <= 0.0) {
+    return Lowest;
+  }
+  UnitX /= Span;
+  UnitZ /= Span;
+  if (!EdgeSpan(Params, A, B, UnitX, UnitZ, Seed, &Low, &High)) {
+    return Lowest;
+  }
+  double Sample = (double)Params->LakePourSample;
+  int Steps = (int)ceil((High - Low) / Sample);
+  for (int Step = 0; Step <= Steps; Step++) {
+    double Along = fmin(Low + ((double)Step * Sample), High);
+    int X = FloorDiv((int)floor(MidX + (Along * UnitX)), SHAPE_LATTICE_STEP) *
+            SHAPE_LATTICE_STEP;
+    int Z = FloorDiv((int)floor(MidZ + (Along * UnitZ)), SHAPE_LATTICE_STEP) *
+            SHAPE_LATTICE_STEP;
+    float Terrain = 0.0F;
+    float Coast = 0.0F;
+    EvaluatePreRiverColumn(X, Z, Seed, &Terrain, &Coast);
+    if (Terrain < Lowest) {
+      Lowest = Terrain;
+      *OutX = X;
+      *OutZ = Z;
+    }
+    if (Lowest < Stop) {
+      break;
+    }
+  }
+  return Lowest;
+}
+
 static void ResolveSink(int CellX, int CellZ, uint64_t Seed, SinkRecord *Out,
                         FloodScratch *Flood) {
   int Reach = GetRiverState()->Params.SinkReach;
@@ -697,8 +906,13 @@ static void ResolveSink(int CellX, int CellZ, uint64_t Seed, SinkRecord *Out,
           NodeBasic(CellX - Reach + Rx, CellZ - Reach + Rz, Seed);
     }
   }
-  *Out = (SinkRecord){
-      .CellX = CellX, .CellZ = CellZ, .Seed = Seed, .Valid = true, .Length = 0};
+  *Out = (SinkRecord){.CellX = CellX,
+                       .CellZ = CellZ,
+                       .Seed = Seed,
+                       .Valid = true,
+                       .Length = 0,
+                       .Lake = LAKE_NONE,
+                       .LakeLevel = RIVER_NO_WATER};
   int Sink = (Reach * Side) + Reach;
   int Outlet = FloodToOutlet(Flood, Sink);
   if (Outlet < 0) {
@@ -709,12 +923,121 @@ static void ResolveSink(int CellX, int CellZ, uint64_t Seed, SinkRecord *Out,
     Length++;
   }
   Out->Length = Length;
-  int Idx = Length - 1;
-  for (int Cell = Outlet; Cell >= 0 && Idx >= 0; Cell = Flood->Parent[Cell]) {
-    Out->PathX[Idx] = (uint8_t)((Cell % Side) - Reach + MAX_SINK_REACH);
-    Out->PathZ[Idx] = (uint8_t)((Cell / Side) - Reach + MAX_SINK_REACH);
-    Idx--;
+  int Slot = Length - 1;
+  for (int Cell = Outlet; Cell >= 0 && Slot >= 0; Cell = Flood->Parent[Cell]) {
+    Out->PathX[Slot] = (uint8_t)((Cell % Side) - Reach + MAX_SINK_REACH);
+    Out->PathZ[Slot] = (uint8_t)((Cell / Side) - Reach + MAX_SINK_REACH);
+    Slot--;
   }
+  // The pour point is the highest node on the way out (the outlet's path
+  // key); the basin is every node reached below it, so nothing past the pass
+  // belongs to the lake.
+  const RiverParams *Params = &GetRiverState()->Params;
+  int PassX = Flood->PathCellX[Outlet] - (CellX - Reach);
+  int PassZ = Flood->PathCellZ[Outlet] - (CellZ - Reach);
+  float PassBase = Flood->Nodes[(PassZ * Side) + PassX].Base;
+  int Count = Side * Side;
+  for (int Idx = 0; Idx < Count; Idx++) {
+    if (Flood->Done[Idx] && PathLess(Flood, Idx, Outlet)) {
+      Out->Basin[Idx / BASIN_WORD_BITS] |= UINT64_C(1)
+                                           << (unsigned)(Idx % BASIN_WORD_BITS);
+      Out->BasinNodes++;
+    }
+  }
+  int Level = (int)floorf(PassBase) - 1;
+  float SinkBase = Flood->Nodes[Sink].Base;
+  if (!LakeHolds(Params, Level, SinkBase)) {
+    return;
+  }
+  if (Out->BasinNodes > Params->LakeMaxNodes ||
+      (float)Level - SinkBase > Params->LakeMaxDepth) {
+    Out->Lake = LAKE_OVERSIZED;
+    return;
+  }
+  // The path's last basin node and the next one: the outflow's edge.
+  int ExitFrom = Sink;
+  int ExitTo = Outlet;
+  for (int Idx = 1; Idx < Out->Length; Idx++) {
+    int Current = ((PathOffset(Out->PathZ[Idx]) + Reach) * Side) +
+                  PathOffset(Out->PathX[Idx]) + Reach;
+    if (!BasinHolds(Out, Side, Current % Side, Current / Side)) {
+      ExitTo = Current;
+      break;
+    }
+    ExitFrom = Current;
+  }
+  Out->ExitFromX = Flood->Nodes[ExitFrom].CellX;
+  Out->ExitFromZ = Flood->Nodes[ExitFrom].CellZ;
+  Out->ExitToX = Flood->Nodes[ExitTo].CellX;
+  Out->ExitToZ = Flood->Nodes[ExitTo].CellZ;
+  // The nodes are coarse: between them the terrain on the basin's edge can lie
+  // below the pass, so the level stays under the lowest point of the edge
+  // between the basin's columns and every other node's.
+  // A basin that spills too low is dry whatever the order, so the edges run
+  // from the way out and the lowest nodes outside up, to find that early.
+  int Edges = 0;
+  for (int Idx = 0; Idx < Count; Idx++) {
+    if (!BasinHolds(Out, Side, Idx % Side, Idx / Side)) {
+      continue;
+    }
+    for (int Dir = 0; Dir < DIRECTIONS; Dir++) {
+      int Rx = (Idx % Side) + DIR_X[Dir];
+      int Rz = (Idx / Side) + DIR_Z[Dir];
+      if (BasinHolds(Out, Side, Rx, Rz)) {
+        continue;
+      }
+      bool InRegion = Rx >= 0 && Rz >= 0 && Rx < Side && Rz < Side;
+      float Key = InRegion ? Flood->Nodes[(Rz * Side) + Rx].Base
+                           : NodeBasic(Flood->Nodes[Idx].CellX + DIR_X[Dir],
+                                       Flood->Nodes[Idx].CellZ + DIR_Z[Dir], Seed)
+                                 .Base;
+      if (Idx == ExitFrom && InRegion && (Rz * Side) + Rx == ExitTo) {
+        Key = -INFINITY;
+      }
+      int At = Edges++;
+      while (At > 0 && Key < Flood->EdgeKey[At - 1]) {
+        Flood->EdgeCell[At] = Flood->EdgeCell[At - 1];
+        Flood->EdgeDir[At] = Flood->EdgeDir[At - 1];
+        Flood->EdgeKey[At] = Flood->EdgeKey[At - 1];
+        At--;
+      }
+      Flood->EdgeCell[At] = Idx;
+      Flood->EdgeDir[At] = Dir;
+      Flood->EdgeKey[At] = Key;
+    }
+  }
+  float Lowest = INFINITY;
+  float Stop = SinkBase + Params->LakeMinDepth + 1.0F - Params->LakePourDam;
+  for (int Edge = 0; Edge < Edges && !(Lowest < Stop); Edge++) {
+    int Idx = Flood->EdgeCell[Edge];
+    int Dir = Flood->EdgeDir[Edge];
+    const NodeRecord *Node = &Flood->Nodes[Idx];
+    int Rx = (Idx % Side) + DIR_X[Dir];
+    int Rz = (Idx / Side) + DIR_Z[Dir];
+    bool InRegion = Rx >= 0 && Rz >= 0 && Rx < Side && Rz < Side;
+    NodeRecord Near = InRegion ? Flood->Nodes[(Rz * Side) + Rx]
+                               : NodeBasic(Node->CellX + DIR_X[Dir],
+                                           Node->CellZ + DIR_Z[Dir], Seed);
+    int X = 0;
+    int Z = 0;
+    float Low = EdgeLowest(Params, Node, &Near, Seed, Stop, &X, &Z);
+    Lowest = fminf(Lowest, Low);
+    if (Idx == ExitFrom && InRegion && (Rz * Side) + Rx == ExitTo && Low < INFINITY) {
+      Out->HasPour = true;
+      Out->PourX = X;
+      Out->PourZ = Z;
+    }
+  }
+  if (Lowest < INFINITY) {
+    int Edge = (int)floorf(Lowest + Params->LakePourDam) - 1;
+    Level = (Edge < Level) ? Edge : Level;
+  }
+  if (!LakeHolds(Params, Level, SinkBase)) {
+    Out->HasPour = false;
+    return;
+  }
+  Out->Lake = LAKE_FILLED;
+  Out->LakeLevel = Level;
 }
 
 // The way out of the sink at (CellX, CellZ), from the shared table.
@@ -733,7 +1056,7 @@ static void SinkPath(int CellX, int CellZ, uint64_t Seed, SinkRecord *Out) {
     }
   }
   if (SFlood == NULL) {
-    SFlood = (FloodScratch *)malloc(sizeof(FloodScratch));
+    SFlood = (FloodScratch *)calloc(1, sizeof(FloodScratch));
     if (SFlood == NULL) {
       LogError("RIVERS: out of memory resolving sinks; rivers end there");
       *Out = (SinkRecord){.Valid = false, .Length = 0};
@@ -756,19 +1079,31 @@ static NodeRecord NodeFlow(int CellX, int CellZ, uint64_t Seed) {
     return Record;
   }
   int Reach = GetRiverState()->Params.SinkReach;
+  int Side = (2 * Reach) + 1;
   Record = NodeNatural(CellX, CellZ, Seed);
   int Flow = NO_DIRECTION;
   if (!Record.Ocean) {
     bool Found = false;
+    bool FoundLake = false;
     NodeRecord Best = Record;
     for (int Dz = -Reach; Dz <= Reach; Dz++) {
       for (int Dx = -Reach; Dx <= Reach; Dx++) {
         NodeRecord Sink = NodeNatural(CellX + Dx, CellZ + Dz, Seed);
-        if (!IsSink(&Sink) || (Found && !NodeLess(&Sink, &Best))) {
+        if (!IsSink(&Sink)) {
           continue;
         }
         SinkRecord Path;
         SinkPath(Sink.CellX, Sink.CellZ, Seed, &Path);
+        // Nested basins: the highest lake holding the node covers the rest.
+        if (Path.Lake == LAKE_FILLED && Path.LakeLevel > Record.LakeLevel &&
+            BasinHolds(&Path, Side, Reach - Dx, Reach - Dz)) {
+          Record.LakeLevel = Path.LakeLevel;
+          Record.LakeCellX = Sink.CellX;
+          Record.LakeCellZ = Sink.CellZ;
+        }
+        if (Found && !NodeLess(&Sink, &Best)) {
+          continue;
+        }
         for (int Idx = 0; Idx + 1 < Path.Length; Idx++) {
           if (PathOffset(Path.PathX[Idx]) == -Dx &&
               PathOffset(Path.PathZ[Idx]) == -Dz) {
@@ -777,6 +1112,7 @@ static NodeRecord NodeFlow(int CellX, int CellZ, uint64_t Seed) {
                                PathOffset(Path.PathX[Idx + 1]),
                                PathOffset(Path.PathZ[Idx + 1]));
             Found = true;
+            FoundLake = Path.Lake == LAKE_FILLED;
             Best = Sink;
             break;
           }
@@ -787,6 +1123,7 @@ static NodeRecord NodeFlow(int CellX, int CellZ, uint64_t Seed) {
       Flow = Record.Natural;
     }
     Record.Routed = Found;
+    Record.RouteLake = FoundLake;
     Record.SinkBase = Found ? Best.Base : Record.Base;
   }
   Record.Flow = (int8_t)Flow;
@@ -840,7 +1177,7 @@ static int NodeAccumulation(int CellX, int CellZ, uint64_t Seed) {
 // The floor a node's level follows: its terrain, or on a sink's path the
 // gorge the river cuts towards the sink's height, at most GorgeDepth deep.
 static float NodeFloor(const RiverParams *Params, const NodeRecord *Node) {
-  if (!Node->Routed) {
+  if (!Node->Routed || Node->RouteLake) {
     return Node->Base;
   }
   return fmaxf(fminf(Node->Base, Node->SinkBase), Node->Base - Params->GorgeDepth);
@@ -849,6 +1186,12 @@ static float NodeFloor(const RiverParams *Params, const NodeRecord *Node) {
 static int LevelBelow(const RiverParams *Params, float Base) {
   int Level = (int)floorf(Base - Params->Drop);
   return (Level > SEA_LEVEL) ? Level : SEA_LEVEL;
+}
+
+// A node's own level: below its floor, or its lake's surface when higher.
+static int OwnLevel(const RiverParams *Params, const NodeRecord *Node) {
+  int Level = LevelBelow(Params, NodeFloor(Params, Node));
+  return (Node->LakeLevel > Level) ? Node->LakeLevel : Level;
 }
 
 // W(node) = max(W(downstream), floor(Base - drop)), walked down to the sea
@@ -882,7 +1225,7 @@ static NodeRecord NodeWater(int CellX, int CellZ, uint64_t Seed) {
     }
     NodeRecord Node = NodeFlow(CurX, CurZ, Seed);
     if (Node.Ocean || Node.Flow == NO_DIRECTION) {
-      Node.Water = Node.Ocean ? SEA_LEVEL : LevelBelow(Params, NodeFloor(Params, &Node));
+      Node.Water = Node.Ocean ? SEA_LEVEL : OwnLevel(Params, &Node);
       Node.Drains = Node.Ocean;
       Node.Have |= STAGE_WATER;
       NodeStore(&Node);
@@ -905,7 +1248,7 @@ static NodeRecord NodeWater(int CellX, int CellZ, uint64_t Seed) {
   }
   for (int Idx = Length - 1; Idx >= 0; Idx--) {
     NodeRecord *Node = &Path[Idx];
-    int Own = LevelBelow(Params, NodeFloor(Params, Node));
+    int Own = OwnLevel(Params, Node);
     Water = (Own > Water) ? Own : Water;
     Node->Water = Water;
     Node->Drains = Drains;
@@ -1023,6 +1366,14 @@ static NodeRecord NodeLink(int CellX, int CellZ, uint64_t Seed) {
     NodeRecord Down = NodeBasic(CellX + DIR_X[Record.Flow],
                                 CellZ + DIR_Z[Record.Flow], Seed);
     int Controls = RouteControlCount(Params);
+    // A lake's outflow leaves through the lowest point of its basin's edge.
+    SinkRecord Lake = {.HasPour = false};
+    if (Record.LakeLevel != RIVER_NO_WATER) {
+      SinkPath(Record.LakeCellX, Record.LakeCellZ, Seed, &Lake);
+      Lake.HasPour = Lake.HasPour && Lake.ExitFromX == CellX &&
+                     Lake.ExitFromZ == CellZ && Lake.ExitToX == Down.CellX &&
+                     Lake.ExitToZ == Down.CellZ;
+    }
     double X[MAX_ROUTE_CONTROLS];
     double Z[MAX_ROUTE_CONTROLS];
     X[0] = (double)Record.X;
@@ -1031,10 +1382,12 @@ static NodeRecord NodeLink(int CellX, int CellZ, uint64_t Seed) {
     Z[Controls - 1] = (double)Down.Z;
     for (int Stride = (Controls - 1) / 2; Stride >= 1; Stride /= 2) {
       for (int Idx = Stride; Idx < Controls - 1; Idx += 2 * Stride) {
-        int Px = 0;
-        int Pz = 0;
-        SnapMidpoint(Params, X[Idx - Stride], Z[Idx - Stride], X[Idx + Stride],
-                     Z[Idx + Stride], Down.Ocean, Seed, &Px, &Pz);
+        int Px = Lake.PourX;
+        int Pz = Lake.PourZ;
+        if (!Lake.HasPour || Stride != (Controls - 1) / 2) {
+          SnapMidpoint(Params, X[Idx - Stride], Z[Idx - Stride], X[Idx + Stride],
+                       Z[Idx + Stride], Down.Ocean, Seed, &Px, &Pz);
+        }
         X[Idx] = (double)Px;
         Z[Idx] = (double)Pz;
         Record.MidX[Idx - 1] = Px;
@@ -1106,6 +1459,10 @@ RiverNodeInfo RiverNodeAt(int CellX, int CellZ, uint64_t Seed) {
   Info.Potential = Link.Potential;
   Info.Ocean = Link.Ocean;
   Info.Routed = Link.Routed;
+  Info.RouteLake = Link.RouteLake;
+  Info.LakeLevel = Link.LakeLevel;
+  Info.LakeCellX = Link.LakeCellX;
+  Info.LakeCellZ = Link.LakeCellZ;
   Info.HasDown = Link.Flow != NO_DIRECTION;
   Info.DownCellX = Info.HasDown ? CellX + DIR_X[Link.Flow] : CellX;
   Info.DownCellZ = Info.HasDown ? CellZ + DIR_Z[Link.Flow] : CellZ;
@@ -1117,6 +1474,28 @@ RiverNodeInfo RiverNodeAt(int CellX, int CellZ, uint64_t Seed) {
   Info.Accumulation = NodeAccumulation(CellX, CellZ, Seed);
   Info.Water = Water.Water;
   return Info;
+}
+
+RiverSinkState RiverSinkAt(int CellX, int CellZ, uint64_t Seed,
+                           int *OutBasinNodes) {
+  *OutBasinNodes = 0;
+  if (!GetRiverState()->Loaded) {
+    return RIVER_SINK_NOT;
+  }
+  NodeRecord Node = NodeNatural(CellX, CellZ, Seed);
+  if (!IsSink(&Node)) {
+    return RIVER_SINK_NOT;
+  }
+  SinkRecord Path;
+  SinkPath(CellX, CellZ, Seed, &Path);
+  *OutBasinNodes = Path.BasinNodes;
+  if (Path.Length == 0) {
+    return RIVER_SINK_ENDORHEIC;
+  }
+  if (Path.Lake == LAKE_FILLED) {
+    return RIVER_SINK_LAKE;
+  }
+  return (Path.Lake == LAKE_OVERSIZED) ? RIVER_SINK_OVERSIZED : RIVER_SINK_DRY;
 }
 
 // ---- Channel geometry -----------------------------------------------------------
@@ -1207,13 +1586,20 @@ typedef struct {
 } RiverLink;
 
 typedef struct {
+  uint64_t Seed;
+  RiverLink Links[MAX_LINKS];
   int CellX;
   int CellZ;
-  uint64_t Seed;
   unsigned Generation;
-  bool Valid;
   int Count;
-  RiverLink Links[MAX_LINKS];
+  // The nodes of the cells around (row-major over LINK_CELL_REACH), with
+  // their sink lake, for lake extent.
+  int NodeX[LINK_NODES];
+  int NodeZ[LINK_NODES];
+  int NodeLake[LINK_NODES];
+  uint32_t NodeLakeId[LINK_NODES];
+  bool Valid;
+  bool AnyLake;
 } LinkMemoEntry;
 
 // Distance from the cell to a box given in blocks.
@@ -1259,9 +1645,19 @@ static const LinkMemoEntry *CellLinks(int CellX, int CellZ, uint64_t Seed) {
   Entry->Seed = Seed;
   Entry->Generation = Generation;
   Entry->Count = 0;
+  Entry->AnyLake = false;
   for (int Dz = -LINK_CELL_REACH; Dz <= LINK_CELL_REACH; Dz++) {
     for (int Dx = -LINK_CELL_REACH; Dx <= LINK_CELL_REACH; Dx++) {
       NodeRecord Node = NodeFlow(CellX + Dx, CellZ + Dz, Seed);
+      int Slot = ((Dz + LINK_CELL_REACH) * ((2 * LINK_CELL_REACH) + 1)) +
+                 Dx + LINK_CELL_REACH;
+      Entry->NodeX[Slot] = Node.X;
+      Entry->NodeZ[Slot] = Node.Z;
+      Entry->NodeLake[Slot] = Node.Ocean ? RIVER_NO_WATER : Node.LakeLevel;
+      Entry->NodeLakeId[Slot] =
+          (uint32_t)SplitMix64(CellKey(Node.LakeCellX, Node.LakeCellZ) ^ Seed) &
+          ~RIVER_POND_ID_BIT;
+      Entry->AnyLake = Entry->AnyLake || Entry->NodeLake[Slot] != RIVER_NO_WATER;
       if (Node.Ocean || Node.Flow == NO_DIRECTION) {
         continue;
       }
@@ -1424,13 +1820,231 @@ static double MeanderOffset(const RiverState *State, const RiverLink *Link,
   return (double)Link->Swing * FADE * Arc * (1.0 - Arc) * Swing.Value;
 }
 
+// ---- Lakes ----------------------------------------------------------------------
+
+enum {
+  LAKE_NODES = 9
+};
+
+// The nodes of the 3x3 cells around a column, with their sink lakes.
+typedef struct {
+  int X[LAKE_NODES];
+  int Z[LAKE_NODES];
+  int Lake[LAKE_NODES];
+  uint32_t Id[LAKE_NODES];
+  bool Any;
+} LakeNodes;
+
+static uint32_t SinkLakeId(const NodeRecord *Node, uint64_t Seed) {
+  return (uint32_t)SplitMix64(CellKey(Node->LakeCellX, Node->LakeCellZ) ^ Seed) &
+         ~RIVER_POND_ID_BIT;
+}
+
+static void FillLakeNode(LakeNodes *Nodes, int Slot, const NodeRecord *Node,
+                         uint64_t Seed) {
+  Nodes->X[Slot] = Node->X;
+  Nodes->Z[Slot] = Node->Z;
+  Nodes->Lake[Slot] = Node->Ocean ? RIVER_NO_WATER : Node->LakeLevel;
+  Nodes->Id[Slot] = SinkLakeId(Node, Seed);
+  Nodes->Any = Nodes->Any || Nodes->Lake[Slot] != RIVER_NO_WATER;
+}
+
+// Sink lake extent: a column belongs to the lake of its nearest node among the
+// 3x3 cells around it (the level keeps the water below the terrain on the
+// edge of the basin's columns). Sets the lake's level and id and, through
+// OutEdge, a signed distance to the edge: negative inside.
+static void SinkLakeAt(const LakeNodes *Nodes, int LatticeX, int LatticeZ,
+                       int *OutLevel, uint32_t *OutId, float *OutEdge) {
+  *OutLevel = RIVER_NO_WATER;
+  *OutEdge = INFINITY;
+  if (!Nodes->Any) {
+    return;
+  }
+  double Px = (double)LatticeX;
+  double Pz = (double)LatticeZ;
+  int Nearest = 0;
+  double NearestSq = INFINITY;
+  for (int Slot = 0; Slot < LAKE_NODES; Slot++) {
+    double Ox = Px - (double)Nodes->X[Slot];
+    double Oz = Pz - (double)Nodes->Z[Slot];
+    double Sq = (Ox * Ox) + (Oz * Oz);
+    if (Sq < NearestSq) {
+      NearestSq = Sq;
+      Nearest = Slot;
+    }
+  }
+  int OwnLake = Nodes->Lake[Nearest];
+  uint32_t OwnId = Nodes->Id[Nearest];
+  // Distance to the bisector with the nearest node of another state:
+  // (|p - b|^2 - |p - a|^2) / (2 |b - a|).
+  const double BISECTOR = 2.0;
+  double Boundary = INFINITY;
+  for (int Slot = 0; Slot < LAKE_NODES; Slot++) {
+    bool Same = Nodes->Lake[Slot] == OwnLake &&
+                (OwnLake == RIVER_NO_WATER || Nodes->Id[Slot] == OwnId);
+    if (Same) {
+      continue;
+    }
+    double Ax = (double)Nodes->X[Nearest];
+    double Az = (double)Nodes->Z[Nearest];
+    double Bx = (double)Nodes->X[Slot];
+    double Bz = (double)Nodes->Z[Slot];
+    double Span = sqrt(((Bx - Ax) * (Bx - Ax)) + ((Bz - Az) * (Bz - Az)));
+    if (Span <= 0.0) {
+      continue;
+    }
+    double ToB = ((Px - Bx) * (Px - Bx)) + ((Pz - Bz) * (Pz - Bz));
+    Boundary = fmin(Boundary, (ToB - NearestSq) / (BISECTOR * Span));
+  }
+  if (OwnLake != RIVER_NO_WATER) {
+    *OutLevel = OwnLake;
+    *OutId = OwnId;
+    *OutEdge = -(float)Boundary;
+    return;
+  }
+  *OutEdge = (float)Boundary;
+}
+
+typedef struct {
+  int GridX;
+  int GridZ;
+  uint64_t Seed;
+  unsigned Generation;
+  bool Valid;
+  bool Present;
+  int X;
+  int Z;
+  float Radius;
+  int Level;
+} PondMemoEntry;
+
+static const uint64_t POND_SALT = 0x51BE40B0DD000001ULL;
+
+// Unit vectors at sixteenths of a turn, so rims need no libm call.
+static const double RIM_COS[POND_RIM_SAMPLES] = {
+    1.0, 0.9238795325112867, 0.7071067811865476, 0.3826834323650898,
+    0.0, -0.3826834323650898, -0.7071067811865476, -0.9238795325112867,
+    -1.0, -0.9238795325112867, -0.7071067811865476, -0.3826834323650898,
+    0.0, 0.3826834323650898, 0.7071067811865476, 0.9238795325112867};
+
+static double RimSin(int Index) {
+  const int QUARTER = POND_RIM_SAMPLES / 4;
+  return RIM_COS[(Index + POND_RIM_SAMPLES - QUARTER) % POND_RIM_SAMPLES];
+}
+
+
+// Whether a river channel or a sink lake lies within Reach blocks of (X, Z).
+static bool WaterNearPoint(const RiverParams *Params, double X, double Z,
+                           double Reach, uint64_t Seed) {
+  int LowX = FloorDiv((int)floor(X - Reach), Params->CellSize);
+  int HighX = FloorDiv((int)floor(X + Reach), Params->CellSize);
+  int LowZ = FloorDiv((int)floor(Z - Reach), Params->CellSize);
+  int HighZ = FloorDiv((int)floor(Z + Reach), Params->CellSize);
+  for (int Cz = LowZ; Cz <= HighZ; Cz++) {
+    for (int Cx = LowX; Cx <= HighX; Cx++) {
+      const LinkMemoEntry *Links = CellLinks(Cx, Cz, Seed);
+      if (Links->AnyLake) {
+        return true;
+      }
+      for (int Idx = 0; Idx < Links->Count; Idx++) {
+        LinkProjection On = ProjectOnLink(&Links->Links[Idx], X, Z);
+        if (On.Distance - (double)(HALF_F * Params->WidthMouth) < Reach) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+static PondMemoEntry PondFresh(int GridX, int GridZ, uint64_t Seed) {
+  const RiverParams *Params = &GetRiverState()->Params;
+  const double UNIT = 1.0 / 4294967296.0;
+  const unsigned int HALF_BITS = 32U;
+  PondMemoEntry Pond = {.GridX = GridX, .GridZ = GridZ, .Seed = Seed, .Present = false};
+  uint64_t Roll = SplitMix64(CellKey(GridX, GridZ) ^ Seed ^ POND_SALT);
+  if ((double)(uint32_t)Roll * UNIT >= (double)Params->PondChance) {
+    return Pond;
+  }
+  double Size = (double)Params->PondCell;
+  double Span = HALF * Size;
+  float Lowest = INFINITY;
+  for (int Index = 0; Index < Params->PondCandidates; Index++) {
+    uint64_t Hash = SplitMix64(Roll ^ (uint64_t)(Index + 1));
+    double Fx = (double)(uint32_t)Hash * UNIT;
+    double Fz = (double)(uint32_t)(Hash >> HALF_BITS) * UNIT;
+    int X = FloorDiv((int)floor(((double)GridX * Size) + (HALF * HALF * Size) + (Fx * Span)),
+                     SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
+    int Z = FloorDiv((int)floor(((double)GridZ * Size) + (HALF * HALF * Size) + (Fz * Span)),
+                     SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
+    float Base = 0.0F;
+    float Coast = 0.0F;
+    EvaluatePreRiverColumn(X, Z, Seed, &Base, &Coast);
+    if (Coast > 0.0F && Base < Lowest) {
+      Lowest = Base;
+      Pond.X = X;
+      Pond.Z = Z;
+    }
+  }
+  if (!(Lowest < INFINITY)) {
+    return Pond;
+  }
+  double Share = (double)(uint32_t)(Roll >> HALF_BITS) * UNIT;
+  Pond.Radius = Params->PondRadiusMin +
+                (float)(Share * (double)(Params->PondRadiusMax - Params->PondRadiusMin));
+  float RimLow = INFINITY;
+  float RimHigh = -INFINITY;
+  for (int Index = 0; Index < POND_RIM_SAMPLES; Index++) {
+    int X = (int)floor((double)Pond.X + ((double)Pond.Radius * RIM_COS[Index]));
+    int Z = (int)floor((double)Pond.Z + ((double)Pond.Radius * RimSin(Index)));
+    X = FloorDiv(X, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
+    Z = FloorDiv(Z, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
+    float Base = 0.0F;
+    float Coast = 0.0F;
+    EvaluatePreRiverColumn(X, Z, Seed, &Base, &Coast);
+    if (!(Coast > 0.0F)) {
+      return Pond;
+    }
+    RimLow = fminf(RimLow, Base);
+    RimHigh = fmaxf(RimHigh, Base);
+  }
+  Pond.Level = (int)floorf(RimLow) - 1;
+  if (RimHigh - RimLow > Params->PondMaxRimRange ||
+      Pond.Level < SEA_LEVEL + (int)Params->PondMinAboveSea ||
+      WaterNearPoint(Params, (double)Pond.X, (double)Pond.Z,
+                     (double)(Pond.Radius + Params->PondClearance), Seed)) {
+    return Pond;
+  }
+  Pond.Present = true;
+  return Pond;
+}
+
+static PondMemoEntry PondAt(int GridX, int GridZ, uint64_t Seed) {
+  static _Thread_local PondMemoEntry SMemo[POND_MEMO_SLOTS];
+  PondMemoEntry *Entry =
+      &SMemo[SplitMix64(CellKey(GridX, GridZ) ^ Seed ^ POND_SALT) % (uint64_t)POND_MEMO_SLOTS];
+  unsigned Generation = atomic_load_explicit(&SGeneration, memory_order_relaxed);
+  if (Entry->Valid && Entry->GridX == GridX && Entry->GridZ == GridZ &&
+      Entry->Seed == Seed && Entry->Generation == Generation) {
+    return *Entry;
+  }
+  PondMemoEntry Pond = PondFresh(GridX, GridZ, Seed);
+  Pond.Generation = Generation;
+  Pond.Valid = true;
+  *Entry = Pond;
+  return Pond;
+}
+
 static RiverColumn RiverColumnFresh(int LatticeX, int LatticeZ, uint64_t Seed,
                                     float Coast) {
   const float FAR_EDGE = 1.0e9F;
   RiverColumn Column = {.Water = RIVER_NO_WATER,
                         .Edge = FAR_EDGE,
                         .Count = 0,
-                        .Bed = RIVER_BED_NONE};
+                        .Bed = RIVER_BED_NONE,
+                        .Lake = false,
+                        .LakeId = 0,
+                        .LakeEdge = FAR_EDGE};
   const RiverState *State = GetRiverState();
   const RiverParams *Params = &State->Params;
   if (!State->Loaded || Coast < -Params->BankReach) {
@@ -1490,6 +2104,81 @@ static RiverColumn RiverColumnFresh(int LatticeX, int LatticeZ, uint64_t Seed,
       WetCoast = Coast;
     }
   }
+  if (Coast > 0.0F) {
+    // Sink lakes: the basin's columns hold the lake's level wherever their
+    // terrain lies below it.
+    int LakeLevel = RIVER_NO_WATER;
+    uint32_t LakeId = 0;
+    float LakeEdge = INFINITY;
+    // The column's own cell (unwarped) and its ring, from the cell memo's 5x5.
+    LakeNodes Nodes = {.Any = false};
+    int OwnX = FloorDiv(LatticeX, Params->CellSize) - CellX;
+    int OwnZ = FloorDiv(LatticeZ, Params->CellSize) - CellZ;
+    const int SIDE = (2 * LINK_CELL_REACH) + 1;
+    for (int Dz = -1; Dz <= 1; Dz++) {
+      for (int Dx = -1; Dx <= 1; Dx++) {
+        int Mx = OwnX + Dx + LINK_CELL_REACH;
+        int Mz = OwnZ + Dz + LINK_CELL_REACH;
+        int Slot = ((Dz + 1) * 3) + Dx + 1;
+        if (Mx >= 0 && Mz >= 0 && Mx < SIDE && Mz < SIDE) {
+          int From = (Mz * SIDE) + Mx;
+          Nodes.X[Slot] = Links->NodeX[From];
+          Nodes.Z[Slot] = Links->NodeZ[From];
+          Nodes.Lake[Slot] = Links->NodeLake[From];
+          Nodes.Id[Slot] = Links->NodeLakeId[From];
+          Nodes.Any = Nodes.Any || Nodes.Lake[Slot] != RIVER_NO_WATER;
+        } else {
+          NodeRecord Node = NodeFlow(FloorDiv(LatticeX, Params->CellSize) + Dx,
+                                     FloorDiv(LatticeZ, Params->CellSize) + Dz, Seed);
+          FillLakeNode(&Nodes, Slot, &Node, Seed);
+        }
+      }
+    }
+    SinkLakeAt(&Nodes, LatticeX, LatticeZ, &LakeLevel, &LakeId, &LakeEdge);
+    Column.LakeEdge = LakeEdge;
+    Column.Edge = fminf(Column.Edge, LakeEdge);
+    if (LakeLevel != RIVER_NO_WATER) {
+      Column.Lake = true;
+      Column.LakeId = LakeId;
+      if (LakeLevel > Column.Water) {
+        Column.Water = LakeLevel;
+        WetCoast = Coast;
+      }
+    }
+    // Placed ponds: a bowl carved below the level, banks like a channel's.
+    int GridX = FloorDiv(LatticeX, Params->PondCell);
+    int GridZ = FloorDiv(LatticeZ, Params->PondCell);
+    for (int Dz = -1; Dz <= 1; Dz++) {
+      for (int Dx = -1; Dx <= 1; Dx++) {
+        PondMemoEntry Pond = PondAt(GridX + Dx, GridZ + Dz, Seed);
+        if (!Pond.Present) {
+          continue;
+        }
+        double Ox = (double)(LatticeX - Pond.X);
+        double Oz = (double)(LatticeZ - Pond.Z);
+        float Edge = (float)sqrt((Ox * Ox) + (Oz * Oz)) - Pond.Radius;
+        if (Edge > Params->BankReach) {
+          continue;
+        }
+        RiverChannel Bowl = {.Edge = Edge,
+                             .HalfWidth = Pond.Radius,
+                             .Depth = Params->PondDepth,
+                             .Water = Pond.Level};
+        KeepChannel(&Column, Bowl);
+        Column.Edge = fminf(Column.Edge, Edge);
+        Column.LakeEdge = fminf(Column.LakeEdge, Edge);
+        if (Edge < 0.0F) {
+          Column.Lake = true;
+          Column.LakeId = (uint32_t)SplitMix64(CellKey(GridX + Dx, GridZ + Dz) ^ Seed ^ POND_SALT) |
+                          RIVER_POND_ID_BIT;
+          if (Pond.Level > Column.Water) {
+            Column.Water = Pond.Level;
+            WetCoast = Coast;
+          }
+        }
+      }
+    }
+  }
   if (Column.Water != RIVER_NO_WATER) {
     Column.Bed = BedAt(Params, WetCoast, (float)WarpZ.Value);
   }
@@ -1516,6 +2205,55 @@ static ColumnMemoEntry *ColumnMemo(int LatticeX, int LatticeZ, uint64_t Seed,
   *OutHit = Entry->Valid && Entry->X == LatticeX && Entry->Z == LatticeZ &&
             Entry->Seed == Seed && Entry->Generation == *OutGeneration;
   return Entry;
+}
+
+bool RiverPondAt(int GridX, int GridZ, uint64_t Seed, int *OutX, int *OutZ,
+                 float *OutRadius) {
+  if (!GetRiverState()->Loaded) {
+    return false;
+  }
+  PondMemoEntry Pond = PondAt(GridX, GridZ, Seed);
+  *OutX = Pond.X;
+  *OutZ = Pond.Z;
+  *OutRadius = Pond.Radius;
+  return Pond.Present;
+}
+
+bool RiverLakeAt(int LatticeX, int LatticeZ, uint64_t Seed, int *OutLevel,
+                 uint32_t *OutId) {
+  const RiverState *State = GetRiverState();
+  const RiverParams *Params = &State->Params;
+  *OutLevel = RIVER_NO_WATER;
+  *OutId = 0;
+  if (!State->Loaded || !(SampleCoastDistance(LatticeX, LatticeZ, Seed) > 0.0F)) {
+    return false;
+  }
+  LakeNodes Nodes = {.Any = false};
+  for (int Dz = -1; Dz <= 1; Dz++) {
+    for (int Dx = -1; Dx <= 1; Dx++) {
+      NodeRecord Node = NodeFlow(FloorDiv(LatticeX, Params->CellSize) + Dx,
+                                 FloorDiv(LatticeZ, Params->CellSize) + Dz, Seed);
+      FillLakeNode(&Nodes, ((Dz + 1) * 3) + Dx + 1, &Node, Seed);
+    }
+  }
+  float Edge = 0.0F;
+  SinkLakeAt(&Nodes, LatticeX, LatticeZ, OutLevel, OutId, &Edge);
+  int GridX = FloorDiv(LatticeX, Params->PondCell);
+  int GridZ = FloorDiv(LatticeZ, Params->PondCell);
+  for (int Dz = -1; Dz <= 1; Dz++) {
+    for (int Dx = -1; Dx <= 1; Dx++) {
+      PondMemoEntry Pond = PondAt(GridX + Dx, GridZ + Dz, Seed);
+      double Ox = (double)(LatticeX - Pond.X);
+      double Oz = (double)(LatticeZ - Pond.Z);
+      if (Pond.Present && (Ox * Ox) + (Oz * Oz) < (double)Pond.Radius * (double)Pond.Radius &&
+          Pond.Level > *OutLevel) {
+        *OutLevel = Pond.Level;
+        *OutId = (uint32_t)SplitMix64(CellKey(GridX + Dx, GridZ + Dz) ^ Seed ^ POND_SALT) |
+                 RIVER_POND_ID_BIT;
+      }
+    }
+  }
+  return *OutLevel != RIVER_NO_WATER;
 }
 
 RiverColumn SampleRiverColumnAt(int LatticeX, int LatticeZ, uint64_t Seed) {
@@ -1599,7 +2337,7 @@ float RiverSillMargin(void) { return GetRiverState()->Params.SillMargin; }
 
 float RiverVariationScale(const RiverColumn *River) {
   const RiverParams *Params = &GetRiverState()->Params;
-  if (River->Count == 0) {
+  if (River->Count == 0 && !(River->LakeEdge < Params->VariationFar)) {
     return 1.0F;
   }
   return SmoothStep(Params->VariationNear, Params->VariationFar, River->Edge);

@@ -759,7 +759,8 @@ static bool CheckShapeModifiers(uint64_t Seed) {
       }
       RiverColumn River =
           SampleRiverColumn(X, Z, Seed, SampleCoastDistance(X, Z, Seed));
-      if (Weighted || River.Count > 0) {
+      if (Weighted || River.Count > 0 || RiverColumnNearChannel(&River) ||
+          River.Water != RIVER_NO_WATER || RiverVariationScale(&River) < 1.0F) {
         continue;
       }
       ColumnShape Shape = EvaluateColumnShape(X, Z, Seed);
@@ -1057,7 +1058,10 @@ enum {
   CONTAIN_MAX_CUBES_Y = 24,
   // The deep sea column's region, then coasts, then river channels.
   CONTAIN_REGION_COUNT = 16,
-  CONTAIN_COAST_REGIONS = 5,
+  CONTAIN_COAST_REGIONS = 4,
+  // Lake regions straddle a sink lake's edge or a placed pond's rim.
+  CONTAIN_LAKE_REGIONS = 4,
+  CONTAIN_POND_REACH = 24,
   // River regions sit on links whose upstream level lies at least this far
   // above the sea, found on rings of river cells around the origin.
   CONTAIN_RIVER_MIN_LEVEL = 3,
@@ -1123,6 +1127,55 @@ static int FindContainRegions(uint64_t Seed,
       }
     }
   }
+  // Lakes: a placed pond's rim first, then sink lake edges (between a lake
+  // node and a neighbour outside that lake).
+  const int LAKE_END = Found + CONTAIN_LAKE_REGIONS;
+  for (int Ring = 0; Ring <= CONTAIN_POND_REACH && Found == COAST_END; Ring++) {
+    for (int Dx = -Ring; Dx <= Ring && Found == COAST_END; Dx++) {
+      for (int Dz = -Ring; Dz <= Ring && Found == COAST_END; Dz++) {
+        int X = 0;
+        int Z = 0;
+        float Radius = 0.0F;
+        if ((abs(Dx) == Ring || abs(Dz) == Ring) &&
+            RiverPondAt(Dx, Dz, Seed, &X, &Z, &Radius)) {
+          Origins[Found][0] = FloorDivChunk(X + (int)Radius) - (CONTAIN_REGION_SIDE / 2);
+          Origins[Found][1] = FloorDivChunk(Z) - (CONTAIN_REGION_SIDE / 2);
+          Found++;
+        }
+      }
+    }
+  }
+  int Ponds = Found - COAST_END;
+  for (int Ring = 0; Ring <= CONTAIN_RIVER_REACH && Found < LAKE_END; Ring++) {
+    for (int Dx = -Ring; Dx <= Ring && Found < LAKE_END; Dx++) {
+      for (int Dz = -Ring; Dz <= Ring && Found < LAKE_END; Dz++) {
+        if (abs(Dx) != Ring && abs(Dz) != Ring) {
+          continue;
+        }
+        RiverNodeInfo Node = RiverNodeAt(Dx, Dz, Seed);
+        if (Node.LakeLevel == RIVER_NO_WATER) {
+          continue;
+        }
+        for (int Side = 0; Side < 4; Side++) {
+          const int SIDE_X[4] = {1, -1, 0, 0};
+          const int SIDE_Z[4] = {0, 0, 1, -1};
+          RiverNodeInfo Near = RiverNodeAt(Dx + SIDE_X[Side], Dz + SIDE_Z[Side], Seed);
+          if (Near.Ocean || (Near.LakeCellX == Node.LakeCellX &&
+                             Near.LakeCellZ == Node.LakeCellZ &&
+                             Near.LakeLevel == Node.LakeLevel)) {
+            continue;
+          }
+          Origins[Found][0] = FloorDivChunk((Node.X + Near.X) / 2) - (CONTAIN_REGION_SIDE / 2);
+          Origins[Found][1] = FloorDivChunk((Node.Z + Near.Z) / 2) - (CONTAIN_REGION_SIDE / 2);
+          Found++;
+          break;
+        }
+      }
+    }
+  }
+  LogInfo("WORLDGEN_TEST: containment regions: 1 deep sea, %d coast, %d lake "
+          "(%d pond rim, %d sink lake edge), then rivers",
+          COAST_END - 1, Found - COAST_END, Ponds, Found - COAST_END - Ponds);
   // River channels: the region centred on a link's via point, which lies on
   // the channel, every other river cell along the search rings so the
   // regions spread over different rivers, steps and confluences.
@@ -1310,12 +1363,15 @@ static bool SameNode(const RiverNodeInfo *A, const RiverNodeInfo *B) {
          A->HasDown == B->HasDown && A->DownCellX == B->DownCellX &&
          A->DownCellZ == B->DownCellZ && A->ViaX == B->ViaX && A->ViaZ == B->ViaZ &&
          A->Shore == B->Shore && A->Drains == B->Drains &&
-         A->Accumulation == B->Accumulation && A->Water == B->Water;
+         A->Accumulation == B->Accumulation && A->Water == B->Water &&
+         A->RouteLake == B->RouteLake && A->LakeLevel == B->LakeLevel &&
+         A->LakeCellX == B->LakeCellX && A->LakeCellZ == B->LakeCellZ;
 }
 
 static bool SameColumn(const RiverColumn *A, const RiverColumn *B) {
   if (A->Water != B->Water || A->Edge != B->Edge || A->Count != B->Count ||
-      A->Bed != B->Bed) {
+      A->Bed != B->Bed || A->Lake != B->Lake || A->LakeId != B->LakeId ||
+      A->LakeEdge != B->LakeEdge) {
     return false;
   }
   for (int Idx = 0; Idx < A->Count; Idx++) {

@@ -122,8 +122,11 @@ static BlockID DeterminePaletteBlock(const BiomeType *Biome, int Depth,
     if (GlobalY > WaterLevel + 1) {
       return (BlockID)Biome->SurfaceBlockId;
     }
-    return (Bed != RIVER_BED_NONE) ? Base->BedIds[Bed]
-                                   : (BlockID)Biome->UnderwaterBlockId;
+    // River and lake beds only under the water; the row above it keeps the
+    // biome's shore block.
+    return (Bed != RIVER_BED_NONE && GlobalY <= WaterLevel)
+               ? Base->BedIds[Bed]
+               : (BlockID)Biome->UnderwaterBlockId;
   }
   return (BlockID)Biome->SubsurfaceBlockId;
 }

@@ -979,6 +979,7 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
   Shape.ShellDepth = 0.0F;
   Shape.WaterLevel = 0.0F;
   Shape.Bed = RIVER_BED_NONE;
+  Shape.Levee = 0.0F;
   return Shape;
 }
 
@@ -1004,13 +1005,14 @@ static void ApplyRiver(int LatticeX, int LatticeZ, uint64_t Seed, float Coast,
   Shape->WaterLevel = WaterOfRiver(&River);
   Shape->Bed = (int)River.Bed;
   float ShellWater = Shape->WaterLevel;
+  Shape->Levee = 0.0F;
   if (River.Count > 0) {
     bool Capped = false;
     float Carved = RiverCarveBase(&River, Shape->Base, &Capped);
     RiverCountCarve(Carved < Shape->Base, Capped);
     Shape->Base = Carved;
-    Shape->Variation *= RiverVariationScale(&River);
   }
+  Shape->Variation *= RiverVariationScale(&River);
   if (RiverColumnNearChannel(&River)) {
     int Near = RiverWaterNear(LatticeX, LatticeZ, Seed);
     if (Near != RIVER_NO_WATER && (float)Near > Shape->WaterLevel) {
@@ -1018,7 +1020,9 @@ static void ApplyRiver(int LatticeX, int LatticeZ, uint64_t Seed, float Coast,
       // just above that level; a dry column is a bank.
       float Margin = (River.Water != RIVER_NO_WATER) ? RiverSillMargin()
                                                      : RiverBankMargin();
-      Shape->Base = fmaxf(Shape->Base, (float)Near + Margin);
+      float Raised = fmaxf(Shape->Base, (float)Near + Margin);
+      Shape->Levee = Raised - Shape->Base;
+      Shape->Base = Raised;
       ShellWater = (float)Near;
     }
   }
@@ -1027,10 +1031,10 @@ static void ApplyRiver(int LatticeX, int LatticeZ, uint64_t Seed, float Coast,
   // Caves are not part of the river valleys: a channel can lie deep where it
   // fills a hollow, so no cave opens within a valley above its level minus
   // RIVER_CAVE_CLEARANCE.
-  if (River.Count > 0) {
+  if (River.Count > 0 || RiverColumnNearChannel(&River)) {
     const float RIVER_CAVE_CLEARANCE = 128.0F;
-    float Level = fmaxf(ShellWater, (float)River.Channels[0].Water);
-    for (int Idx = 1; Idx < River.Count && Idx < RIVER_COLUMN_CHANNELS; Idx++) {
+    float Level = ShellWater;
+    for (int Idx = 0; Idx < River.Count && Idx < RIVER_COLUMN_CHANNELS; Idx++) {
       Level = fmaxf(Level, (float)River.Channels[Idx].Water);
     }
     Shape->ShellDepth = fmaxf(Shape->ShellDepth,

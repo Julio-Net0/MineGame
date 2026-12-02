@@ -146,6 +146,14 @@ static const AgreementMinimums AGREEMENT_MINIMUMS[] = {
      .Surface = {0.0, 88.0, 86.0, 78.0},
      .TreeOccupancy = {0.0, 97.0, 95.5, 94.0},
      .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
+    // Lakes (B3b) fill hollows of the spawn lowland.
+    {.Version = 12,
+     .Occupancy = {0.0, 95.0, 95.0, 95.0},
+     .TopExact = {0.0, 95.0, 95.0, 90.0},
+     .TopNear = {0.0, 98.0, 98.0, 98.0},
+     .Surface = {0.0, 88.0, 86.0, 78.0},
+     .TreeOccupancy = {0.0, 97.0, 95.5, 94.0},
+     .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
 };
 
 static const AgreementMinimums *FindAgreementMinimums(void) {

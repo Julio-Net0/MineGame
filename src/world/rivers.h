@@ -43,6 +43,9 @@ enum {
   RIVER_MAX_CURVE_POINTS = 40
 };
 
+// Lake ids of placed ponds carry this bit; sink lakes' do not.
+#define RIVER_POND_ID_BIT UINT32_C(0x80000000)
+
 typedef enum {
   RIVER_BED_NONE = 0,
   RIVER_BED_SAND,
@@ -69,6 +72,12 @@ typedef struct {
   int Count;
   RiverChannel Channels[RIVER_COLUMN_CHANNELS];
   RiverBed Bed;
+  // Whether the column lies in a lake (a sink lake's basin or a placed pond),
+  // which one, and the signed distance to the nearest lake boundary (negative
+  // inside, very large with no lake near).
+  bool Lake;
+  uint32_t LakeId;
+  float LakeEdge;
 } RiverColumn;
 
 void InitRivers(void);
@@ -85,6 +94,16 @@ bool RiversLoaded(void);
 // The river at a lattice column whose coast distance is Coast.
 RiverColumn SampleRiverColumn(int LatticeX, int LatticeZ, uint64_t Seed,
                               float Coast);
+
+// The placed pond of pond grid cell (GridX, GridZ), when it has one: its
+// centre and radius in blocks.
+bool RiverPondAt(int GridX, int GridZ, uint64_t Seed, int *OutX, int *OutZ,
+                 float *OutRadius);
+
+// Whether a lattice column lies in a lake (as SampleRiverColumn), and its
+// level and id, without the channels: cheap for maps.
+bool RiverLakeAt(int LatticeX, int LatticeZ, uint64_t Seed, int *OutLevel,
+                 uint32_t *OutId);
 
 // The same, reading the coast distance only when the column is not memoised.
 RiverColumn SampleRiverColumnAt(int LatticeX, int LatticeZ, uint64_t Seed);
@@ -123,8 +142,14 @@ typedef struct {
   float Coast;
   float Potential;
   bool Ocean;
-  // Flow set by a sink's path rather than steepest descent.
+  // Flow set by a sink's path rather than steepest descent, and whether that
+  // sink fills to a lake (no gorge).
   bool Routed;
+  bool RouteLake;
+  // The sink lake holding the node (RIVER_NO_WATER when none) and its sink.
+  int LakeLevel;
+  int LakeCellX;
+  int LakeCellZ;
   // Downstream node, when HasDown, the middle point of the link's route and
   // the share of its curve's length before the coast (1 unless it runs into
   // the sea).
@@ -141,6 +166,21 @@ typedef struct {
 } RiverNodeInfo;
 
 RiverNodeInfo RiverNodeAt(int CellX, int CellZ, uint64_t Seed);
+
+typedef enum {
+  RIVER_SINK_NOT = 0,
+  // A sink with no lower node within its reach.
+  RIVER_SINK_ENDORHEIC,
+  // Resolved, but its pour point lies too low (or not above it) for a lake.
+  RIVER_SINK_DRY,
+  RIVER_SINK_LAKE,
+  // Resolved, but its basin is too large or deep: its path cuts a gorge.
+  RIVER_SINK_OVERSIZED
+} RiverSinkState;
+
+// What the node at (CellX, CellZ) is as a sink, and its basin's node count.
+RiverSinkState RiverSinkAt(int CellX, int CellZ, uint64_t Seed,
+                           int *OutBasinNodes);
 
 int RiverCellSize(void);
 int RiverSourceAccumulation(void);
