@@ -12,6 +12,7 @@
 #include "world/chunk.h"
 #include "world/feature.h"
 #include "world/prefab.h"
+#include "world/relief.h"
 #include "world/shape_modifiers.h"
 #include "world/stone_filler.h"
 #include "world/surface.h"
@@ -470,7 +471,7 @@ static const float SHAPE_QUANTILES[SHAPE_QUANTILE_COUNT] = {0.05F, 0.25F, 0.5F,
                                                             0.75F, 0.95F};
 static const char *const SHAPE_COORD_KEYS[SHAPE_COORD_COUNT] = {
     "continentalness", "erosion", "weirdness", "peaksValleys", "coast",
-    "continentalnessNoise"};
+    "relief",          "ruggedness", "mountain"};
 
 typedef struct {
   float Quantiles[SHAPE_COORD_COUNT][SHAPE_QUANTILE_COUNT];
@@ -924,7 +925,8 @@ enum {
   ATLAS_BATHY_STOPS = 4,
   // Islands per 64k x 64k blocks.
   ATLAS_DENSITY_SIDE = 65536,
-  ATLAS_INITIAL_COMPONENTS = 1024
+  ATLAS_INITIAL_COMPONENTS = 1024,
+  ATLAS_RUGGED_STOPS = 4
 };
 
 static const double ATLAS_PI = 3.14159265358979323846;
@@ -947,6 +949,17 @@ static const double ATLAS_P90 = 0.9;
 static const double ATLAS_P95 = 0.95;
 static const double ATLAS_P99 = 0.99;
 static const double ATLAS_MICROS_PER_SECOND = 1000000.0;
+// Relief metrics: land above this height (blocks), plains below the first
+// ruggedness, mountain belts at or above the second, and belts narrower than
+// the minimum equivalent diameter (blocks) left out of the belt quantiles.
+static const int ATLAS_HIGH_LAND = 200;
+// The top of the land histogram, in finer bins, where a height cap would show
+// as a pile-up.
+static const int ATLAS_TOP_BAND_FROM = 380;
+static const int ATLAS_TOP_BAND_BIN = 8;
+static const float ATLAS_PLAINS_RUGGEDNESS = 0.05F;
+static const float ATLAS_BELT_RUGGEDNESS = 0.5F;
+static const double ATLAS_BELT_MIN_DIAMETER = 1000.0;
 
 static const char *const ATLAS_OCEAN_DEFINITION =
     "preliminary surface <= SEA_LEVEL at the biome-cell centre of the pixel";
@@ -961,6 +974,8 @@ typedef struct {
   int *Surface;
   // Signed coast distance of the continent field at the sampled column.
   float *Coast;
+  // Ruggedness G (before the land ramp) at the sampled column.
+  float *Rugged;
   unsigned char *Land;
   unsigned char *Biome;
 } AtlasGrid;
@@ -1038,6 +1053,7 @@ static void *AtlasSampleRows(void *Arg) {
       size_t Cell = AtlasCell(Grid, Px, Pz);
       Grid->Surface[Cell] = Surface;
       Grid->Coast[Cell] = SampleCoastDistance(X, Z, Grid->Seed);
+      Grid->Rugged[Cell] = SampleRuggedness(X, Z, Grid->Seed);
       Grid->Land[Cell] = (Surface > SEA_LEVEL) ? 1U : 0U;
       if (Grid->Biomes) {
         Grid->Biome[Cell] =
@@ -1169,9 +1185,36 @@ static PreviewColor AtlasBiomeColor(const AtlasGrid *Grid, int Px, int Pz) {
   return BiomePreviewColor((int)Grid->Biome[AtlasCell(Grid, Px, Pz)]);
 }
 
+// Ruggedness over land, plains green through foothill brown to mountain-belt
+// white, with the belt threshold drawn darker; sea stays flat blue.
+static PreviewColor AtlasRuggedColor(const AtlasGrid *Grid, int Px, int Pz) {
+  static const AtlasColorStop RAMP[ATLAS_RUGGED_STOPS] = {
+      {0.0F, {70, 150, 70}},
+      {0.25F, {160, 165, 90}},
+      {0.5F, {150, 100, 60}},
+      {1.0F, {245, 240, 235}}};
+  const PreviewColor OCEAN = {20, 50, 140};
+  const float EDGE_SHADE = 0.6F;
+  size_t Cell = AtlasCell(Grid, Px, Pz);
+  if (!Grid->Land[Cell]) {
+    return OCEAN;
+  }
+  float Rugged = Grid->Rugged[Cell];
+  PreviewColor Color = LerpStops(RAMP, ATLAS_RUGGED_STOPS, Rugged);
+  bool Belt = Rugged >= ATLAS_BELT_RUGGEDNESS;
+  int Right = ClampInt(Px + 1, 0, Grid->Side - 1);
+  int Down = ClampInt(Pz + 1, 0, Grid->Side - 1);
+  bool Edge = Belt != (Grid->Rugged[AtlasCell(Grid, Right, Pz)] >=
+                       ATLAS_BELT_RUGGEDNESS) ||
+              Belt != (Grid->Rugged[AtlasCell(Grid, Px, Down)] >=
+                       ATLAS_BELT_RUGGEDNESS);
+  return Edge ? ScaleColor(Color, EDGE_SHADE) : Color;
+}
+
 static const AtlasLayer ATLAS_LAYERS[] = {
     {"mask", false, AtlasMaskColor},
     {"relief", false, AtlasReliefColor},
+    {"rugged", false, AtlasRuggedColor},
     {"biome", true, AtlasBiomeColor},
 };
 
@@ -1709,13 +1752,17 @@ static bool AtlasAddHeight(cJSON *Node, const AtlasGrid *Grid) {
   int LandCount = 0;
   int SeaCount = 0;
   int LandMax = SEA_LEVEL;
+  size_t LandMaxCell = 0;
   int SeaMin = SEA_LEVEL;
   for (size_t Cell = 0; Cell < Count; Cell++) {
     int Surface = Grid->Surface[Cell];
     int Bin = Surface + ATLAS_HEIGHT_OFFSET;
     Bins[ClampInt(Bin, 0, ATLAS_HEIGHT_BINS - 1)]++;
     if (Grid->Land[Cell]) {
-      LandMax = (LandCount == 0 || Surface > LandMax) ? Surface : LandMax;
+      if (LandCount == 0 || Surface > LandMax) {
+        LandMax = Surface;
+        LandMaxCell = Cell;
+      }
       LandCount++;
     } else {
       SeaMin = (SeaCount == 0 || Surface < SeaMin) ? Surface : SeaMin;
@@ -1733,6 +1780,40 @@ static bool AtlasAddHeight(cJSON *Node, const AtlasGrid *Grid) {
       Node, "landP99",
       HistogramQuantile(Bins, SeaTop, ATLAS_HEIGHT_BINS, LandCount, ATLAS_P99));
   cJSON_AddNumberToObject(Node, "landMax", LandMax);
+  // Block column at the centre of the highest land pixel.
+  int MaxPx = (int)(LandMaxCell % (size_t)Grid->Side);
+  int MaxPz = (int)(LandMaxCell / (size_t)Grid->Side);
+  int HalfStep = Grid->Step / 2;
+  int MaxX = Grid->OriginX + (MaxPx * Grid->Step) + HalfStep;
+  int MaxZ = Grid->OriginZ + (MaxPz * Grid->Step) + HalfStep;
+  cJSON_AddNumberToObject(Node, "landMaxX", MaxX);
+  cJSON_AddNumberToObject(Node, "landMaxZ", MaxZ);
+  cJSON *TopBand = cJSON_CreateObject();
+  cJSON *TopShares = cJSON_CreateArray();
+  if (TopBand != NULL && TopShares != NULL) {
+    cJSON_AddNumberToObject(TopBand, "from", ATLAS_TOP_BAND_FROM);
+    cJSON_AddNumberToObject(TopBand, "binSize", ATLAS_TOP_BAND_BIN);
+    for (int First = ATLAS_TOP_BAND_FROM + ATLAS_HEIGHT_OFFSET;
+         First + ATLAS_TOP_BAND_BIN <= ATLAS_HEIGHT_BINS;
+         First += ATLAS_TOP_BAND_BIN) {
+      int Sum = 0;
+      for (int Bin = First; Bin < First + ATLAS_TOP_BAND_BIN; Bin++) {
+        Sum += Bins[Bin];
+      }
+      if (First - ATLAS_HEIGHT_OFFSET > LandMax) {
+        break;
+      }
+      cJSON_AddItemToArray(
+          TopShares,
+          cJSON_CreateNumber((LandCount > 0) ? (double)Sum / LandCount : 0.0));
+    }
+    cJSON_AddItemToObject(TopBand, "landShares", TopShares);
+    TopShares = NULL;
+    cJSON_AddItemToObject(Node, "landTopBand", TopBand);
+    TopBand = NULL;
+  }
+  cJSON_Delete(TopBand);
+  cJSON_Delete(TopShares);
   cJSON_AddNumberToObject(
       Node, "seaP50", HistogramQuantile(Bins, 0, SeaTop, SeaCount, ATLAS_P50));
   cJSON_AddNumberToObject(Node, "seaMin", SeaMin);
@@ -1870,11 +1951,146 @@ static bool AtlasAddCoast(cJSON *Node, const AtlasGrid *Grid) {
   return true;
 }
 
+// Second moments of one belt component, for its principal axes.
+typedef struct {
+  double Count;
+  double SumX;
+  double SumZ;
+  double SumXX;
+  double SumZZ;
+  double SumXZ;
+} AtlasMoments;
+
+// Length of a belt along its principal axis (the full extent of a uniform
+// bar, sqrt(12 * largest variance)), in blocks; its width is its area over
+// that length, which stays right for a curved belt.
+static double BeltLength(const AtlasMoments *Moments, int Step) {
+  const double BAR_FACTOR = 12.0;
+  const double HALF = 0.5;
+  double Count = Moments->Count;
+  double MeanX = Moments->SumX / Count;
+  double MeanZ = Moments->SumZ / Count;
+  double Vxx = (Moments->SumXX / Count) - (MeanX * MeanX);
+  double Vzz = (Moments->SumZZ / Count) - (MeanZ * MeanZ);
+  double Vxz = (Moments->SumXZ / Count) - (MeanX * MeanZ);
+  double Mid = HALF * (Vxx + Vzz);
+  double Spread = sqrt((HALF * (Vxx - Vzz) * HALF * (Vxx - Vzz)) + (Vxz * Vxz));
+  return sqrt(BAR_FACTOR * (Mid + Spread)) * (double)Step;
+}
+
+// Land height and ruggedness: the share of land above ATLAS_HIGH_LAND, plains
+// and belt shares, and the mountain belts (land at or above the belt
+// ruggedness, 8-connected) with their length, width and elongation quantiles
+// weighted by area.
+static bool AtlasAddRelief(cJSON *Node, const AtlasGrid *Grid) {
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  unsigned char *Class = (unsigned char *)calloc(Count, 1);
+  int *Labels = (int *)malloc(Count * sizeof(int));
+  int *Stack = (int *)malloc(Count * sizeof(int));
+  AtlasComponents Comps = {NULL, 0, 0};
+  bool Ok = Class != NULL && Labels != NULL && Stack != NULL;
+  int LandCount = 0;
+  int HighCount = 0;
+  int PlainsCount = 0;
+  int BeltCount = 0;
+  for (int Pz = 0; Ok && Pz < Grid->Side; Pz++) {
+    for (int Px = 0; Px < Grid->Side; Px++) {
+      size_t Cell = AtlasCell(Grid, Px, Pz);
+      bool Land = Grid->Land[Cell] != 0;
+      bool Belt = Land && Grid->Rugged[Cell] >= ATLAS_BELT_RUGGEDNESS;
+      Class[Cell] = Belt ? 1U : 0U;
+      LandCount += Land ? 1 : 0;
+      HighCount += (Land && Grid->Surface[Cell] > ATLAS_HIGH_LAND) ? 1 : 0;
+      PlainsCount +=
+          (Land && Grid->Rugged[Cell] < ATLAS_PLAINS_RUGGEDNESS) ? 1 : 0;
+      BeltCount += Belt ? 1 : 0;
+    }
+  }
+  Ok = Ok && LabelComponents(Grid->Side, Class, 0, ATLAS_ALL_NEIGHBORS, Labels,
+                             Stack, &Comps);
+  AtlasMoments *Moments = NULL;
+  if (Ok) {
+    Moments = (AtlasMoments *)calloc((size_t)Comps.Count + 1, sizeof(AtlasMoments));
+    Ok = Moments != NULL;
+  }
+  if (Ok) {
+    for (int Pz = 0; Pz < Grid->Side; Pz++) {
+      for (int Px = 0; Px < Grid->Side; Px++) {
+        int Label = Labels[AtlasCell(Grid, Px, Pz)];
+        if (Label < 0) {
+          continue;
+        }
+        AtlasMoments *Item = &Moments[Label];
+        double X = (double)Px;
+        double Z = (double)Pz;
+        Item->Count += 1.0;
+        Item->SumX += X;
+        Item->SumZ += Z;
+        Item->SumXX += X * X;
+        Item->SumZZ += Z * Z;
+        Item->SumXZ += X * Z;
+      }
+    }
+    double Land = (LandCount > 0) ? (double)LandCount : 1.0;
+    cJSON_AddNumberToObject(Node, "landAbove200", (double)HighCount / Land);
+    cJSON_AddNumberToObject(Node, "plainsShare", (double)PlainsCount / Land);
+    cJSON_AddNumberToObject(Node, "beltShare", (double)BeltCount / Land);
+    AtlasPatch *Lengths = (AtlasPatch *)malloc(((size_t)Comps.Count + 1) * sizeof(AtlasPatch));
+    AtlasPatch *Widths = (AtlasPatch *)malloc(((size_t)Comps.Count + 1) * sizeof(AtlasPatch));
+    AtlasPatch *Ratios = (AtlasPatch *)malloc(((size_t)Comps.Count + 1) * sizeof(AtlasPatch));
+    Ok = Lengths != NULL && Widths != NULL && Ratios != NULL;
+    int Belts = 0;
+    for (int Idx = 0; Ok && Idx < Comps.Count; Idx++) {
+      int Area = Comps.Items[Idx].Area;
+      if (EquivalentDiameter(Area, Grid->Step) < ATLAS_BELT_MIN_DIAMETER) {
+        continue;
+      }
+      double Blocks = (double)Area * (double)Grid->Step * (double)Grid->Step;
+      double Length = BeltLength(&Moments[Idx], Grid->Step);
+      double Width = Blocks / Length;
+      Lengths[Belts] = (AtlasPatch){Length, Blocks};
+      Widths[Belts] = (AtlasPatch){Width, Blocks};
+      Ratios[Belts] = (AtlasPatch){Length / Width, Blocks};
+      Belts++;
+    }
+    if (Ok) {
+      cJSON *BeltNode = cJSON_CreateObject();
+      if (BeltNode != NULL) {
+        cJSON_AddNumberToObject(BeltNode, "ruggedness", ATLAS_BELT_RUGGEDNESS);
+        cJSON_AddNumberToObject(BeltNode, "minEqDiameter", ATLAS_BELT_MIN_DIAMETER);
+        cJSON_AddNumberToObject(BeltNode, "count", Belts);
+        qsort(Lengths, (size_t)Belts, sizeof(AtlasPatch), ComparePatches);
+        qsort(Widths, (size_t)Belts, sizeof(AtlasPatch), ComparePatches);
+        qsort(Ratios, (size_t)Belts, sizeof(AtlasPatch), ComparePatches);
+        cJSON_AddNumberToObject(BeltNode, "lengthP50ByArea",
+                                PatchQuantile(Lengths, Belts, ATLAS_P50, true));
+        cJSON_AddNumberToObject(BeltNode, "lengthP90ByArea",
+                                PatchQuantile(Lengths, Belts, ATLAS_P90, true));
+        cJSON_AddNumberToObject(BeltNode, "widthP50ByArea",
+                                PatchQuantile(Widths, Belts, ATLAS_P50, true));
+        cJSON_AddNumberToObject(BeltNode, "elongationP50ByArea",
+                                PatchQuantile(Ratios, Belts, ATLAS_P50, true));
+        cJSON_AddItemToObject(Node, "belts", BeltNode);
+      }
+    }
+    free(Lengths);
+    free(Widths);
+    free(Ratios);
+  }
+  free(Class);
+  free(Labels);
+  free(Stack);
+  free(Moments);
+  free(Comps.Items);
+  return Ok;
+}
+
 static const AtlasMetric ATLAS_METRICS[] = {
     {"ocean", false, AtlasAddOcean},
     {"land", false, AtlasAddLand},
     {"coast", false, AtlasAddCoast},
     {"height", false, AtlasAddHeight},
+    {"relief", false, AtlasAddRelief},
     {"slope", false, AtlasAddSlope},
     {"biomes", true, AtlasAddBiomes},
 };
@@ -1936,11 +2152,13 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   size_t Count = (size_t)Grid.Side * (size_t)Grid.Side;
   Grid.Surface = (int *)malloc(Count * sizeof(int));
   Grid.Coast = (float *)malloc(Count * sizeof(float));
+  Grid.Rugged = (float *)malloc(Count * sizeof(float));
   Grid.Land = (unsigned char *)malloc(Count);
   Grid.Biome = Biomes ? (unsigned char *)malloc(Count) : NULL;
   cJSON *Root = cJSON_CreateObject();
   cJSON *Layers = cJSON_CreateArray();
-  bool Ok = Grid.Surface != NULL && Grid.Coast != NULL && Grid.Land != NULL &&
+  bool Ok = Grid.Surface != NULL && Grid.Coast != NULL && Grid.Rugged != NULL &&
+            Grid.Land != NULL &&
             (!Biomes || Grid.Biome != NULL) && Root != NULL && Layers != NULL;
 
   if (Ok) {
@@ -1985,6 +2203,7 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   cJSON_Delete(Layers);
   free(Grid.Surface);
   free(Grid.Coast);
+  free(Grid.Rugged);
   free(Grid.Land);
   free(Grid.Biome);
   if (!Ok) {

@@ -1,0 +1,65 @@
+#ifndef WORLD_RELIEF_H
+#define WORLD_RELIEF_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// Land relief on top of the coast profile (worldgen v2):
+//
+// - Ruggedness G in [0, 1]: mostly long, bending mountain belts (a slow warped
+//   field folded as 1 - |n| and cut into segments), plus a few isolated
+//   massifs and a light coastal-range bias. G is 0 over the plains.
+// - Relief macro r in [-1, 1]: a signed field whose zero lines are the valley
+//   floors (future rivers); mountainness = (r^2 + r^4) / 2 rises between them,
+//   so ridges and valleys come out as one coherent network.
+// - Height = G * (uplift + mountainHeight * mountainness)
+//            + hills * (1 - mountainness), all faded in by a land ramp on the
+//   coast distance S, so open ocean gets none; hotspot-chain islands get a
+//   volcanic cone from their own coast distance.
+//
+// G changes over kilometres, so it is evaluated on a coarse grid and blended
+// bilinearly; that blend is the canonical value for every caller. Noise fields
+// live in assets/worldgen/noise.json, parameters in assets/worldgen/relief.json.
+// Written during startup, read-only afterwards.
+
+typedef struct {
+  // Height added to the coast profile, in blocks.
+  float Height;
+  // Ruggedness after the land ramp and coastal bias, [0, 1].
+  float Rugged;
+  // Rugged * mountainness, [0, 1]: how much of a column is mountain.
+  float Mountain;
+  // The relief macro r, [-1, 1].
+  float Macro;
+} ReliefSample;
+
+void InitRelief(void);
+
+// Relief noise fields from noise.json; missing entries keep defaults.
+void LoadReliefNoise(const char *FilePath);
+
+// Parameters from relief.json; a missing or rejected file leaves flat land
+// (no relief), with the reason logged.
+void LoadRelief(const char *FilePath);
+
+bool ReliefLoaded(void);
+
+// Ruggedness G before the land ramp and coastal bias, at a block column.
+float SampleRuggedness(int X, int Z, uint64_t Seed);
+
+// The relief at a block column whose final coast distance is Coast and whose
+// hotspot-chain coast distance is HotspotCoast (very negative off the chains).
+ReliefSample SampleRelief(int X, int Z, uint64_t Seed, float Coast,
+                          float HotspotCoast);
+
+// Soft ceiling on the final land height: unchanged up to capStart, then
+// compressed so it approaches capStart + capRange but never reaches it.
+float ReliefSoftCap(float Height);
+
+// Biome compatibility axes derived from the relief until climate v2 replaces
+// them: erosion falls from flat to rugged with Rugged, peaks-and-valleys
+// rises with Height.
+float ReliefErosionAxis(const ReliefSample *Sample);
+float ReliefPeaksValleysAxis(const ReliefSample *Sample);
+
+#endif

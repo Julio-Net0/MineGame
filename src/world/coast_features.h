@@ -34,7 +34,9 @@ void LoadCoastFeatures(const char *FilePath);
 bool CoastFeaturesLoaded(void);
 
 // S at block column (X, Z) with every feature applied, from the continent's
-// own coast distance there.
-float ApplyCoastFeatures(int X, int Z, uint64_t Seed, float ContinentCoast);
+// own coast distance there. *OutHotspotCoast receives the hotspot chains' S
+// on its own (very negative where no chain reaches), for their volcanic cones.
+float ApplyCoastFeatures(int X, int Z, uint64_t Seed, float ContinentCoast,
+                         float *OutHotspotCoast);
 
 #endif

@@ -120,6 +120,16 @@ static const AgreementMinimums AGREEMENT_MINIMUMS[] = {
      .Surface = {0.0, 88.0, 86.0, 78.0},
      .TreeOccupancy = {0.0, 97.5, 95.5, 94.0},
      .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
+    // Relief v2 leaves the spawn on forested lowland: surface blocks agree far
+    // better and the denser forest lowers tree occupancy a little. Measured
+    // L1/L2/L3: surface 99.7/99.6/99.3, tree occupancy 97.4/96.7/96.2.
+    {.Version = 9,
+     .Occupancy = {0.0, 95.0, 95.0, 95.0},
+     .TopExact = {0.0, 95.0, 95.0, 90.0},
+     .TopNear = {0.0, 98.0, 98.0, 98.0},
+     .Surface = {0.0, 88.0, 86.0, 78.0},
+     .TreeOccupancy = {0.0, 97.0, 95.5, 94.0},
+     .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
 };
 
 static const AgreementMinimums *FindAgreementMinimums(void) {

@@ -6,10 +6,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Large-scale terrain shape: four 2D fields (continentalness, erosion,
-// weirdness, and peaks-and-valleys derived from weirdness) feed nested cubic
-// Hermite splines that give, per lattice column, the terrain's base height and
-// how far 3D noise may displace it. Curves live in
+// Large-scale terrain shape: the coast distance and the land relief
+// (relief.h) feed nested cubic Hermite splines that give, per lattice column,
+// the coast profile under the relief and how far 3D noise may displace the
+// surface. Curves live in
 // assets/worldgen/terrain_shape.json and noise parameters in
 // assets/worldgen/noise.json; nothing here is compiled-in tuning beyond the
 // fallback used when a file is missing or rejected.
@@ -28,9 +28,10 @@ enum {
 #define TERRAIN_NOISE_BOUND 1.1F
 
 // The first four are the axes biome selection and the landform modifiers read.
-// Since worldgen v2 continentalness is no longer a noise of its own: the
-// "continentalness" spline derives it from the coast distance and the old
-// continentalness noise, so those readers keep working on giant continents.
+// Since worldgen v2 they are compatibility values until climate v2 replaces
+// them: the "continentalness" spline derives continentalness from the coast
+// distance, and erosion and peaks-and-valleys come from the relief
+// (relief.h), so those readers keep working on the new terrain.
 typedef enum {
   SHAPE_COORD_CONTINENTALNESS = 0,
   SHAPE_COORD_EROSION,
@@ -38,8 +39,12 @@ typedef enum {
   SHAPE_COORD_PEAKS_VALLEYS,
   // Signed distance to the nearest continent coast in blocks, positive inland.
   SHAPE_COORD_COAST,
-  // The v6 continentalness noise, now an inland detail input.
-  SHAPE_COORD_CONTINENTALNESS_NOISE,
+  // Relief height added to the coast profile, in blocks.
+  SHAPE_COORD_RELIEF,
+  // Ruggedness after the land ramp, [0, 1].
+  SHAPE_COORD_RUGGEDNESS,
+  // Ruggedness times mountainness, [0, 1].
+  SHAPE_COORD_MOUNTAIN,
   SHAPE_COORD_COUNT
 } ShapeCoordinate;
 
@@ -48,7 +53,7 @@ typedef struct {
 } ShapeCoords;
 
 typedef struct {
-  // Base height with jaggedness applied, in blocks.
+  // Base height (coast profile plus relief), in blocks.
   float Base;
   // How far, in blocks, 3D noise may push the surface up or down.
   float Variation;
@@ -88,8 +93,8 @@ float GetShapeFloorBound(void);
 // density probe all call it, so they cannot diverge.
 ColumnShape EvaluateColumnShape(int LatticeX, int LatticeZ, uint64_t Seed);
 
-// The same column before the landform modifiers (splines and jagged term only);
-// for tools and the self-test.
+// The same column before the landform modifiers (splines and relief only); for
+// tools and the self-test.
 ColumnShape EvaluateColumnShapeUnmodified(int LatticeX, int LatticeZ,
                                           uint64_t Seed);
 

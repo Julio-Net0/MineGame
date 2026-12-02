@@ -65,19 +65,45 @@
     "lacunarity": 2.0,
     "gain": 0.5
   },
-  "continentalness": {
-    "kind": "opensimplex2",
+  "reliefMacro": {
+    "kind": "gradient",
     "fractal": "fbm",
-    "octaves": 5,
-    "frequency": 0.0008,
+    "octaves": 4,
+    "wavelength": 3072,
+    "lacunarity": 2.0,
+    "gain": 0.5,
+    "warp": { "amplitude": 400, "wavelength": 2048, "octaves": 2, "lacunarity": 2.0, "gain": 0.5 }
+  },
+  "reliefBelt": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 3,
+    "wavelength": 32000,
+    "lacunarity": 2.0,
+    "gain": 0.45,
+    "warp": { "amplitude": 5000, "wavelength": 30000, "octaves": 2, "lacunarity": 2.0, "gain": 0.5 }
+  },
+  "reliefSegment": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 40000,
     "lacunarity": 2.0,
     "gain": 0.5
   },
-  "erosion": {
-    "kind": "opensimplex2",
+  "reliefMassif": {
+    "kind": "gradient",
     "fractal": "fbm",
-    "octaves": 4,
-    "frequency": 0.0015,
+    "octaves": 2,
+    "wavelength": 14000,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "reliefHills": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 3,
+    "wavelength": 640,
     "lacunarity": 2.0,
     "gain": 0.5
   },
@@ -86,14 +112,6 @@
     "fractal": "fbm",
     "octaves": 4,
     "frequency": 0.002,
-    "lacunarity": 2.0,
-    "gain": 0.5
-  },
-  "jagged": {
-    "kind": "opensimplex2",
-    "fractal": "fbm",
-    "octaves": 2,
-    "frequency": 0.035,
     "lacunarity": 2.0,
     "gain": 0.5
   },

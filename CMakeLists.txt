@@ -94,6 +94,7 @@ set(MINEGAME_SIM_SOURCES
   src/world/surface.c
   src/world/terrain_shape.c
   src/world/coast_features.c
+  src/world/relief.c
   src/world/shape_modifiers.c
   src/world/terrain_density.c
   src/world/cave_fields.c

@@ -620,39 +620,40 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # borders open cells, and frustum fallback for frames whose sight lines
     # reach the open sky above the loaded columns (most R=32 poses), which the
     # horizon cull then trims (R=16 after_walk, R=32 spawn and after_walk).
-    # Version 8 (islands, coast detail, continent size variety): the spawn
-    # sits on a mountain inland of its continent's coast; recorded from
-    # repeated identical runs.
-    8: {
+    # Version 9 (relief v2: mountain belts, valleys, hills): the spawn sits on
+    # forested lowland south of a mountain belt; recorded from repeated
+    # identical runs. The interact poses after the break look straight down a
+    # one-block shaft, so only the chunks under it render.
+    9: {
         8: {
-            "spawn": 321,
-            "far": 221,
-            "after_ticks": 221,
-            "landed": 221,
-            "after_walk": 89,
-            "after_break": 161,
-            "after_place": 161,
-            "after_jump": 161,
+            "spawn": 208,
+            "far": 115,
+            "after_ticks": 115,
+            "landed": 32,
+            "after_walk": 185,
+            "after_break": 2,
+            "after_place": 2,
+            "after_jump": 2,
         },
         16: {
-            "spawn": 976,
-            "far": 588,
-            "after_ticks": 588,
-            "landed": 791,
-            "after_walk": 1164,
-            "after_break": 476,
-            "after_place": 476,
-            "after_jump": 476,
+            "spawn": 620,
+            "far": 172,
+            "after_ticks": 172,
+            "landed": 64,
+            "after_walk": 1655,
+            "after_break": 2,
+            "after_place": 2,
+            "after_jump": 2,
         },
         32: {
-            "spawn": 2985,
-            "far": 798,
-            "after_ticks": 798,
-            "landed": 3662,
-            "after_walk": 2381,
-            "after_break": 816,
-            "after_place": 816,
-            "after_jump": 818,
+            "spawn": 2381,
+            "far": 172,
+            "after_ticks": 172,
+            "landed": 64,
+            "after_walk": 2442,
+            "after_break": 2,
+            "after_place": 2,
+            "after_jump": 2,
         },
     },
 }
@@ -1040,7 +1041,20 @@ BIOME_MAP_SIDE = 1024
 # 1.0, peak match 0.907, modifier agreement >= 0.961.
 # Version 8: 24 distinct biomes, largest land share 0.149 (Plains), ocean match
 # 1.0, peak match 0.93, modifier agreement >= 0.961.
+# Version 9 (relief v2): 24 distinct biomes, largest land share 0.188 (Plains),
+# ocean match 1.0, peak match 1.0, modifier agreement >= 0.859 (Badlands).
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    9: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Shattered Hills", "Desert"),
+        # Badlands (hot, rugged lowland) covers under 0.1% of the land since
+        # relief v2, so its agreement rests on a few hundred cells (0.859);
+        # the other landforms agree at 0.989 or better. Step B2b decides
+        # which landforms stay.
+        "modifierMinAgreement": 0.85,
+    },
     8: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1161,7 +1175,7 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
 # lower value (better merging) passes, a higher one means translucent faces
 # stopped merging.
 EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
-    8: {
+    9: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer
@@ -1169,10 +1183,10 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
         # translucent merging multiplies the count.
         # Nominal 6016.
         8: 6080,
-        # Nominal 12096.
-        16: 12160,
+        # Nominal 12084.
+        16: 12148,
         # Exact.
-        32: 39976,
+        32: 39940,
     },
 }
 

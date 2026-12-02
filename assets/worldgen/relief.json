@@ -1,0 +1,17 @@
+{
+  "landRamp": 500,
+  "macroScale": 2.6,
+  "ruggedness": {
+    "beltLow": 0.3, "beltHigh": 0.95, "beltPower": 3,
+    "segmentLow": -0.3, "segmentHigh": 0.0,
+    "massifLow": 0.55, "massifHigh": 0.7, "massifWeight": 0.75,
+    "coastalBias": 0.15, "coastalNear": 300, "coastalFar": 2500
+  },
+  "heights": {
+    "uplift": 135, "mountain": 490,
+    "hillsLow": 6, "hillsHigh": 30,
+    "capStart": 520, "capRange": 120
+  },
+  "islands": { "lift": 0.6, "maxLift": 200 },
+  "biomeShim": { "flatErosion": 0.6, "ruggedErosion": -0.8, "peakHeight": 280 }
+}

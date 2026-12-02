@@ -801,7 +801,7 @@ static float MaxWeightStep(int Index, int X, int Z, uint64_t Seed) {
 // lattice column has full weight. The cubes around its surface go through the
 // three-way comparison and, when MIXED, the probe and fluid checks.
 static bool CheckModifierRegions(SelfTestScratch *Scratch, uint64_t Seed) {
-  enum { SEARCH_CHUNKS = 192, SEARCH_STEP = 3 };
+  enum { SEARCH_CHUNKS = 1536, SEARCH_STEP = 12 };
   for (int Idx = 0; Idx < GetShapeModifierCount(); Idx++) {
     bool Found = false;
     for (int Ring = 0; Ring <= SEARCH_CHUNKS && !Found; Ring += SEARCH_STEP) {

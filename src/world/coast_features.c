@@ -460,8 +460,10 @@ static float HotspotIsland(const CoastState *State, int X, int Z,
 
 bool CoastFeaturesLoaded(void) { return GetCoastState()->Loaded; }
 
-float ApplyCoastFeatures(int X, int Z, uint64_t Seed, float ContinentCoast) {
+float ApplyCoastFeatures(int X, int Z, uint64_t Seed, float ContinentCoast,
+                         float *OutHotspotCoast) {
   const CoastState *State = GetCoastState();
+  *OutHotspotCoast = COAST_FLOOR;
   if (!State->Loaded) {
     return ContinentCoast;
   }
@@ -475,5 +477,7 @@ float ApplyCoastFeatures(int X, int Z, uint64_t Seed, float ContinentCoast) {
   Coast = fmaxf(Coast, NoiseIsland(State, COAST_FIELD_ARCHIPELAGO,
                                    &State->Archipelago, X, Z, Seed,
                                    ContinentCoast));
-  return fmaxf(Coast, HotspotIsland(State, X, Z, Seed, ContinentCoast));
+  float Hotspot = HotspotIsland(State, X, Z, Seed, ContinentCoast);
+  *OutHotspotCoast = Hotspot;
+  return fmaxf(Coast, Hotspot);
 }

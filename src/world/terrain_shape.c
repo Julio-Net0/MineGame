@@ -8,6 +8,7 @@
 #include "world/cave_fields.h"
 #include "world/chunk.h"
 #include "world/coast_features.h"
+#include "world/relief.h"
 #include "world/shape_modifiers.h"
 #include <math.h>
 #include <stdio.h>
@@ -27,10 +28,7 @@ enum {
 };
 
 typedef enum {
-  SHAPE_FIELD_CONTINENTALNESS = 0,
-  SHAPE_FIELD_EROSION,
-  SHAPE_FIELD_WEIRDNESS,
-  SHAPE_FIELD_JAGGED,
+  SHAPE_FIELD_WEIRDNESS = 0,
   SHAPE_FIELD_TERRAIN,
   SHAPE_FIELD_CONTINENT,
   SHAPE_FIELD_CHANNEL,
@@ -59,8 +57,7 @@ typedef struct {
   int PointCount;
   int BaseRoot;
   int VariationRoot;
-  int JaggedRoot;
-  // Continentalness from the coast distance and the continentalness noise.
+  // The biome axis continentalness, from the coast distance.
   int ContinentalnessRoot;
   float CeilingTaper;
   // Share of the world below the continent threshold.
@@ -103,18 +100,15 @@ static ShapeState *GetShapeState(void) {
 }
 
 static const char *const FIELD_KEYS[SHAPE_FIELD_COUNT] = {
-    "continentalness", "erosion", "weirdness",
-    "jagged",          "terrain", "continent",
-    "continentChannel", "continentSize"};
+    "weirdness", "terrain", "continent", "continentChannel", "continentSize"};
 
 static const uint64_t FIELD_SALTS[SHAPE_FIELD_COUNT] = {
-    0x5A4E0C0000000001ULL, 0x5A4E0C0000000002ULL, 0x5A4E0C0000000003ULL,
-    0x5A4E0C0000000004ULL, 0x5A4E0C0000000005ULL, 0x5A4E0C0000000006ULL,
+    0x5A4E0C0000000003ULL, 0x5A4E0C0000000005ULL, 0x5A4E0C0000000006ULL,
     0x5A4E0C0000000007ULL, 0x5A4E0C0000000008ULL};
 
 static const char *const COORD_NAMES[SHAPE_COORD_COUNT] = {
-    "continentalness", "erosion",  "weirdness",
-    "peaks_valleys",   "coast",    "continentalness_noise"};
+    "continentalness", "erosion", "weirdness",  "peaks_valleys",
+    "coast",           "relief",  "ruggedness", "mountain"};
 
 // ---------------------------------------------------------------------------
 // Noise fields
@@ -125,10 +119,7 @@ static void InstallDefaultFields(ShapeState *State) {
     int Octaves;
     float Frequency;
     bool ImproveXZ;
-  } DEFAULTS[SHAPE_FIELD_COUNT] = {{5, 0.0008F, false},
-                                   {4, 0.0015F, false},
-                                   {4, 0.002F, false},
-                                   {2, 0.08F, false},
+  } DEFAULTS[SHAPE_FIELD_COUNT] = {{4, 0.002F, false},
                                    {4, 0.012F, true},
                                    {5, 1.0F / 28000.0F, false},
                                    {3, 1.0F / 48000.0F, false},
@@ -333,7 +324,7 @@ static void SetDefaultContinent(ShapeData *Data) {
 }
 
 // Fallback when terrain_shape.json is missing or rejected: oceans off the
-// coast rising to low land inland, constant variation, no jags.
+// coast rising to low land inland, constant variation.
 static void InstallDefaultShape(ShapeData *Data) {
   const float COAST_LOCATIONS[] = {-3000.0F, -800.0F, 0.0F, 400.0F, 3000.0F};
   const float HEIGHTS[] = {-120.0F, -40.0F, 2.0F, 12.0F, 40.0F};
@@ -348,7 +339,6 @@ static void InstallDefaultShape(ShapeData *Data) {
   Data->BaseRoot = AddPointSpline(Data, SHAPE_COORD_COAST, COAST_LOCATIONS,
                                   HEIGHTS, BASE_POINTS);
   Data->VariationRoot = AddConstantSpline(Data, DEFAULT_VARIATION);
-  Data->JaggedRoot = AddConstantSpline(Data, 0.0F);
   Data->ContinentalnessRoot =
       AddPointSpline(Data, SHAPE_COORD_COAST, COMPAT_LOCATIONS, COMPAT_VALUES,
                      COMPAT_POINTS);
@@ -532,9 +522,9 @@ static bool ParseContinent(const cJSON *Json, ShapeData *Data,
 
 static bool ParseShapeFile(const cJSON *Json, ShapeData *Data,
                            const char *FilePath) {
-  const char *const ROOT_KEYS[] = {"baseHeight", "variation", "jaggedness",
+  const char *const ROOT_KEYS[] = {"baseHeight", "variation",
                                    "continentalness"};
-  int *Roots[] = {&Data->BaseRoot, &Data->VariationRoot, &Data->JaggedRoot,
+  int *Roots[] = {&Data->BaseRoot, &Data->VariationRoot,
                   &Data->ContinentalnessRoot};
 
   memset(Data, 0, sizeof(*Data));
@@ -891,7 +881,8 @@ static int FloorDivInt(int Value, int Step) {
 // nodes around the column. The continent and channel fields vary over
 // kilometres, so the blend differs from a per-column evaluation by a small
 // fraction of a block, while one evaluation now serves a whole grid cell.
-float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed) {
+static float CoastDistanceParts(int GlobalX, int GlobalZ, uint64_t Seed,
+                                float *OutHotspotCoast) {
   const ShapeState *State = GetShapeState();
   int NodeX = FloorDivInt(GlobalX, COAST_GRID_STEP);
   int NodeZ = FloorDivInt(GlobalZ, COAST_GRID_STEP);
@@ -902,9 +893,15 @@ float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed) {
                     CoastNodeCached(State, NodeX + 1, NodeZ, Seed),
                     CoastNodeCached(State, NodeX, NodeZ + 1, Seed),
                     CoastNodeCached(State, NodeX + 1, NodeZ + 1, Seed), Fx, Fz);
-  float Coast = ApplyCoastFeatures(GlobalX, GlobalZ, Seed, Continent);
+  float Coast =
+      ApplyCoastFeatures(GlobalX, GlobalZ, Seed, Continent, OutHotspotCoast);
   float Clamp = State->Data.CoastClamp;
   return fminf(fmaxf(Coast, -Clamp), Clamp);
+}
+
+float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed) {
+  float HotspotCoast = 0.0F;
+  return CoastDistanceParts(GlobalX, GlobalZ, Seed, &HotspotCoast);
 }
 
 ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
@@ -915,18 +912,18 @@ ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
       NoiseSample2D(State->Fields[SHAPE_FIELD_WEIRDNESS], Seed, X, Z);
 
   ShapeCoords Coords;
-  Coords.Values[SHAPE_COORD_COAST] = SampleCoastDistance(GlobalX, GlobalZ, Seed);
-  Coords.Values[SHAPE_COORD_CONTINENTALNESS_NOISE] =
-      NoiseSample2D(State->Fields[SHAPE_FIELD_CONTINENTALNESS], Seed, X, Z);
-  Coords.Values[SHAPE_COORD_EROSION] =
-      NoiseSample2D(State->Fields[SHAPE_FIELD_EROSION], Seed, X, Z);
+  float HotspotCoast = 0.0F;
+  float Coast = CoastDistanceParts(GlobalX, GlobalZ, Seed, &HotspotCoast);
+  ReliefSample Relief = SampleRelief(GlobalX, GlobalZ, Seed, Coast, HotspotCoast);
+  Coords.Values[SHAPE_COORD_COAST] = Coast;
+  Coords.Values[SHAPE_COORD_RELIEF] = Relief.Height;
+  Coords.Values[SHAPE_COORD_RUGGEDNESS] = Relief.Rugged;
+  Coords.Values[SHAPE_COORD_MOUNTAIN] = Relief.Mountain;
+  // Biome compatibility axes until climate v2: erosion from the ruggedness,
+  // peaks-and-valleys from the relief height.
+  Coords.Values[SHAPE_COORD_EROSION] = ReliefErosionAxis(&Relief);
   Coords.Values[SHAPE_COORD_WEIRDNESS] = Weirdness;
-  // Folds weirdness into ridges (PV = 1 at |W| = 2/3) and valleys (PV = -1 at
-  // W = 0): PV = 1 - |3|W| - 2|.
-  const float FOLD_SCALE = 3.0F;
-  const float FOLD_OFFSET = 2.0F;
-  Coords.Values[SHAPE_COORD_PEAKS_VALLEYS] =
-      1.0F - fabsf((FOLD_SCALE * fabsf(Weirdness)) - FOLD_OFFSET);
+  Coords.Values[SHAPE_COORD_PEAKS_VALLEYS] = ReliefPeaksValleysAxis(&Relief);
   // The continentalness spline never reads continentalness (checked at load),
   // so the placeholder is never seen.
   Coords.Values[SHAPE_COORD_CONTINENTALNESS] = 0.0F;
@@ -954,7 +951,7 @@ float GetShapeFloorBound(void) {
   return SplineMinimum(Data, Data->BaseRoot);
 }
 
-// Splines and the jagged term, before any landform modifier.
+// The coast profile spline plus the relief, before any landform modifier.
 static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
                                ShapeCoords *OutCoords) {
   const ShapeState *State = GetShapeState();
@@ -963,18 +960,9 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
   *OutCoords = Coords;
 
   ColumnShape Shape;
-  Shape.Base = EvaluateSpline(Data, Data->BaseRoot, &Coords);
+  Shape.Base = ReliefSoftCap(EvaluateSpline(Data, Data->BaseRoot, &Coords) +
+                             Coords.Values[SHAPE_COORD_RELIEF]);
   Shape.Variation = fmaxf(0.0F, EvaluateSpline(Data, Data->VariationRoot, &Coords));
-
-  float Jaggedness = fmaxf(0.0F, EvaluateSpline(Data, Data->JaggedRoot, &Coords));
-  if (Jaggedness > 0.0F) {
-    float Jag = NoiseSample2D(State->Fields[SHAPE_FIELD_JAGGED], Seed,
-                              (float)LatticeX, (float)LatticeZ);
-    // Half-negative: dips are gentler than spikes, which reads as peaks rather
-    // than noise.
-    const float DIP_SCALE = 0.5F;
-    Shape.Base += Jaggedness * ((Jag >= 0.0F) ? Jag : (Jag * DIP_SCALE));
-  }
   Shape.ShellDepth = 0.0F;
   Shape.WaterLevel = 0.0F;
   return Shape;
