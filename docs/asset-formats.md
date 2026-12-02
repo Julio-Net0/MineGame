@@ -235,7 +235,7 @@ Land and sea come from two `gradient` fields in `noise.json` and the `continent`
 - The continent's signed coast distance in blocks is `(v - t) / clamp(|grad v|, minGradient, maxGradient)`, clamped to `±coastClamp`, positive on land. The ceiling keeps the estimate from collapsing where the warp folds the field (false shallow bands far offshore). It is evaluated exactly on a 32-block grid and blended bilinearly between grid nodes.
 - The coast features of `coast.json` (below) then shape S per column. Every caller (shape, biomes, spawn, LOD, atlas) reads the result through `SampleCoastDistance`.
 
-The spline coordinates are `coast` (S), the relief scalars `relief` (relief height in blocks), `ruggedness` and `mountain` (both in `[0, 1]`, see `relief.json` below), `weirdness`, and the biome compatibility axes `continentalness`, `erosion` and `peaks_valleys`. The `continentalness` root spline maps `coast` to the continentalness axis that biome selection and the landform modifiers read; it may not read `continentalness` itself. `baseHeight` is the coast profile on `coast` (abyss, continental slope, shelf, shoreface, inland plains); the relief height is added to it, and the sum passes the relief's soft cap. `variation` (how far 3D noise moves the surface) stays at 2-6 blocks.
+The spline coordinates are `coast` (S), the relief scalars `relief` (relief height in blocks, gullies included), `ruggedness` and `mountain` (both in `[0, 1]`), `ridge` (the eroder's ridge/gully sign in `[-1, 1]`, see `relief.json` below), `weirdness`, and the biome compatibility axes `continentalness`, `erosion` and `peaks_valleys`. The `continentalness` root spline maps `coast` to the continentalness axis that biome selection and the landform modifiers read; it may not read `continentalness` itself. `baseHeight` is the coast profile on `coast` (abyss, continental slope, shelf, shoreface, inland plains); the relief height is added to it, and the sum passes the relief's soft cap. `variation` (how far 3D noise moves the surface) stays at 2-6 blocks.
 
 ### `assets/worldgen/relief.json`
 
@@ -251,7 +251,10 @@ Land relief on top of the coast profile, with its noise fields (`reliefMacro`, `
 | `ruggedness` | `beltLow`, `beltHigh`, `beltPower`, `segmentLow`, `segmentHigh`, `massifLow`, `massifHigh`, `massifWeight`, `coastalBias`, `coastalNear`, `coastalFar`. |
 | `heights` | Relief height = `G * (uplift + mountain * mountainness) + hills * (1 - mountainness)`, with the `reliefHills` amplitude running from `hillsLow` (G = 0) to `hillsHigh` (G = 1). Final land heights above `capStart` are compressed towards `capStart + capRange`. |
 | `islands` | Hotspot-chain islands get a cone of `lift` times their own S, at most `maxLift` blocks. |
+| `eroder` | Optional gully erosion with the slope-aligned eroder (`src/core/noise_eroder.h`): `maxPeriod` down to `minPeriod` (at least 16, the shape lattice limit), `amplitude` of the coarsest octave, `gain`, `flatK`, `cosDamping`, `feedback`, `jitter`. Its delta is multiplied by G * mountainness and skipped where that is at or below `minMask`; its host slope is the relief's analytic gradient. Biome axes use the relief before erosion. |
 | `biomeShim` | Until climate v2: erosion runs from `flatErosion` (G = 0) to `ruggedErosion` (G = 1); peaks-and-valleys reaches 0.7 at a relief height of `peakHeight`. |
+
+Landform modifiers in `assets/worldgen/shape_modifiers.json` may declare `ruggedness` and `ridge` ranges (`[min, max]` or `[min, max, fade]`) next to the climate axes, read from the same coordinates as the splines: spires stand only on eroder ridges (`ridge`), dunes only on plains (`ruggedness`).
 
 ### `assets/worldgen/coast.json`
 

@@ -620,11 +620,12 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # borders open cells, and frustum fallback for frames whose sight lines
     # reach the open sky above the loaded columns (most R=32 poses), which the
     # horizon cull then trims (R=16 after_walk, R=32 spawn and after_walk).
-    # Version 9 (relief v2: mountain belts, valleys, hills): the spawn sits on
-    # forested lowland south of a mountain belt; recorded from repeated
-    # identical runs. The interact poses after the break look straight down a
+    # Version 10 (relief v2: mountain belts, valleys, hills, gully erosion):
+    # the spawn sits on forested lowland south of a mountain belt, which the
+    # erosion leaves as version 9 had it; recorded from repeated identical
+    # runs. The interact poses after the break look straight down a
     # one-block shaft, so only the chunks under it render.
-    9: {
+    10: {
         8: {
             "spawn": 208,
             "far": 115,
@@ -1043,7 +1044,20 @@ BIOME_MAP_SIDE = 1024
 # 1.0, peak match 0.93, modifier agreement >= 0.961.
 # Version 9 (relief v2): 24 distinct biomes, largest land share 0.188 (Plains),
 # ocean match 1.0, peak match 1.0, modifier agreement >= 0.859 (Badlands).
+# Version 10 (relief erosion): 24 distinct biomes, ocean match 1.0, peak match
+# 1.0, modifier agreement >= 0.836 (Badlands).
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    10: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        # The shattered landform was retired with relief erosion (D5).
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        # Badlands agreement 0.836 over about 350 cells: the gullies move the
+        # surface its temperature lapse reads; terraces are re-keyed with the
+        # Badlands biome in B4. Spires and dunes agree at 1.0.
+        "modifierMinAgreement": 0.80,
+    },
     9: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1175,7 +1189,7 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
 # lower value (better merging) passes, a higher one means translucent faces
 # stopped merging.
 EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
-    9: {
+    10: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer

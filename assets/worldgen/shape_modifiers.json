@@ -19,18 +19,10 @@
       "erosion": [-1.0, 0.0],
       "continentalness": [-0.05, 1.0],
       "peaksValleys": [0.4, 1.0],
-      "height": 80,
+      "ridge": [0.05, 1.0, 0.1],
+      "height": 50,
       "power": 6,
       "damp": 0.5
-    },
-    {
-      "type": "shattered",
-      "biome": "Shattered Hills",
-      "margin": 0.03,
-      "continentalness": [-0.05, 1.0],
-      "peaksValleys": [0.0, 1.0],
-      "lift": 10,
-      "amplify": 1.6
     },
     {
       "type": "dunes",
@@ -38,6 +30,7 @@
       "margin": 0.03,
       "continentalness": [-0.15, 1.0],
       "peaksValleys": [-1.0, 0.5],
+      "ruggedness": [0.0, 0.15, 0.05],
       "height": 5,
       "wavelength": 28,
       "direction": 35,

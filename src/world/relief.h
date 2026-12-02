@@ -16,6 +16,10 @@
 //            + hills * (1 - mountainness), all faded in by a land ramp on the
 //   coast distance S, so open ocean gets none; hotspot-chain islands get a
 //   volcanic cone from their own coast distance.
+// - Gullies: the slope-aligned eroder of core/noise_eroder.h (periods 512 down
+//   to 16) on top of that height, its delta scaled by G * mountainness and
+//   skipped where that mask is ~0. Its host slope is the height's analytic
+//   gradient, so it costs no extra noise samples.
 //
 // G changes over kilometres, so it is evaluated on a coarse grid and blended
 // bilinearly; that blend is the canonical value for every caller. Noise fields
@@ -23,8 +27,16 @@
 // Written during startup, read-only afterwards.
 
 typedef struct {
-  // Height added to the coast profile, in blocks.
+  // Height added to the coast profile before erosion, in blocks.
   float Height;
+  // Analytic gradient of Height per block, without the coast terms.
+  float SlopeX;
+  float SlopeZ;
+  // Eroder delta added on top of Height (0 until ApplyReliefEroder), blocks.
+  float Erosion;
+  // Eroder ridge/gully sign in [-1, 1]: > 0 on ridges, < 0 in gullies, 0
+  // where the eroder is skipped.
+  float Ridge;
   // Ruggedness after the land ramp and coastal bias, [0, 1].
   float Rugged;
   // Rugged * mountainness, [0, 1]: how much of a column is mountain.
@@ -52,13 +64,18 @@ float SampleRuggedness(int X, int Z, uint64_t Seed);
 ReliefSample SampleRelief(int X, int Z, uint64_t Seed, float Coast,
                           float HotspotCoast);
 
+// Adds the gully erosion to Sample (Erosion and Ridge) where its mask allows.
+// Separate from SampleRelief so the biome axes, which only need the relief
+// before erosion, do not pay for it.
+void ApplyReliefEroder(int X, int Z, uint64_t Seed, ReliefSample *Sample);
+
 // Soft ceiling on the final land height: unchanged up to capStart, then
 // compressed so it approaches capStart + capRange but never reaches it.
 float ReliefSoftCap(float Height);
 
 // Biome compatibility axes derived from the relief until climate v2 replaces
 // them: erosion falls from flat to rugged with Rugged, peaks-and-valleys
-// rises with Height.
+// rises with Height (before erosion).
 float ReliefErosionAxis(const ReliefSample *Sample);
 float ReliefPeaksValleysAxis(const ReliefSample *Sample);
 

@@ -10,8 +10,13 @@
   "heights": {
     "uplift": 135, "mountain": 490,
     "hillsLow": 6, "hillsHigh": 30,
-    "capStart": 520, "capRange": 120
+    "capStart": 510, "capRange": 80
   },
   "islands": { "lift": 0.6, "maxLift": 200 },
+  "eroder": {
+    "maxPeriod": 512, "minPeriod": 16, "amplitude": 100, "gain": 0.5,
+    "flatK": 20, "cosDamping": 0.6, "feedback": 1.0, "jitter": 0.35,
+    "minMask": 0.01
+  },
   "biomeShim": { "flatErosion": 0.6, "ruggedErosion": -0.8, "peakHeight": 280 }
 }

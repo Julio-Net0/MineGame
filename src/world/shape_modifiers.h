@@ -19,19 +19,22 @@ enum {
   // landform fades in over at least this many blocks however fast the climate
   // changes; a 4-block lattice step can change a weight by at most 0.25.
   SHAPE_MODIFIER_WEIGHT_CELL = 16,
-  SHAPE_MODIFIER_AXES = 6,
+  SHAPE_MODIFIER_AXES = 8,
   SHAPE_MODIFIER_MAX_BIOME_NAME = 32
 };
 
 // Axis order: temperature, humidity, continentalness, erosion, weirdness,
-// peaks-and-valleys (the biome climate's order).
+// peaks-and-valleys (the biome climate's order), then the relief's own
+// ruggedness and eroder ridge sign (terrain_shape.h coordinates).
 typedef enum {
   MODIFIER_AXIS_TEMPERATURE = 0,
   MODIFIER_AXIS_HUMIDITY,
   MODIFIER_AXIS_CONTINENTALNESS,
   MODIFIER_AXIS_EROSION,
   MODIFIER_AXIS_WEIRDNESS,
-  MODIFIER_AXIS_PEAKS_VALLEYS
+  MODIFIER_AXIS_PEAKS_VALLEYS,
+  MODIFIER_AXIS_RUGGEDNESS,
+  MODIFIER_AXIS_RIDGE
 } ModifierAxisIndex;
 
 typedef enum {

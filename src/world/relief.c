@@ -3,6 +3,7 @@
 #include "core/hash.h"
 #include "core/log.h"
 #include "core/noise.h"
+#include "core/noise_eroder.h"
 #include "third_party/cJSON.h"
 #include "world/terrain_shape.h"
 #include <math.h>
@@ -58,6 +59,11 @@ typedef struct {
   // Hotspot cone: IslandLift * the chain's S, at most IslandMaxLift blocks.
   float IslandLift;
   float IslandMaxLift;
+  // Gully erosion (core/noise_eroder.h), its delta scaled by G *
+  // mountainness and skipped where that mask is at or below EroderMinMask.
+  bool EroderOn;
+  NoiseEroderParams Eroder;
+  float EroderMinMask;
   // Biome shim: erosion runs from FlatErosion (G = 0) to RuggedErosion
   // (G = 1); peaks-and-valleys reaches 0.7 (the peak band) at PeakHeight.
   float FlatErosion;
@@ -79,6 +85,8 @@ static const char *const FIELD_KEYS[RELIEF_FIELD_COUNT] = {
 static const uint64_t FIELD_SALTS[RELIEF_FIELD_COUNT] = {
     0x4E11EF0000000001ULL, 0x4E11EF0000000002ULL, 0x4E11EF0000000003ULL,
     0x4E11EF0000000004ULL, 0x4E11EF0000000005ULL};
+
+static const uint64_t ERODER_SALT = 0x4E11EF00E40DE401ULL;
 
 static ReliefState *GetReliefState(void) {
   static ReliefState SState;
@@ -141,6 +149,36 @@ static float ReadNumber(const cJSON *Object, const char *Key, float Fallback) {
   return (cJSON_IsNumber(Item) != 0) ? (float)Item->valuedouble : Fallback;
 }
 
+// The optional "eroder" object; absent, the relief has no gullies.
+static bool ParseEroder(const cJSON *Json, ReliefParams *Out) {
+  const cJSON *Node = cJSON_GetObjectItemCaseSensitive(Json, "eroder");
+  Out->EroderOn = cJSON_IsObject(Node) != 0;
+  Out->Eroder = NoiseEroderDefaults();
+  Out->EroderMinMask = 0.0F;
+  if (!Out->EroderOn) {
+    return true;
+  }
+  NoiseEroderParams *Eroder = &Out->Eroder;
+  Eroder->MaxPeriod =
+      (int64_t)ReadNumber(Node, "maxPeriod", (float)Eroder->MaxPeriod);
+  Eroder->MinPeriod =
+      (int64_t)ReadNumber(Node, "minPeriod", (float)Eroder->MinPeriod);
+  Eroder->Amplitude = (double)ReadNumber(Node, "amplitude", (float)Eroder->Amplitude);
+  Eroder->Gain = (double)ReadNumber(Node, "gain", (float)Eroder->Gain);
+  Eroder->FlatK = (double)ReadNumber(Node, "flatK", (float)Eroder->FlatK);
+  Eroder->CosDamping =
+      (double)ReadNumber(Node, "cosDamping", (float)Eroder->CosDamping);
+  Eroder->Feedback = (double)ReadNumber(Node, "feedback", (float)Eroder->Feedback);
+  Eroder->Jitter = (double)ReadNumber(Node, "jitter", (float)Eroder->Jitter);
+  Out->EroderMinMask = ReadNumber(Node, "minMask", 0.0F);
+  // The shape lattice is 4 blocks, so the finest representable wavelength is
+  // about 8; octaves stop at 16.
+  const int64_t FINEST_PERIOD = 16;
+  return Eroder->MinPeriod >= FINEST_PERIOD &&
+         Eroder->MaxPeriod >= Eroder->MinPeriod && Eroder->Amplitude >= 0.0 &&
+         Eroder->Gain > 0.0 && Eroder->FlatK > 0.0 && Out->EroderMinMask >= 0.0F;
+}
+
 static bool ParseRelief(const cJSON *Json, ReliefParams *Out) {
   const cJSON *Rugged = cJSON_GetObjectItemCaseSensitive(Json, "ruggedness");
   const cJSON *Heights = cJSON_GetObjectItemCaseSensitive(Json, "heights");
@@ -180,7 +218,7 @@ static bool ParseRelief(const cJSON *Json, ReliefParams *Out) {
          Out->CoastalBias >= 0.0F && Out->CoastalFar > Out->CoastalNear &&
          Out->CapStart > 0.0F && Out->CapRange > 0.0F &&
          Out->IslandLift >= 0.0F && Out->IslandMaxLift >= 0.0F &&
-         Out->PeakHeight > 0.0F;
+         Out->PeakHeight > 0.0F && ParseEroder(Json, Out);
 }
 
 void LoadRelief(const char *FilePath) {
@@ -198,7 +236,8 @@ void LoadRelief(const char *FilePath) {
   if (!Ok) {
     LogError("RELIEF: %s rejected (landRamp, macroScale, capStart, capRange "
              "and peakHeight must be positive, beltPower at least 1, every "
-             "low below its high, weights non-negative); land stays flat",
+             "low below its high, weights non-negative, eroder periods from "
+             "16 up); land stays flat",
              FilePath);
     return;
   }
@@ -217,10 +256,14 @@ static float SmoothStep(float Low, float High, float Value) {
   return Unit * Unit * (SMOOTH_A - (SMOOTH_B * Unit));
 }
 
+static NoiseGrad FieldGrad(const ReliefState *State, ReliefField Field, int X,
+                           int Z, uint64_t Seed) {
+  return NoiseSampleGrad2D(State->Fields[Field], Seed, X, Z, 0.0, 0.0);
+}
+
 static float FieldValue(const ReliefState *State, ReliefField Field, int X,
                         int Z, uint64_t Seed) {
-  return (float)NoiseSampleGrad2D(State->Fields[Field], Seed, X, Z, 0.0, 0.0)
-      .Value;
+  return (float)FieldGrad(State, Field, X, Z, Seed).Value;
 }
 
 // Ruggedness at one node of the coarse grid: the belts (fold lines of a slow
@@ -288,20 +331,31 @@ static int FloorDiv(int Value, int Step) {
   return Quotient;
 }
 
+// The bilinear ruggedness and its derivative per block inside the grid cell.
+static float RuggedWithSlope(const ReliefState *State, int X, int Z,
+                             uint64_t Seed, float *OutDx, float *OutDz) {
+  int NodeX = FloorDiv(X, RUGGED_GRID_STEP);
+  int NodeZ = FloorDiv(Z, RUGGED_GRID_STEP);
+  float Fx = (float)(X - (NodeX * RUGGED_GRID_STEP)) / (float)RUGGED_GRID_STEP;
+  float Fz = (float)(Z - (NodeZ * RUGGED_GRID_STEP)) / (float)RUGGED_GRID_STEP;
+  float V00 = RuggedNodeCached(State, NodeX, NodeZ, Seed);
+  float V10 = RuggedNodeCached(State, NodeX + 1, NodeZ, Seed);
+  float V01 = RuggedNodeCached(State, NodeX, NodeZ + 1, Seed);
+  float V11 = RuggedNodeCached(State, NodeX + 1, NodeZ + 1, Seed);
+  const float INV_STEP = 1.0F / (float)RUGGED_GRID_STEP;
+  *OutDx = (((V10 - V00) * (1.0F - Fz)) + ((V11 - V01) * Fz)) * INV_STEP;
+  *OutDz = (((V01 - V00) * (1.0F - Fx)) + ((V11 - V10) * Fx)) * INV_STEP;
+  return ShapeBilinear(V00, V10, V01, V11, Fx, Fz);
+}
+
 float SampleRuggedness(int X, int Z, uint64_t Seed) {
   const ReliefState *State = GetReliefState();
   if (!State->Loaded) {
     return 0.0F;
   }
-  int NodeX = FloorDiv(X, RUGGED_GRID_STEP);
-  int NodeZ = FloorDiv(Z, RUGGED_GRID_STEP);
-  float Fx = (float)(X - (NodeX * RUGGED_GRID_STEP)) / (float)RUGGED_GRID_STEP;
-  float Fz = (float)(Z - (NodeZ * RUGGED_GRID_STEP)) / (float)RUGGED_GRID_STEP;
-  return ShapeBilinear(RuggedNodeCached(State, NodeX, NodeZ, Seed),
-                       RuggedNodeCached(State, NodeX + 1, NodeZ, Seed),
-                       RuggedNodeCached(State, NodeX, NodeZ + 1, Seed),
-                       RuggedNodeCached(State, NodeX + 1, NodeZ + 1, Seed), Fx,
-                       Fz);
+  float Dx = 0.0F;
+  float Dz = 0.0F;
+  return RuggedWithSlope(State, X, Z, Seed, &Dx, &Dz);
 }
 
 // 1 inside [Near, Far], fading to 0 over a quarter of the band's width outside
@@ -316,33 +370,62 @@ static float CoastalBand(const ReliefParams *Params, float Coast) {
 ReliefSample SampleRelief(int X, int Z, uint64_t Seed, float Coast,
                           float HotspotCoast) {
   const ReliefState *State = GetReliefState();
-  ReliefSample Sample = {0.0F, 0.0F, 0.0F, 0.0F};
+  ReliefSample Sample = {0};
   if (!State->Loaded || !(Coast > 0.0F)) {
     return Sample;
   }
   const ReliefParams *Params = &State->Params;
   float Land = SmoothStep(0.0F, Params->LandRamp, Coast);
 
-  float Rugged = SampleRuggedness(X, Z, Seed);
+  // Every derivative below is per block and leaves out the coast terms (the
+  // land ramp, the coastal bias and the coast profile under the relief): they
+  // vary over hundreds of blocks and only where the relief fades out.
+  float RuggedDx = 0.0F;
+  float RuggedDz = 0.0F;
+  float Rugged = RuggedWithSlope(State, X, Z, Seed, &RuggedDx, &RuggedDz);
   if (Params->CoastalBias > 0.0F) {
     Rugged += Params->CoastalBias * CoastalBand(Params, Coast);
   }
+  if (Rugged <= 0.0F || Rugged >= 1.0F) {
+    RuggedDx = 0.0F;
+    RuggedDz = 0.0F;
+  }
   Rugged = Clamp01(Rugged) * Land;
+  RuggedDx *= Land;
+  RuggedDz *= Land;
 
-  float Stretched =
-      Params->MacroScale * FieldValue(State, RELIEF_FIELD_MACRO, X, Z, Seed);
-  float Macro = Stretched / sqrtf(1.0F + (Stretched * Stretched));
+  // r = x / sqrt(1 + x^2), dr/dx = 1 / (1 + x^2)^(3/2); mountainness
+  // (r^2 + r^4) / 2, dm/dr = r + 2 r^3.
+  NoiseGrad MacroNoise = FieldGrad(State, RELIEF_FIELD_MACRO, X, Z, Seed);
+  float Stretched = Params->MacroScale * (float)MacroNoise.Value;
+  float Spread = 1.0F + (Stretched * Stretched);
+  float Root = sqrtf(Spread);
+  float Macro = Stretched / Root;
+  float MacroSlope = Params->MacroScale / (Spread * Root);
   float Square = Macro * Macro;
   const float HALF = 0.5F;
+  const float TWO = 2.0F;
   float Mountainness = HALF * (Square + (Square * Square));
-  float Mountain = Rugged * Mountainness;
+  float MountainSlope = (Macro + (TWO * Square * Macro)) * MacroSlope;
+  float MountainDx = MountainSlope * (float)MacroNoise.Dx;
+  float MountainDz = MountainSlope * (float)MacroNoise.Dz;
 
-  float HillsAmplitude =
-      Params->HillsLow + ((Params->HillsHigh - Params->HillsLow) * Rugged);
+  float HillsSpan = Params->HillsHigh - Params->HillsLow;
+  float HillsAmplitude = Params->HillsLow + (HillsSpan * Rugged);
   float Hills = 0.0F;
+  float HillsDx = 0.0F;
+  float HillsDz = 0.0F;
   if (HillsAmplitude > 0.0F) {
-    Hills = HillsAmplitude * Land * (1.0F - Mountainness) *
-            FieldValue(State, RELIEF_FIELD_HILLS, X, Z, Seed);
+    NoiseGrad HillsNoise = FieldGrad(State, RELIEF_FIELD_HILLS, X, Z, Seed);
+    float Noise = (float)HillsNoise.Value;
+    float Flat = 1.0F - Mountainness;
+    Hills = HillsAmplitude * Land * Flat * Noise;
+    HillsDx = Land * ((HillsSpan * RuggedDx * Flat * Noise) -
+                      (HillsAmplitude * MountainDx * Noise) +
+                      (HillsAmplitude * Flat * (float)HillsNoise.Dx));
+    HillsDz = Land * ((HillsSpan * RuggedDz * Flat * Noise) -
+                      (HillsAmplitude * MountainDz * Noise) +
+                      (HillsAmplitude * Flat * (float)HillsNoise.Dz));
   }
 
   float Island = 0.0F;
@@ -350,13 +433,47 @@ ReliefSample SampleRelief(int X, int Z, uint64_t Seed, float Coast,
     Island = fminf(Params->IslandLift * HotspotCoast, Params->IslandMaxLift);
   }
 
-  Sample.Height = (Rugged * (Params->Uplift +
-                             (Params->MountainHeight * Mountainness))) +
-                  Hills + Island;
+  float Lift = Params->Uplift + (Params->MountainHeight * Mountainness);
+  Sample.Height = (Rugged * Lift) + Hills + Island;
+  Sample.SlopeX = (RuggedDx * Lift) +
+                  (Rugged * Params->MountainHeight * MountainDx) + HillsDx;
+  Sample.SlopeZ = (RuggedDz * Lift) +
+                  (Rugged * Params->MountainHeight * MountainDz) + HillsDz;
   Sample.Rugged = Rugged;
-  Sample.Mountain = Mountain;
+  Sample.Mountain = Rugged * Mountainness;
   Sample.Macro = Macro;
   return Sample;
+}
+
+// The eroder prepared for one seed, per thread: preparing is cheap but runs
+// for every column otherwise.
+static const NoiseEroder *ReliefEroder(const ReliefParams *Params,
+                                       uint64_t Seed) {
+  static _Thread_local struct {
+    bool Valid;
+    uint64_t Seed;
+    NoiseEroder Eroder;
+  } SCache;
+  if (!SCache.Valid || SCache.Seed != Seed) {
+    NoiseEroderPrepare(&SCache.Eroder, &Params->Eroder, Seed ^ ERODER_SALT);
+    SCache.Seed = Seed;
+    SCache.Valid = true;
+  }
+  return &SCache.Eroder;
+}
+
+void ApplyReliefEroder(int X, int Z, uint64_t Seed, ReliefSample *Sample) {
+  const ReliefState *State = GetReliefState();
+  const ReliefParams *Params = &State->Params;
+  if (!State->Loaded || !Params->EroderOn ||
+      !(Sample->Mountain > Params->EroderMinMask)) {
+    return;
+  }
+  NoiseEroderResult Result =
+      NoiseEroderSample(ReliefEroder(Params, Seed), X, Z, 0.0, 0.0,
+                        (double)Sample->SlopeX, (double)Sample->SlopeZ);
+  Sample->Erosion = Sample->Mountain * (float)Result.Delta;
+  Sample->Ridge = (float)Result.Ridge;
 }
 
 float ReliefSoftCap(float Height) {

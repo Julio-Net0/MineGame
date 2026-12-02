@@ -749,7 +749,7 @@ static bool CheckShapeModifiers(uint64_t Seed) {
     for (int Gz = 0; Gz < GRID; Gz++) {
       int X = (Gx - (GRID / 2)) * SPACING;
       int Z = (Gz - (GRID / 2)) * SPACING;
-      ColumnShape Raw = EvaluateColumnShapeUnmodified(X, Z, Seed);
+      ColumnShape Raw = EvaluateColumnShapeUnmodified(X, Z, Seed, NULL);
       bool Weighted = false;
       for (int Idx = 0; Idx < GetShapeModifierCount(); Idx++) {
         Weighted |= ShapeModifierWeightAt(Idx, X, Z, Seed) > 0.0F;

@@ -26,8 +26,8 @@ typedef struct {
 } ModifierState;
 
 static const char *const AXIS_KEYS[SHAPE_MODIFIER_AXES] = {
-    "temperature", "humidity",  "continentalness",
-    "erosion",     "weirdness", "peaksValleys"};
+    "temperature", "humidity",  "continentalness", "erosion",
+    "weirdness",   "peaksValleys", "ruggedness",   "ridge"};
 
 static const char *const FIELD_KEYS[MODIFIER_FIELD_COUNT] = {"spire",
                                                              "duneWarp"};
@@ -249,7 +249,7 @@ typedef struct {
 
 static const BiomeClimate *GetLatticeClimate(LatticeClimate *Cache, int X,
                                              int Z, float Base,
-                                             const float Coords[4],
+                                             const float Coords[SHAPE_COORD_COUNT],
                                              uint64_t Seed) {
   if (!Cache->Sampled) {
     BiomeClimate *Climate = &Cache->Climate;
@@ -268,13 +268,17 @@ static const BiomeClimate *GetLatticeClimate(LatticeClimate *Cache, int X,
 // The shape axes first; the climate is sampled only when those leave a
 // non-zero weight and the modifier needs temperature, humidity, or its biome.
 static float WeightAt(const ShapeModifier *Modifier, int X, int Z, float Base,
-                      const float Coords[4], uint64_t Seed,
+                      const float Coords[SHAPE_COORD_COUNT], uint64_t Seed,
                       LatticeClimate *Cache) {
   float Weight = 1.0F;
   for (int Shape = 0; Shape < 4 && Weight > 0.0F; Shape++) {
     Weight *= ModifierAxisRamp(
         &Modifier->Axes[MODIFIER_AXIS_CONTINENTALNESS + Shape], Coords[Shape]);
   }
+  Weight *= ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_RUGGEDNESS],
+                             Coords[SHAPE_COORD_RUGGEDNESS]);
+  Weight *= ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_RIDGE],
+                             Coords[SHAPE_COORD_RIDGE]);
   bool NeedsClimate = Modifier->Axes[MODIFIER_AXIS_TEMPERATURE].Declared ||
                       Modifier->Axes[MODIFIER_AXIS_HUMIDITY].Declared ||
                       Modifier->BiomeId >= 0;
@@ -319,8 +323,8 @@ static const float *PointWeights(int X, int Z, uint64_t Seed) {
     return Entry->Weights;
   }
   const ModifierState *State = GetModifierState();
-  ColumnShape Raw = EvaluateColumnShapeUnmodified(X, Z, Seed);
-  ShapeCoords Coords = SampleShapeCoords(X, Z, Seed);
+  ShapeCoords Coords;
+  ColumnShape Raw = EvaluateColumnShapeUnmodified(X, Z, Seed, &Coords);
   LatticeClimate Cache = {.Sampled = false};
   for (int Idx = 0; Idx < State->Count; Idx++) {
     Entry->Weights[Idx] = WeightAt(&State->Modifiers[Idx], X, Z, Raw.Base,

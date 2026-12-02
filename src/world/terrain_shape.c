@@ -108,7 +108,7 @@ static const uint64_t FIELD_SALTS[SHAPE_FIELD_COUNT] = {
 
 static const char *const COORD_NAMES[SHAPE_COORD_COUNT] = {
     "continentalness", "erosion", "weirdness",  "peaks_valleys",
-    "coast",           "relief",  "ruggedness", "mountain"};
+    "coast",           "relief",  "ruggedness", "mountain", "ridge"};
 
 // ---------------------------------------------------------------------------
 // Noise fields
@@ -904,7 +904,11 @@ float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed) {
   return CoastDistanceParts(GlobalX, GlobalZ, Seed, &HotspotCoast);
 }
 
-ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
+// The shape coordinates of a column, with the relief's gully erosion only
+// when Eroded is set; the biome axes come from the relief before erosion, so
+// they are the same either way.
+static ShapeCoords ShapeCoordsAt(int GlobalX, int GlobalZ, uint64_t Seed,
+                                 bool Eroded) {
   const ShapeState *State = GetShapeState();
   float X = (float)GlobalX;
   float Z = (float)GlobalZ;
@@ -915,8 +919,12 @@ ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
   float HotspotCoast = 0.0F;
   float Coast = CoastDistanceParts(GlobalX, GlobalZ, Seed, &HotspotCoast);
   ReliefSample Relief = SampleRelief(GlobalX, GlobalZ, Seed, Coast, HotspotCoast);
+  if (Eroded) {
+    ApplyReliefEroder(GlobalX, GlobalZ, Seed, &Relief);
+  }
   Coords.Values[SHAPE_COORD_COAST] = Coast;
-  Coords.Values[SHAPE_COORD_RELIEF] = Relief.Height;
+  Coords.Values[SHAPE_COORD_RELIEF] = Relief.Height + Relief.Erosion;
+  Coords.Values[SHAPE_COORD_RIDGE] = Relief.Ridge;
   Coords.Values[SHAPE_COORD_RUGGEDNESS] = Relief.Rugged;
   Coords.Values[SHAPE_COORD_MOUNTAIN] = Relief.Mountain;
   // Biome compatibility axes until climate v2: erosion from the ruggedness,
@@ -930,6 +938,10 @@ ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
   Coords.Values[SHAPE_COORD_CONTINENTALNESS] =
       EvaluateSpline(&State->Data, State->Data.ContinentalnessRoot, &Coords);
   return Coords;
+}
+
+ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed) {
+  return ShapeCoordsAt(GlobalX, GlobalZ, Seed, false);
 }
 
 // Lowest numeric value in spline Index and the splines nested in it.
@@ -956,7 +968,7 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
                                ShapeCoords *OutCoords) {
   const ShapeState *State = GetShapeState();
   const ShapeData *Data = &State->Data;
-  ShapeCoords Coords = SampleShapeCoords(LatticeX, LatticeZ, Seed);
+  ShapeCoords Coords = ShapeCoordsAt(LatticeX, LatticeZ, Seed, true);
   *OutCoords = Coords;
 
   ColumnShape Shape;
@@ -969,9 +981,12 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
 }
 
 ColumnShape EvaluateColumnShapeUnmodified(int LatticeX, int LatticeZ,
-                                          uint64_t Seed) {
+                                          uint64_t Seed, ShapeCoords *OutCoords) {
   ShapeCoords Coords;
   ColumnShape Shape = SplineShape(LatticeX, LatticeZ, Seed, &Coords);
+  if (OutCoords != NULL) {
+    *OutCoords = Coords;
+  }
   Shape.WaterLevel = EvaluateWaterLevel(LatticeX, LatticeZ, Seed);
   Shape.ShellDepth = CaveShellDepth(LatticeX, LatticeZ, Shape.Base,
                                     Shape.WaterLevel, Seed);

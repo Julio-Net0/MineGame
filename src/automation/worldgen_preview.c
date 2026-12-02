@@ -471,7 +471,7 @@ static const float SHAPE_QUANTILES[SHAPE_QUANTILE_COUNT] = {0.05F, 0.25F, 0.5F,
                                                             0.75F, 0.95F};
 static const char *const SHAPE_COORD_KEYS[SHAPE_COORD_COUNT] = {
     "continentalness", "erosion", "weirdness", "peaksValleys", "coast",
-    "relief",          "ruggedness", "mountain"};
+    "relief",          "ruggedness", "mountain", "ridge"};
 
 typedef struct {
   float Quantiles[SHAPE_COORD_COUNT][SHAPE_QUANTILE_COUNT];

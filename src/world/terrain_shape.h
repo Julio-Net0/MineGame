@@ -45,6 +45,8 @@ typedef enum {
   SHAPE_COORD_RUGGEDNESS,
   // Ruggedness times mountainness, [0, 1].
   SHAPE_COORD_MOUNTAIN,
+  // The relief eroder's ridge/gully sign, [-1, 1] (> 0 on ridges).
+  SHAPE_COORD_RIDGE,
   SHAPE_COORD_COUNT
 } ShapeCoordinate;
 
@@ -75,6 +77,9 @@ void LoadTerrainNoise(const char *FilePath);
 // to the built-in shape with the reason logged.
 void LoadTerrainShape(const char *FilePath);
 
+// The shape coordinates of a column without the relief's gully erosion
+// (relief is the height before erosion, ridge is 0): what biome selection
+// needs, at a fraction of the cost. The column shape uses the eroded ones.
 ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed);
 
 // Signed coast distance at a block column, in blocks, positive on land: the
@@ -94,9 +99,10 @@ float GetShapeFloorBound(void);
 ColumnShape EvaluateColumnShape(int LatticeX, int LatticeZ, uint64_t Seed);
 
 // The same column before the landform modifiers (splines and relief only); for
-// tools and the self-test.
+// the modifier weights, tools and the self-test. OutCoords, when not NULL,
+// receives the eroded shape coordinates the column was built from.
 ColumnShape EvaluateColumnShapeUnmodified(int LatticeX, int LatticeZ,
-                                          uint64_t Seed);
+                                          uint64_t Seed, ShapeCoords *OutCoords);
 
 float GetCeilingTaper(void);
 
