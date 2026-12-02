@@ -15,6 +15,7 @@
 #include "world/stone_filler.h"
 #include "world/coast_features.h"
 #include "world/relief.h"
+#include "world/rivers.h"
 #include "world/terrain_shape.h"
 #include "world/worldgen_strata.h"
 #include "world/block_system.h"
@@ -268,6 +269,9 @@ bool ServerInit(ServerState *Server, const ServerConfig *Config) {
   InitRelief();
   LoadReliefNoise("assets/worldgen/noise.json");
   LoadRelief("assets/worldgen/relief.json");
+  InitRivers();
+  LoadRiverNoise("assets/worldgen/noise.json");
+  LoadRivers("assets/worldgen/rivers.json");
   InitShapeModifiers();
   LoadShapeModifierNoise("assets/worldgen/noise.json");
   LoadShapeModifiers("assets/worldgen/shape_modifiers.json");

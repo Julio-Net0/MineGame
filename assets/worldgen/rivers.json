@@ -1,0 +1,23 @@
+{
+  "cellSize": 512,
+  "candidates": 3,
+  "baseCandidates": 1,
+  "sinkReach": 6,
+  "jitter": 0.7,
+  "lambda": 0.004,
+  "drop": 4,
+  "gorgeDepth": 256,
+  "sourceAccumulation": 4,
+  "accumulationCap": 32,
+  "width": { "source": 8, "mouth": 40, "estuaryGain": 0.6, "estuaryReach": 600 },
+  "depth": { "source": 4, "mouth": 16 },
+  "stepSpacing": 16,
+  "route": { "levels": 2, "candidates": 5, "spread": 0.3, "smoothing": 2 },
+  "shoreSample": 16,
+  "banks": {
+    "slope": 0.45, "reach": 128, "margin": 2, "sillMargin": 0.5,
+    "variationNear": 24, "variationFar": 56, "nearReach": 32
+  },
+  "meander": { "base": 10, "perWidth": 0.8, "wavelengthPerAmplitude": 10, "bankWarp": 4 },
+  "bed": { "sandReach": 400, "clayAbove": 0.35, "sandBelow": -0.45 }
+}

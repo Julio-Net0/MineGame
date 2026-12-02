@@ -667,12 +667,20 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
         LodVoxel Value = LOD_VOXEL_AIR;
         bool Shown = false;
         unsigned Light = 0;
+        unsigned Drop16 = 0;
         if (Voxel > Column->TopVoxel) {
           int Bit = Voxel - Column->TopVoxel - 1;
           if (Voxel <= Column->WaterVoxel) {
             Value = FluidVoxel(Info, Voxel == Column->WaterVoxel);
             Shown = true;
             Light = DepthLight(Column->Water - ((Voxel * Step) + (Step / 2)));
+            // A river or lake surface between voxel lines: the drop below
+            // the voxel's top, floored to sixteenths so the mesh never
+            // lowers it below the 1:1 surface.
+            if (Voxel == Column->WaterVoxel && Column->Water != SEA_LEVEL) {
+              int Drop = ((Voxel + 1) * Step) - (Column->Water + 1);
+              Drop16 = (unsigned)((Drop * LOD_VOXEL_DROP_STEPS) / Step);
+            }
           } else if (Bit < CANOPY_MASK_BITS &&
                      ((Info->CanopyMask >> (unsigned)Bit) & 1U) != 0U) {
             Value = Info->CanopyLeaf;
@@ -689,7 +697,8 @@ static bool FillSection(LodGenScratch *S, int Level, int SectionY,
           Light = Shown ? SolidLight(Info, Column, Voxel, Step) : 0U;
         }
         if (Value != LOD_VOXEL_AIR) {
-          Value = LodVoxelWithSkyLight(Value, Light);
+          Value = LodVoxelWithWaterDrop(LodVoxelWithSkyLight(Value, Light),
+                                        Drop16);
         }
         S->Voxels[LodVoxelIndex(I, Row, K)] = Value;
         if (Value != LOD_VOXEL_AIR) {

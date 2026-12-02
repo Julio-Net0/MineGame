@@ -8,6 +8,7 @@
 #include "world/cave_fields.h"
 #include "world/terrain_density.h"
 #include "world/terrain_shape.h"
+#include "world/rivers.h"
 #include "world/worldgen_column_cache.h"
 #include "world/stone_filler.h"
 #include "world/worldgen_strata.h"
@@ -36,12 +37,14 @@ typedef struct {
   BlockID BedrockId;
   BlockID LavaId;
   BlockID IceId;
+  // Surface block of a river bed, by RiverBed (index 0 unused).
+  BlockID BedIds[RIVER_BED_COUNT];
 } TerrainBaseBlocks;
 
 #define BEDROCK_HASH_SALT 0xBEDB0C4000000001ULL
 
 static TerrainBaseBlocks *GetTerrainBaseBlocks(void) {
-  static TerrainBaseBlocks SBase = {0, 0, 0, 0, 0};
+  static TerrainBaseBlocks SBase = {0, 0, 0, 0, 0, {0}};
   return &SBase;
 }
 
@@ -61,6 +64,10 @@ void InitTerrainGeneration(void) {
   Base->BedrockId = ResolveBaseBlock("bedrock");
   Base->LavaId = ResolveBaseBlock("Lava");
   Base->IceId = ResolveBaseBlock("ice");
+  Base->BedIds[RIVER_BED_NONE] = BLOCK_AIR;
+  Base->BedIds[RIVER_BED_SAND] = ResolveBaseBlock("Sand");
+  Base->BedIds[RIVER_BED_GRAVEL] = ResolveBaseBlock("gravel");
+  Base->BedIds[RIVER_BED_CLAY] = ResolveBaseBlock("clay");
 }
 
 BlockID TerrainStoneBlockId(void) { return GetTerrainBaseBlocks()->StoneId; }
@@ -96,7 +103,7 @@ BlockID TerrainFluidBlock(int Fluid) {
 // faces, and cave floors their palette layers.
 static BlockID DeterminePaletteBlock(const BiomeType *Biome, int Depth,
                                      int GlobalY, int Surface, int WaterLevel,
-                                     bool Flooded, bool Steep) {
+                                     bool Flooded, bool Steep, int Bed) {
   const TerrainBaseBlocks *Base = GetTerrainBaseBlocks();
 
   if (Depth < 0) {
@@ -112,8 +119,11 @@ static BlockID DeterminePaletteBlock(const BiomeType *Biome, int Depth,
     return (BlockID)Biome->SteepBlockId;
   }
   if (Depth == 0) {
-    return (GlobalY <= WaterLevel + 1) ? (BlockID)Biome->UnderwaterBlockId
-                                       : (BlockID)Biome->SurfaceBlockId;
+    if (GlobalY > WaterLevel + 1) {
+      return (BlockID)Biome->SurfaceBlockId;
+    }
+    return (Bed != RIVER_BED_NONE) ? Base->BedIds[Bed]
+                                   : (BlockID)Biome->UnderwaterBlockId;
   }
   return (BlockID)Biome->SubsurfaceBlockId;
 }
@@ -124,7 +134,7 @@ BlockID TerrainPaletteBlock(const BiomeType *Biome, int Depth, int GlobalY,
                             int WaterLevel, bool Steep) {
   bool SteepLayer = Steep && Biome->SteepBlockId >= 0;
   return DeterminePaletteBlock(Biome, Depth, GlobalY, 0, WaterLevel, false,
-                               SteepLayer);
+                               SteepLayer, RIVER_BED_NONE);
 }
 
 unsigned char GetChunkBiomeAtLocal(const Chunk *ChunkVal, int LocalX, int LocalY,
@@ -762,10 +772,11 @@ static int FillCubePerBlock(Chunk *ChunkVal, const ColumnEntry *Column,
           bool Steep = Corners != NULL && Biome->SteepBlockId >= 0 &&
                        Depth >= 0 && Depth < Biome->SubsurfaceDepth &&
                        IsSteepAt(Corners, IdxX, IdxY, IdxZ);
-          BlockId = DeterminePaletteBlock(Biome, Depth, GlobalY,
-                                          Column->Surface[IdxX][IdxZ],
-                                          WaterLevel,
-                                          Slice.Flooded[IdxY][IdxZ], Steep);
+          BlockId = DeterminePaletteBlock(
+              Biome, Depth, GlobalY, Column->Surface[IdxX][IdxZ], WaterLevel,
+              Slice.Flooded[IdxY][IdxZ], Steep,
+              Column->CellBed[IdxX / SHAPE_LATTICE_STEP]
+                             [IdxZ / SHAPE_LATTICE_STEP]);
           break;
         }
         case STRATUM_GEN_BEDROCK_BAND:

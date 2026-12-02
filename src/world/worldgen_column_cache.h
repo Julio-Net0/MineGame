@@ -58,6 +58,9 @@ typedef struct ColumnEntry {
   // Water level of each lattice cell, shared by every block column in it
   // (ColumnWaterLevelFromCorners), and the range over the cells.
   int16_t CellWater[COLUMN_WATER_CELLS][COLUMN_WATER_CELLS];
+  // River bed of each lattice cell (RiverBed): that of a corner holding the
+  // cell's water level, RIVER_BED_NONE outside river channels.
+  uint8_t CellBed[COLUMN_WATER_CELLS][COLUMN_WATER_CELLS];
   int16_t MinWater;
   int16_t MaxWater;
   int16_t Surface[CHUNK_SIZE][CHUNK_SIZE];

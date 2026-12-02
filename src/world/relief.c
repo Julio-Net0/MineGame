@@ -348,6 +348,14 @@ static float RuggedWithSlope(const ReliefState *State, int X, int Z,
   return ShapeBilinear(V00, V10, V01, V11, Fx, Fz);
 }
 
+float SampleReliefMacroNoise(int X, int Z, uint64_t Seed) {
+  const ReliefState *State = GetReliefState();
+  if (!State->Loaded) {
+    return 0.0F;
+  }
+  return FieldValue(State, RELIEF_FIELD_MACRO, X, Z, Seed);
+}
+
 float SampleRuggedness(int X, int Z, uint64_t Seed) {
   const ReliefState *State = GetReliefState();
   if (!State->Loaded) {

@@ -256,6 +256,24 @@ Land relief on top of the coast profile, with its noise fields (`reliefMacro`, `
 
 Landform modifiers in `assets/worldgen/shape_modifiers.json` may declare `ruggedness` and `ridge` ranges (`[min, max]` or `[min, max, fade]`) next to the climate axes, read from the same coordinates as the splines: spires stand only on eroder ridges (`ridge`), dunes only on plains (`ruggedness`).
 
+### `assets/worldgen/rivers.json`
+
+Rivers on a drainage network of coarse cells (`src/world/rivers.c`), with their meander fields (`riverMeanderX`, the swing along each link, and `riverMeanderZ`, the bank roughening and the bed pattern, both `gradient` kind) in `noise.json`. A missing or rejected file leaves the world without rivers.
+
+- **Nodes**: one per `cellSize` cell, at whichever of `candidates` jittered lattice columns (inside the central `jitter` share of the cell) lies on the lowest pre-river terrain among the `baseCandidates` nearest a relief valley line (lowest \|relief macro\|). The node keeps that terrain height and its coast distance S.
+- **Flow**: a land node drains to the 8-neighbour with the lowest potential `height + lambda * S` below its own. A node with none is a sink: a minimax flood over the cells within `sinkReach` of it finds the lowest pass to a lower node (or the sea), and the nodes on that path flow along it (the lowest sink wins where paths cross). A sink with no lower node in reach is endorheic.
+- **Order**: the number of nodes draining through a node, capped at `accumulationCap`; a node starts a river at `sourceAccumulation`. Width runs from `width.source` to `width.mouth` and depth from `depth.source` to `depth.mouth` with log2 of the accumulation over log2 of the cap; widths grow by up to `estuaryGain` within `estuaryReach` blocks of the coast.
+- **Level**: W(node) = max(W(downstream), floor(floor - `drop`)), the sea level at the sea. The floor is the node's terrain, or on a sink's path its terrain cut towards the sink's height by up to `gorgeDepth` blocks. Along a link the level falls in evenly spaced whole-block steps, one per block of fall where the curve is long enough, never closer than `stepSpacing` blocks (steeper links take taller steps); on a link into the sea the fall ends at the coast, found every `shoreSample` blocks.
+- **Route**: the straight link is halved `route.levels` times; every new point is the lowest pre-river terrain among `route.candidates` points across the middle of its span, up to `route.spread` of the span aside (sea points only on links into the sea). `route.smoothing` Chaikin passes turn the points into the curve the channel follows. The route depends only on the two nodes and the seed.
+- **Meanders**: the centreline swings aside of the curve by up to `meander.base + meander.perWidth * width` blocks (none at the link's ends), with a wavelength of `meander.wavelengthPerAmplitude` times that amplitude, so larger rivers swing wider and slower at the same slope; `meander.bankWarp` roughens the banks.
+
+| Key | Meaning |
+|---|---|
+| `banks` | Valley sides rise from 1 block above the water with `slope` blocks per block, steepening where the cut would reach farther than `reach` blocks (the canyon cap). Lattice columns within 2 lattice steps of a higher channel level stand above it: dry banks by `margin` blocks, channel columns (a cascade's sill) by `sillMargin`. The 3D noise variation fades in from `variationNear` to `variationFar` blocks beyond the channel edge; a column within `nearReach` blocks of an edge checks for higher levels nearby. |
+| `bed` | Channel bed surface: sand within `sandReach` blocks of the coast or where the bed pattern is below `sandBelow`, clay above `clayAbove`, gravel elsewhere. |
+
+The shape carves the channel and its valley after the landform modifiers, takes the channel's level as the column's water level, and opens no caves within a valley above its level minus 128 blocks. Far LOD water voxels carry the surface drop of a river (see `src/world/lod/lod_voxel.h`), so their surfaces sit between voxel lines like the sea's.
+
 ### `assets/worldgen/coast.json`
 
 Coast features, all in blocks of S, with their noise fields (`coastDetail`, `coastFjord`, `coastFjordMask`, `islandDeep`, `islandArchipelago`, all `gradient` kind) in `noise.json`. A missing or rejected file leaves plain coasts and no islands.

@@ -164,11 +164,13 @@ void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
   float BoundHigh = 0.0F;
   float BoundLow = 0.0F;
   float Water[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
+  int Bed[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
   for (int CornerX = 0; CornerX < COLUMN_SHAPE_CORNERS; CornerX++) {
     for (int CornerZ = 0; CornerZ < COLUMN_SHAPE_CORNERS; CornerZ++) {
       ColumnShape Shape =
           EvaluateColumnShape(OriginX + (CornerX * SHAPE_LATTICE_STEP),
                               OriginZ + (CornerZ * SHAPE_LATTICE_STEP), Seed);
+      Bed[CornerX][CornerZ] = Shape.Bed;
       Entry->CornerBase[CornerX][CornerZ] = Shape.Base;
       Entry->CornerVariation[CornerX][CornerZ] = Shape.Variation;
       Entry->CornerShell[CornerX][CornerZ] = Shape.ShellDepth;
@@ -184,6 +186,19 @@ void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
   ResolveWaterCells(Water, Entry->CellWater, &MinWater, &MaxWater);
   Entry->MinWater = (int16_t)MinWater;
   Entry->MaxWater = (int16_t)MaxWater;
+  for (int CellX = 0; CellX < COLUMN_WATER_CELLS; CellX++) {
+    for (int CellZ = 0; CellZ < COLUMN_WATER_CELLS; CellZ++) {
+      int CellBed = 0;
+      for (int Corner = 0; Corner < 4 && CellBed == 0; Corner++) {
+        int Cx = CellX + (Corner & 1);
+        int Cz = CellZ + (Corner >> 1);
+        if ((int)floorf(Water[Cx][Cz]) == Entry->CellWater[CellX][CellZ]) {
+          CellBed = Bed[Cx][Cz];
+        }
+      }
+      Entry->CellBed[CellX][CellZ] = (uint8_t)CellBed;
+    }
+  }
 
   // The same bilinear blend GetPreliminarySurface computes, from the same
   // corners, so the cached surface is bit-identical to the pure one.

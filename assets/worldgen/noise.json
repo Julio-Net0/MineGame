@@ -107,6 +107,22 @@
     "lacunarity": 2.0,
     "gain": 0.5
   },
+  "riverMeanderX": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 512,
+    "lacunarity": 2.2,
+    "gain": 0.35
+  },
+  "riverMeanderZ": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 512,
+    "lacunarity": 2.5,
+    "gain": 0.4
+  },
   "weirdness": {
     "kind": "opensimplex2",
     "fractal": "fbm",

@@ -1,4 +1,5 @@
 #include "server/worldgen_selftest.h"
+#include "core/hash.h"
 #include "core/log.h"
 #include "core/noise.h"
 #include "persistence/world_save.h"
@@ -6,6 +7,7 @@
 #include "world/chunk.h"
 #include "world/coast_features.h"
 #include "world/feature.h"
+#include "world/rivers.h"
 #include "world/block_system.h"
 #include "world/shape_modifiers.h"
 #include "world/stone_filler.h"
@@ -15,6 +17,7 @@
 #include "world/worldgen_column_cache.h"
 #include "world/worldgen_strata.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -754,7 +757,9 @@ static bool CheckShapeModifiers(uint64_t Seed) {
       for (int Idx = 0; Idx < GetShapeModifierCount(); Idx++) {
         Weighted |= ShapeModifierWeightAt(Idx, X, Z, Seed) > 0.0F;
       }
-      if (Weighted) {
+      RiverColumn River =
+          SampleRiverColumn(X, Z, Seed, SampleCoastDistance(X, Z, Seed));
+      if (Weighted || River.Count > 0) {
         continue;
       }
       ColumnShape Shape = EvaluateColumnShape(X, Z, Seed);
@@ -769,7 +774,7 @@ static bool CheckShapeModifiers(uint64_t Seed) {
     }
   }
   LogInfo("WORLDGEN_TEST: ok modifier weights (1, 0.5, 0) and %d unweighted "
-          "lattice columns equal their unmodified shape",
+          "lattice columns away from rivers equal their unmodified shape",
           Unweighted);
   return true;
 }
@@ -1050,7 +1055,13 @@ enum {
   CONTAIN_REGION_SIDE = 4,
   CONTAIN_REGION_BLOCKS = CONTAIN_REGION_SIDE * CHUNK_SIZE,
   CONTAIN_MAX_CUBES_Y = 24,
-  CONTAIN_REGION_COUNT = 12,
+  // The deep sea column's region, then coasts, then river channels.
+  CONTAIN_REGION_COUNT = 16,
+  CONTAIN_COAST_REGIONS = 5,
+  // River regions sit on links whose upstream level lies at least this far
+  // above the sea, found on rings of river cells around the origin.
+  CONTAIN_RIVER_MIN_LEVEL = 3,
+  CONTAIN_RIVER_REACH = 48,
   CONTAIN_LOGGED_LEAKS = 6,
   // Coast search grid, in columns, and how far a column's surface must reach
   // below and above its water level to count as coast. Continent coasts are
@@ -1086,11 +1097,12 @@ static int FindContainRegions(uint64_t Seed,
   Origins[0][0] = SeaColumnX - (CONTAIN_REGION_SIDE / 2);
   Origins[0][1] = SeaColumnZ - (CONTAIN_REGION_SIDE / 2);
   int Found = 1;
-  for (int Ring = 0; Ring <= CONTAIN_SEARCH_REACH && Found < CONTAIN_REGION_COUNT;
+  const int COAST_END = 1 + CONTAIN_COAST_REGIONS;
+  for (int Ring = 0; Ring <= CONTAIN_SEARCH_REACH && Found < COAST_END;
        Ring += CONTAIN_SEARCH_STEP) {
-    for (int Dx = -Ring; Dx <= Ring && Found < CONTAIN_REGION_COUNT;
+    for (int Dx = -Ring; Dx <= Ring && Found < COAST_END;
          Dx += CONTAIN_SEARCH_STEP) {
-      for (int Dz = -Ring; Dz <= Ring && Found < CONTAIN_REGION_COUNT;
+      for (int Dz = -Ring; Dz <= Ring && Found < COAST_END;
            Dz += CONTAIN_SEARCH_STEP) {
         if (abs(Dx) != Ring && abs(Dz) != Ring) {
           continue;
@@ -1108,6 +1120,29 @@ static int FindContainRegions(uint64_t Seed,
           Origins[Found][1] = Dz - (CONTAIN_REGION_SIDE / 2);
           Found++;
         }
+      }
+    }
+  }
+  // River channels: the region centred on a link's via point, which lies on
+  // the channel, every other river cell along the search rings so the
+  // regions spread over different rivers, steps and confluences.
+  int Skip = 0;
+  for (int Ring = 0; Ring <= CONTAIN_RIVER_REACH && Found < CONTAIN_REGION_COUNT;
+       Ring++) {
+    for (int Dx = -Ring; Dx <= Ring && Found < CONTAIN_REGION_COUNT; Dx++) {
+      for (int Dz = -Ring; Dz <= Ring && Found < CONTAIN_REGION_COUNT; Dz++) {
+        if (abs(Dx) != Ring && abs(Dz) != Ring) {
+          continue;
+        }
+        RiverNodeInfo Node = RiverNodeAt(Dx, Dz, Seed);
+        if (Node.Ocean || !Node.HasDown ||
+            Node.Accumulation < RiverSourceAccumulation() ||
+            Node.Water < SEA_LEVEL + CONTAIN_RIVER_MIN_LEVEL || (Skip++ % 2) != 0) {
+          continue;
+        }
+        Origins[Found][0] = FloorDivChunk(Node.ViaX) - (CONTAIN_REGION_SIDE / 2);
+        Origins[Found][1] = FloorDivChunk(Node.ViaZ) - (CONTAIN_REGION_SIDE / 2);
+        Found++;
       }
     }
   }
@@ -1242,6 +1277,207 @@ static void CountContainLeaks(int BaseColumnX, int BaseColumnZ, uint64_t Seed,
   }
 }
 
+
+// ---- River network purity -------------------------------------------------
+//
+// Every node of the river network must be the same whichever order or thread
+// asks for it: the shared tables are emptied, the same cells are evaluated in
+// row order, in a shuffled order, and by several threads at once in different
+// shuffled orders, and every result must match. The same holds for the river
+// columns built from them. Also reports how many nodes a single column query
+// evaluates from cold tables.
+
+enum {
+  PURITY_SIDE = 10,
+  PURITY_CELLS = PURITY_SIDE * PURITY_SIDE,
+  PURITY_COLUMNS = 64,
+  PURITY_THREADS = 4,
+  PURITY_COLD_QUERIES = 6
+};
+
+typedef struct {
+  int OriginX;
+  int OriginZ;
+  uint64_t Seed;
+  uint64_t Shuffle;
+  RiverNodeInfo Nodes[PURITY_CELLS];
+  RiverColumn Columns[PURITY_COLUMNS];
+} PurityRun;
+
+static bool SameNode(const RiverNodeInfo *A, const RiverNodeInfo *B) {
+  return A->X == B->X && A->Z == B->Z && A->Base == B->Base &&
+         A->Coast == B->Coast && A->Ocean == B->Ocean && A->Routed == B->Routed &&
+         A->HasDown == B->HasDown && A->DownCellX == B->DownCellX &&
+         A->DownCellZ == B->DownCellZ && A->ViaX == B->ViaX && A->ViaZ == B->ViaZ &&
+         A->Shore == B->Shore && A->Drains == B->Drains &&
+         A->Accumulation == B->Accumulation && A->Water == B->Water;
+}
+
+static bool SameColumn(const RiverColumn *A, const RiverColumn *B) {
+  if (A->Water != B->Water || A->Edge != B->Edge || A->Count != B->Count ||
+      A->Bed != B->Bed) {
+    return false;
+  }
+  for (int Idx = 0; Idx < A->Count; Idx++) {
+    const RiverChannel *Ca = &A->Channels[Idx];
+    const RiverChannel *Cb = &B->Channels[Idx];
+    if (Ca->Edge != Cb->Edge || Ca->HalfWidth != Cb->HalfWidth ||
+        Ca->Depth != Cb->Depth || Ca->Water != Cb->Water) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The order the run visits its cells: identity for Shuffle 0, otherwise a
+// Fisher-Yates shuffle driven by SplitMix64.
+static void PurityOrder(uint64_t Shuffle, int *Order, int Count) {
+  for (int Idx = 0; Idx < Count; Idx++) {
+    Order[Idx] = Idx;
+  }
+  uint64_t State = Shuffle;
+  for (int Idx = Count - 1; Shuffle != 0U && Idx > 0; Idx--) {
+    State = SplitMix64(State);
+    int Pick = (int)(State % (uint64_t)(Idx + 1));
+    int Keep = Order[Idx];
+    Order[Idx] = Order[Pick];
+    Order[Pick] = Keep;
+  }
+}
+
+static void *RunPurity(void *Arg) {
+  PurityRun *Run = (PurityRun *)Arg;
+  int Order[PURITY_CELLS];
+  PurityOrder(Run->Shuffle, Order, PURITY_CELLS);
+  for (int Idx = 0; Idx < PURITY_CELLS; Idx++) {
+    int Cell = Order[Idx];
+    Run->Nodes[Cell] = RiverNodeAt(Run->OriginX + (Cell % PURITY_SIDE),
+                                   Run->OriginZ + (Cell / PURITY_SIDE), Run->Seed);
+  }
+  int Columns[PURITY_COLUMNS];
+  PurityOrder(Run->Shuffle, Columns, PURITY_COLUMNS);
+  int Span = PURITY_SIDE * RiverCellSize();
+  int Spacing = Span / PURITY_COLUMNS;
+  for (int Idx = 0; Idx < PURITY_COLUMNS; Idx++) {
+    int Column = Columns[Idx];
+    // A diagonal of lattice columns across the cells.
+    int X = (Run->OriginX * RiverCellSize()) + (Column * Spacing);
+    int Z = (Run->OriginZ * RiverCellSize()) + (Column * Spacing);
+    X -= X % SHAPE_LATTICE_STEP;
+    Z -= Z % SHAPE_LATTICE_STEP;
+    Run->Columns[Column] =
+        SampleRiverColumn(X, Z, Run->Seed, SampleCoastDistance(X, Z, Run->Seed));
+  }
+  return NULL;
+}
+
+static bool SameRun(const PurityRun *A, const PurityRun *B, const char *What) {
+  for (int Cell = 0; Cell < PURITY_CELLS; Cell++) {
+    if (!SameNode(&A->Nodes[Cell], &B->Nodes[Cell])) {
+      LogError("WORLDGEN_TEST: FAIL river node (%d, %d) differs %s",
+               A->OriginX + (Cell % PURITY_SIDE), A->OriginZ + (Cell / PURITY_SIDE),
+               What);
+      return false;
+    }
+  }
+  for (int Column = 0; Column < PURITY_COLUMNS; Column++) {
+    if (!SameColumn(&A->Columns[Column], &B->Columns[Column])) {
+      LogError("WORLDGEN_TEST: FAIL river column %d differs %s", Column, What);
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool CheckRiverPurity(uint64_t Seed) {
+  if (!RiversLoaded()) {
+    LogError("WORLDGEN_TEST: FAIL assets/worldgen/rivers.json was not accepted, "
+             "so the world has no rivers");
+    return false;
+  }
+  static PurityRun SRuns[PURITY_THREADS + 2];
+  const uint64_t SHUFFLE = 0x5EED0000B3A00001ULL;
+  // Cells around the river node nearest the origin, so links, sinks and
+  // levels are all exercised.
+  int OriginX = -(PURITY_SIDE / 2);
+  int OriginZ = -(PURITY_SIDE / 2);
+  bool Placed = false;
+  for (int Ring = 0; Ring <= CONTAIN_RIVER_REACH && !Placed; Ring++) {
+    for (int Dx = -Ring; Dx <= Ring && !Placed; Dx++) {
+      for (int Dz = -Ring; Dz <= Ring && !Placed; Dz++) {
+        if (abs(Dx) != Ring && abs(Dz) != Ring) {
+          continue;
+        }
+        RiverNodeInfo Node = RiverNodeAt(Dx, Dz, Seed);
+        if (!Node.Ocean && Node.HasDown &&
+            Node.Accumulation >= RiverSourceAccumulation()) {
+          OriginX = Dx - (PURITY_SIDE / 2);
+          OriginZ = Dz - (PURITY_SIDE / 2);
+          Placed = true;
+        }
+      }
+    }
+  }
+  for (int Run = 0; Run < PURITY_THREADS + 2; Run++) {
+    SRuns[Run] = (PurityRun){.OriginX = OriginX,
+                             .OriginZ = OriginZ,
+                             .Seed = Seed,
+                             .Shuffle = (Run == 0) ? 0U : SHUFFLE + (uint64_t)Run};
+  }
+  RiverResetCaches();
+  (void)RunPurity(&SRuns[0]);
+  RiverResetCaches();
+  (void)RunPurity(&SRuns[1]);
+  if (!SameRun(&SRuns[0], &SRuns[1], "between row order and shuffled order")) {
+    return false;
+  }
+  RiverResetCaches();
+  pthread_t Threads[PURITY_THREADS];
+  bool Started[PURITY_THREADS];
+  for (int Idx = 0; Idx < PURITY_THREADS; Idx++) {
+    Started[Idx] =
+        pthread_create(&Threads[Idx], NULL, RunPurity, &SRuns[Idx + 2]) == 0;
+    if (!Started[Idx]) {
+      (void)RunPurity(&SRuns[Idx + 2]);
+    }
+  }
+  for (int Idx = 0; Idx < PURITY_THREADS; Idx++) {
+    if (Started[Idx]) {
+      (void)pthread_join(Threads[Idx], NULL);
+    }
+  }
+  for (int Idx = 0; Idx < PURITY_THREADS; Idx++) {
+    if (!SameRun(&SRuns[0], &SRuns[Idx + 2], "between threads")) {
+      return false;
+    }
+  }
+  int Rivers = 0;
+  for (int Cell = 0; Cell < PURITY_CELLS; Cell++) {
+    Rivers += (SRuns[0].Nodes[Cell].Accumulation >= RiverSourceAccumulation()) ? 1 : 0;
+  }
+
+  // Cold cost: nodes one column query evaluates from empty tables.
+  uint64_t Worst = 0;
+  for (int Query = 0; Query < PURITY_COLD_QUERIES; Query++) {
+    const RiverNodeInfo *Node = &SRuns[0].Nodes[(Query * PURITY_CELLS) /
+                                                PURITY_COLD_QUERIES];
+    int X = Node->ViaX - (Node->ViaX % SHAPE_LATTICE_STEP);
+    int Z = Node->ViaZ - (Node->ViaZ % SHAPE_LATTICE_STEP);
+    RiverResetCaches();
+    uint64_t Before = RiverNodeEvaluations();
+    (void)SampleRiverColumn(X, Z, Seed, SampleCoastDistance(X, Z, Seed));
+    uint64_t Touched = RiverNodeEvaluations() - Before;
+    Worst = (Touched > Worst) ? Touched : Worst;
+  }
+  RiverResetCaches();
+  LogInfo("WORLDGEN_TEST: ok river network pure over %d nodes (%d rivers) and "
+          "%d columns: row order, shuffled, %d threads agree; a cold column "
+          "query evaluates at most %llu nodes",
+          PURITY_CELLS, Rivers, PURITY_COLUMNS, PURITY_THREADS,
+          (unsigned long long)Worst);
+  return true;
+}
+
 static bool CheckWaterContainment(SelfTestScratch *Scratch, uint64_t Seed) {
   int Origins[CONTAIN_REGION_COUNT][2];
   int RegionCount = FindContainRegions(Seed, Origins);
@@ -1357,11 +1593,15 @@ static bool RunChecks(SelfTestScratch *Scratch) {
     }
   }
 
+  // Rivers first: they do not depend on the structure pass, which some seeds
+  // leave unchecked.
+  if (!CheckRiverPurity(Seed) || !CheckWaterContainment(Scratch, Seed)) {
+    return false;
+  }
   if (!CheckStructureRegion(Scratch, Seed) ||
       !CheckFloodRegion(Scratch, Seed) || !CheckFillerRegion(Scratch, Seed) ||
       !CheckModifierRegions(Scratch, Seed) ||
-      !CheckCornerPlaneReuse(Scratch, Seed) ||
-      !CheckWaterContainment(Scratch, Seed)) {
+      !CheckCornerPlaneReuse(Scratch, Seed)) {
     return false;
   }
 

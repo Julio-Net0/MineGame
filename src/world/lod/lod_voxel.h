@@ -43,6 +43,24 @@ static inline LodVoxel LodVoxelPack(BlockID Id, unsigned Biome, unsigned SkyLigh
           << LOD_VOXEL_BLOCK_LIGHT_SHIFT);
 }
 
+// Water and its frozen surface carry no block light, so on them the
+// block-light nibble holds the surface drop instead: how far the water
+// surface lies below the voxel's top, in sixteenths of the voxel's size (0
+// for the sea, whose surface the LOD shader places itself). The LOD mesh
+// lowers river and lake surfaces by it.
+enum {
+  LOD_VOXEL_DROP_STEPS = 16
+};
+
+static inline LodVoxel LodVoxelWithWaterDrop(LodVoxel Voxel, unsigned Drop) {
+  return (Voxel & ~((LodVoxel)LOD_VOXEL_LIGHT_MASK << LOD_VOXEL_BLOCK_LIGHT_SHIFT)) |
+         ((LodVoxel)(Drop & LOD_VOXEL_LIGHT_MASK) << LOD_VOXEL_BLOCK_LIGHT_SHIFT);
+}
+
+static inline unsigned LodVoxelWaterDrop(LodVoxel Voxel) {
+  return (Voxel >> LOD_VOXEL_BLOCK_LIGHT_SHIFT) & LOD_VOXEL_LIGHT_MASK;
+}
+
 // A solid, fluid or see-through voxel with the default light.
 static inline LodVoxel LodVoxelMake(BlockID Id, unsigned Biome) {
   return LodVoxelPack(Id, Biome, LOD_VOXEL_DEFAULT_SKY_LIGHT,

@@ -62,8 +62,11 @@ typedef struct {
   // How far below Base no cave may open (see cave_fields.h).
   float ShellDepth;
   // Water surface in blocks: every open block at or below it holds water.
-  // Sea level everywhere for now; rivers and lakes will raise it.
+  // Sea level, or the level of the river channel holding the column.
   float WaterLevel;
+  // The river bed material of a column inside a channel (RiverBed in
+  // world/rivers.h), RIVER_BED_NONE elsewhere.
+  int Bed;
 } ColumnShape;
 
 // Installs the built-in fields and shape. Must run before the loaders.
@@ -94,12 +97,18 @@ float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed);
 // for consumers that must bound the ocean floor, such as the LOD hand-off.
 float GetShapeFloorBound(void);
 
+// The base height and coast distance of a lattice column before landform
+// modifiers and rivers: the terrain the river network drains.
+void EvaluatePreRiverColumn(int LatticeX, int LatticeZ, uint64_t Seed,
+                            float *OutBase, float *OutCoast);
+
 // The one shape function: the column cache, the preliminary surface, and the
 // density probe all call it, so they cannot diverge.
 ColumnShape EvaluateColumnShape(int LatticeX, int LatticeZ, uint64_t Seed);
 
-// The same column before the landform modifiers (splines and relief only); for
-// the modifier weights, tools and the self-test. OutCoords, when not NULL,
+// The same column before the landform modifiers and rivers (splines and
+// relief only, at sea level); for the modifier weights, tools and the
+// self-test. OutCoords, when not NULL,
 // receives the eroded shape coordinates the column was built from.
 ColumnShape EvaluateColumnShapeUnmodified(int LatticeX, int LatticeZ,
                                           uint64_t Seed, ShapeCoords *OutCoords);

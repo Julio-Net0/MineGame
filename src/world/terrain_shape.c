@@ -9,6 +9,7 @@
 #include "world/chunk.h"
 #include "world/coast_features.h"
 #include "world/relief.h"
+#include "world/rivers.h"
 #include "world/shape_modifiers.h"
 #include <math.h>
 #include <stdio.h>
@@ -977,7 +978,64 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
   Shape.Variation = fmaxf(0.0F, EvaluateSpline(Data, Data->VariationRoot, &Coords));
   Shape.ShellDepth = 0.0F;
   Shape.WaterLevel = 0.0F;
+  Shape.Bed = RIVER_BED_NONE;
   return Shape;
+}
+
+void EvaluatePreRiverColumn(int LatticeX, int LatticeZ, uint64_t Seed,
+                            float *OutBase, float *OutCoast) {
+  ShapeCoords Coords;
+  ColumnShape Shape = SplineShape(LatticeX, LatticeZ, Seed, &Coords);
+  *OutBase = Shape.Base;
+  *OutCoast = Coords.Values[SHAPE_COORD_COAST];
+}
+
+static float WaterOfRiver(const RiverColumn *River) {
+  return (River->Water != RIVER_NO_WATER) ? (float)River->Water
+                                          : (float)SEA_LEVEL;
+}
+
+// The river's part of a column, last: its channel and valley carve, banks and
+// sills standing above any higher channel level within reach, the 3D noise
+// faded out along the corridor, its water level, bed and cave shell.
+static void ApplyRiver(int LatticeX, int LatticeZ, uint64_t Seed, float Coast,
+                       ColumnShape *Shape) {
+  RiverColumn River = SampleRiverColumn(LatticeX, LatticeZ, Seed, Coast);
+  Shape->WaterLevel = WaterOfRiver(&River);
+  Shape->Bed = (int)River.Bed;
+  float ShellWater = Shape->WaterLevel;
+  if (River.Count > 0) {
+    bool Capped = false;
+    float Carved = RiverCarveBase(&River, Shape->Base, &Capped);
+    RiverCountCarve(Carved < Shape->Base, Capped);
+    Shape->Base = Carved;
+    Shape->Variation *= RiverVariationScale(&River);
+  }
+  if (RiverColumnNearChannel(&River)) {
+    int Near = RiverWaterNear(LatticeX, LatticeZ, Seed);
+    if (Near != RIVER_NO_WATER && (float)Near > Shape->WaterLevel) {
+      // A channel column under a higher level nearby is a cascade's sill,
+      // just above that level; a dry column is a bank.
+      float Margin = (River.Water != RIVER_NO_WATER) ? RiverSillMargin()
+                                                     : RiverBankMargin();
+      Shape->Base = fmaxf(Shape->Base, (float)Near + Margin);
+      ShellWater = (float)Near;
+    }
+  }
+  Shape->ShellDepth =
+      CaveShellDepth(LatticeX, LatticeZ, Shape->Base, ShellWater, Seed);
+  // Caves are not part of the river valleys: a channel can lie deep where it
+  // fills a hollow, so no cave opens within a valley above its level minus
+  // RIVER_CAVE_CLEARANCE.
+  if (River.Count > 0) {
+    const float RIVER_CAVE_CLEARANCE = 128.0F;
+    float Level = fmaxf(ShellWater, (float)River.Channels[0].Water);
+    for (int Idx = 1; Idx < River.Count && Idx < RIVER_COLUMN_CHANNELS; Idx++) {
+      Level = fmaxf(Level, (float)River.Channels[Idx].Water);
+    }
+    Shape->ShellDepth = fmaxf(Shape->ShellDepth,
+                              Shape->Base - (Level - RIVER_CAVE_CLEARANCE));
+  }
 }
 
 ColumnShape EvaluateColumnShapeUnmodified(int LatticeX, int LatticeZ,
@@ -987,7 +1045,7 @@ ColumnShape EvaluateColumnShapeUnmodified(int LatticeX, int LatticeZ,
   if (OutCoords != NULL) {
     *OutCoords = Coords;
   }
-  Shape.WaterLevel = EvaluateWaterLevel(LatticeX, LatticeZ, Seed);
+  Shape.WaterLevel = (float)SEA_LEVEL;
   Shape.ShellDepth = CaveShellDepth(LatticeX, LatticeZ, Shape.Base,
                                     Shape.WaterLevel, Seed);
   return Shape;
@@ -1036,19 +1094,16 @@ static ColumnShape EvaluateColumnShapeFresh(int LatticeX, int LatticeZ,
                                             uint64_t Seed) {
   ShapeCoords Coords;
   ColumnShape Shape = SplineShape(LatticeX, LatticeZ, Seed, &Coords);
-  // Landforms last, so the cave shell follows the modified surface.
+  // Landforms, then rivers, so the channel cuts through them and the cave
+  // shell follows the final surface.
   ApplyShapeModifiers(LatticeX, LatticeZ, &Shape.Base, &Shape.Variation, Seed);
-  Shape.WaterLevel = EvaluateWaterLevel(LatticeX, LatticeZ, Seed);
-  Shape.ShellDepth = CaveShellDepth(LatticeX, LatticeZ, Shape.Base,
-                                    Shape.WaterLevel, Seed);
+  ApplyRiver(LatticeX, LatticeZ, Seed, Coords.Values[SHAPE_COORD_COAST], &Shape);
   return Shape;
 }
 
 float EvaluateWaterLevel(int LatticeX, int LatticeZ, uint64_t Seed) {
-  (void)LatticeX;
-  (void)LatticeZ;
-  (void)Seed;
-  return (float)SEA_LEVEL;
+  RiverColumn River = SampleRiverColumnAt(LatticeX, LatticeZ, Seed);
+  return WaterOfRiver(&River);
 }
 
 float GetCeilingTaper(void) { return GetShapeState()->Data.CeilingTaper; }

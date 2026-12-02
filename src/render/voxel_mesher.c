@@ -442,6 +442,8 @@ typedef struct {
     uint16_t Tint565;
     int Ao[4];
     bool FlipQuad;
+    // LOD water surface drop (see VoxelLodBiomes), 0 for every other face.
+    uint8_t Drop;
 } FaceMaskData;
 
 typedef struct {
@@ -576,6 +578,7 @@ static bool MasksCompatible(const FaceMaskData *A, const FaceMaskData *B) {
     // already agree on it -- otherwise the rectangle would take one block's
     // colour and paint it across the whole span.
     if (A->Tint565 != B->Tint565) { return false; }
+    if (A->Drop != B->Drop) { return false; }
     for (int IdxI = 0; IdxI < VERTICES_PER_FACE; IdxI++) { if (A->Ao[IdxI] != B->Ao[IdxI]) { return false; } }
     return true;
 }
@@ -659,6 +662,10 @@ static void FillFaceCell(const ChunkSnapshot *Snap, const VoxelLodBiomes *LodBio
 
     Cell->BlockId  = Id;
     Cell->TexIndex = (uint16_t)GetFaceTex(Def, Fd->Face);
+    Cell->Drop = (LodBiomes != NULL && Lx >= 0 && Ly >= 0 && Lz >= 0 &&
+                  Lx < CHUNK_SIZE && Ly < CHUNK_SIZE && Lz < CHUNK_SIZE)
+                     ? LodBiomes->WaterDrop[Lx][Ly][Lz]
+                     : 0U;
     if (Skirt) {
         for (int Corner = 0; Corner < VERTICES_PER_FACE; Corner++) {
             Cell->Ao[Corner] = 0;
@@ -776,6 +783,7 @@ static void ScanGreedyMask(FaceMaskData Mask[CHUNK_SIZE][CHUNK_SIZE],
             // The LOD blends only what a viewer sees through; leaves stay
             // opaque (see VoxelMeshLodSection).
             uint32_t FaceFlags = Flags;
+            int OverlaySlot = GetFaceOverlay(Def, Fd->Face);
             if (State->LodBiomes != NULL) {
                 if (Target == MESH_TARGET_TRANSLUCENT &&
                     !RenderBlockLayerSeeThrough(Origin->TexIndex)) {
@@ -783,14 +791,16 @@ static void ScanGreedyMask(FaceMaskData Mask[CHUNK_SIZE][CHUNK_SIZE],
                 }
                 if (IsSeaSurfaceBlock(Origin->BlockId)) {
                     FaceFlags |= VOXEL_LOD_FLAG_SEA;
+                    // Water has no overlay: lod.vert reads the slot of a
+                    // water face as its surface drop.
+                    OverlaySlot = Origin->Drop;
                 }
             }
 
             AddGreedyFaceToMeshBuilder(State, Target, Fd->Face,
                                        FirstLpos[0], FirstLpos[1],
                                        FirstLpos[2], W, H,
-                                       Origin->TexIndex,
-                                       GetFaceOverlay(Def, Fd->Face),
+                                       Origin->TexIndex, OverlaySlot,
                                        Origin->Ao, Origin->Tint565,
                                        Origin->FlipQuad, FaceFlags);
 
@@ -938,6 +948,7 @@ static void BuildRockCapPass(const ChunkSnapshot *Snap, const CullColumns *Cols,
                 Lpos[Fd->VAxis] = V;
                 FaceMaskData *Cell = &Mask[U][V];
                 Cell->BlockId = Stone;
+                Cell->Drop = 0U;
                 Cell->TexIndex = (uint16_t)GetFaceTex(Def, Fd->Face);
                 Cell->FlipQuad = ComputeFaceAO(Snap, Lpos[0], Lpos[1], Lpos[2],
                                                Fd->Face, Cell->Ao);
@@ -1284,6 +1295,8 @@ void VoxelPrepareLodSection(VoxelLodInput *Input, LodVoxel Decoded[LOD_SECTION_V
                 Input->Biomes.Cells[X + VOXEL_LOD_BIOME_MARGIN][Y]
                                    [Z + VOXEL_LOD_BIOME_MARGIN] =
                     (unsigned char)LodVoxelBiome(Voxel);
+                Input->Biomes.WaterDrop[X][Y][Z] =
+                    (unsigned char)LodVoxelWaterDrop(Voxel);
             }
         }
     }

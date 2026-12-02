@@ -127,8 +127,11 @@ void main() {
     );
     fragLayer = float(w1 & 4095u);
     uint overlaySlot = (w1 >> 12u) & 15u;
-    fragOverlayLayer = (overlaySlot == 0u) ? -1.0
-                                           : float(uOverlayLayers[overlaySlot]);
+    bool waterFace = ((w0 >> 31u) & 1u) != 0u;
+    // Water faces carry their surface drop in the overlay slot instead.
+    fragOverlayLayer = (overlaySlot == 0u || waterFace)
+                           ? -1.0
+                           : float(uOverlayLayers[overlaySlot]);
 
     uint normal = min((w0 >> 27u) & 7u, 5u);
     fragLight = FaceLight(normal) * ao;
@@ -147,12 +150,21 @@ void main() {
     // Blocks are centred on integers, so a voxel corner sits at -0.5.
     vec3 relative = vec3(meta.xyz - uCameraBlock) + (localPos * scale) -
                     vec3(0.5) - uCameraFrac;
-    if (((w0 >> 31u) & 1u) != 0u) {
-        // Block row whose bottom this vertex's voxel line is.
-        int lineY = meta.y + (int(localPos.y) * meta.w);
-        int seaVoxelTop = (uSeaLevel >> findLSB(meta.w) << findLSB(meta.w)) + meta.w;
-        if (lineY == seaVoxelTop) {
-            relative.y -= float(seaVoxelTop - (uSeaLevel + 1));
+    if (waterFace) {
+        if (overlaySlot != 0u) {
+            // A river or lake surface: lower the face's top edge (the whole
+            // top face, the upper vertices of a side face) by the drop.
+            bool topEdge = normal == 0u || (normal >= 2u && ((w0 >> 20u) & 31u) == 0u);
+            if (topEdge) {
+                relative.y -= float(overlaySlot) * float(meta.w) / 16.0;
+            }
+        } else {
+            // Block row whose bottom this vertex's voxel line is.
+            int lineY = meta.y + (int(localPos.y) * meta.w);
+            int seaVoxelTop = (uSeaLevel >> findLSB(meta.w) << findLSB(meta.w)) + meta.w;
+            if (lineY == seaVoxelTop) {
+                relative.y -= float(seaVoxelTop - (uSeaLevel + 1));
+            }
         }
     }
     vec3 probe = relative - (FACE_NORMALS[normal] * 0.5);

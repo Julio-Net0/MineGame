@@ -100,6 +100,9 @@ typedef struct VoxelLodBiomes {
   // the nearest layers of its four side neighbours (its own edge repeated
   // where a neighbour is absent, and at the corners).
   unsigned char Cells[VOXEL_LOD_BIOME_SPAN][CHUNK_SIZE][VOXEL_LOD_BIOME_SPAN];
+  // The section's own voxels' water surface drop (LodVoxelWaterDrop), in
+  // sixteenths of a voxel; 0 everywhere but river and lake surfaces.
+  unsigned char WaterDrop[CHUNK_SIZE][CHUNK_SIZE][CHUNK_SIZE];
   // Level 1 blends tints across biome cells exactly as chunks do; the
   // section's world origin in blocks places the cells.
   bool Blend;

@@ -625,7 +625,9 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # erosion leaves as version 9 had it; recorded from repeated identical
     # runs. The interact poses after the break look straight down a
     # one-block shaft, so only the chunks under it render.
-    10: {
+    # Version 11 (rivers): no river reaches the regression poses, so every
+    # count equals version 10's.
+    11: {
         8: {
             "spawn": 208,
             "far": 115,
@@ -1047,6 +1049,15 @@ BIOME_MAP_SIDE = 1024
 # Version 10 (relief erosion): 24 distinct biomes, ocean match 1.0, peak match
 # 1.0, modifier agreement >= 0.836 (Badlands).
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    11: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        # As version 10: rivers carve through the landforms but leave their
+        # biomes alone (B4 restores the Badlands gate).
+        "modifierMinAgreement": 0.80,
+    },
     10: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1189,7 +1200,8 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
 # lower value (better merging) passes, a higher one means translucent faces
 # stopped merging.
 EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
-    10: {
+    # Version 11 (rivers) measures the same counts as version 10.
+    11: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer

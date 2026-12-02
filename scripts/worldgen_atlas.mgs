@@ -10,7 +10,14 @@
 # (ruggedness over land, mountain belts outlined at 0.5), <name>_biome.png
 # (unless "terrain") and <name>_atlas.json, whose "relief" object holds the
 # share of land above +200, the plains and belt shares and the belt length,
-# width and elongation quantiles:
+# width and elongation quantiles. Passes of 256 blocks per pixel or finer also
+# write <name>_rivers.png (the river network over the relief, blue where it
+# reaches the sea, red where it ends in an endorheic sink) and a "rivers"
+# object: river length per 64k^2, the share of it that drains to the sea (by
+# the network and by a flood from the sea over the rasterised levels, plain
+# and with the window's edge as an outlet), uphill links and level samples,
+# perched nodes, ridge crossings (16 b/px and finer passes), the canyon cap
+# share and example links for cameras:
 #   world2m: 2M blocks at 2048 blocks per pixel (1024 px), terrain only: the
 #          gate pass for ocean share. The ~120k continent size field biases
 #          regions on purpose, so smaller windows drift off the world share.
