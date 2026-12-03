@@ -4,7 +4,7 @@
   "family": "lowland",
   "depth": [-1000.0, 11.0],
   "temperature": [0.62, 0.8],
-  "humidity": [0, 0.6],
+  "humidity": [0, 0.5],
   "elevation": [3, 160],
   "water": [0, 0],
   "surfaceBlock": "Grass",

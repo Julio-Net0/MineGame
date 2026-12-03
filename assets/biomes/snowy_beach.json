@@ -3,7 +3,7 @@
   "name": "Snowy Beach",
   "family": "coast",
   "depth": [-1000.0, 11.0],
-  "temperature": [0, 0.2],
+  "temperature": [0, 0.07],
   "elevation": [-2, 3],
   "coast": [-300, 400],
   "water": [0, 0],

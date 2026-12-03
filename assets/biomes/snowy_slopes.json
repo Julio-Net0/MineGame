@@ -3,7 +3,7 @@
   "name": "Snowy Slopes",
   "family": "highland",
   "depth": [-1000.0, 11.0],
-  "temperature": [0, 0.2],
+  "temperature": [0, 0.08],
   "elevation": [160, 330],
   "water": [0, 0],
   "surfaceBlock": "snow_block",

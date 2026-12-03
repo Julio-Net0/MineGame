@@ -3,7 +3,7 @@
   "name": "Stony Peaks",
   "family": "peak",
   "depth": [-1000.0, 11.0],
-  "temperature": [0.35, 1],
+  "temperature": [0.2, 1],
   "elevation": [330, 1000],
   "water": [0, 0],
   "surfaceBlock": "Stone",

@@ -3,7 +3,7 @@
   "name": "Shattered Hills",
   "family": "highland",
   "depth": [-1000.0, 11.0],
-  "temperature": [0.4, 1],
+  "temperature": [0.2, 1],
   "variant": [0, 0.35],
   "elevation": [160, 330],
   "water": [0, 0],

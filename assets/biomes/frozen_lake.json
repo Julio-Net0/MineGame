@@ -3,7 +3,7 @@
   "name": "Frozen Lake",
   "family": "water",
   "depth": [-1000.0, 11.0],
-  "temperature": [0, 0.2],
+  "temperature": [0, 0.07],
   "water": [2, 2],
   "surfaceBlock": "snow_block",
   "subsurfaceBlock": "Dirt",

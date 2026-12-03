@@ -46,9 +46,9 @@
     "seaTemperatureCdf": "assets/worldgen/climate_sea_temperature_cdf.json",
     "edgeAmplitude": 160,
     "dither": 0.003,
-    "lapse": 0.0012,
+    "lapse": 0.0009,
     "lapseStart": 100,
-    "continentality": { "dry": 0.4, "near": 300, "far": 4000 },
+    "continentality": { "dry": 0.3, "near": 300, "far": 4000 },
     "sea": { "near": 0, "far": 2000 },
     "rainShadow": {
       "enabled": true,

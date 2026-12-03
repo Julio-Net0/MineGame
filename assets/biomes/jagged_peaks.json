@@ -3,7 +3,7 @@
   "name": "Jagged Peaks",
   "family": "peak",
   "depth": [-1000.0, 11.0],
-  "temperature": [0, 0.35],
+  "temperature": [0, 0.2],
   "variant": [0.5, 1],
   "elevation": [330, 1000],
   "water": [0, 0],

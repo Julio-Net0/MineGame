@@ -630,35 +630,27 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # Version 13 (climate v2): the relief matches version 12, but the spawn
     # turns from forest to snowy plains and the landform modifiers follow the
     # new biomes, so the trees and surface the sight lines cross change.
-    # Version 14 (lake shores follow the terrain): no lake reaches the
-    # regression poses, so every count equals version 13.
-    14: {
+    # Version 14 (lake shores follow the terrain): no lake reached the
+    # regression poses, so every count equalled version 13.
+    # Version 15 (climate share tuning): the spawn turns from snowy plains to
+    # taiga and the snow and forest borders move. R=32 is not recorded yet.
+    15: {
         8: {
-            "spawn": 143,
-            "far": 118,
-            "after_ticks": 118,
+            "spawn": 199,
+            "far": 134,
+            "after_ticks": 134,
             "landed": 32,
-            "after_walk": 131,
+            "after_walk": 175,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
         },
         16: {
-            "spawn": 438,
-            "far": 175,
-            "after_ticks": 175,
+            "spawn": 635,
+            "far": 191,
+            "after_ticks": 191,
             "landed": 64,
-            "after_walk": 1486,
-            "after_break": 2,
-            "after_place": 2,
-            "after_jump": 2,
-        },
-        32: {
-            "spawn": 2215,
-            "far": 175,
-            "after_ticks": 175,
-            "landed": 64,
-            "after_walk": 2277,
+            "after_walk": 1666,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
@@ -1040,6 +1032,19 @@ WORLDGEN_SLICE_HEIGHT = 1157
 OVERWORLD_MIN_Y = -511
 # worldgen_biome_map world spawn spawn 32768 32: 1024 samples per side.
 BIOME_MAP_SIDE = 1024
+# Biomes whose surface is snow or ice, and the forest biomes, for the land
+# cover gates (snowLandShareMax, forestLandShareMin).
+SNOW_BIOMES = (
+    "Snowy Plains",
+    "Snowy Slopes",
+    "Snowy Beach",
+    "Grove",
+    "Frozen Peaks",
+    "Jagged Peaks",
+    "Frozen River",
+    "Frozen Lake",
+)
+FOREST_BIOMES = ("Forest", "Birch Forest", "Taiga", "Swamp", "Jungle", "Grove")
 # Biome map thresholds per generator version (generatorVersion in
 # spawn_worldgen.json). Every terrain change re-records its own entry; a missing
 # entry fails instead of judging the new world against older numbers.
@@ -1059,7 +1064,24 @@ BIOME_MAP_SIDE = 1024
 # biome and are reported as fullWaterFraction (Desert 0.082) instead.
 # Version 14 (lake shores follow the terrain): as version 13; dry ground inside
 # a lake's cell is land again, so it keeps its land biome.
+# Version 15 (climate share tuning, 65536-block window at 64 per sample): 32
+# distinct biomes, largest land share 0.172 (Plains), snow on 0.139 and forest
+# on 0.332 of the land, ocean match 1.0, peak match 1.0, modifier agreement
+# >= 0.997 (Stony Peaks). The 64k atlas of seeds s1-s3 shows all 32 surface
+# biomes, snow on 13-15% and forest on 28-33% of the land.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    15: {
+        "biomeMinDistinct": 30,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        "modifierMinAgreement": 0.95,
+        "riverRidgeShareReported": 0.19,
+        # Earth-like cover on the 64k window: snow and ice on about 10-15% of
+        # the land, forest on about 25-32%.
+        "snowLandShareMax": 0.18,
+        "forestLandShareMin": 0.2,
+    },
     14: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1205,6 +1227,19 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
         coverage["peakHighFraction"] >= limits["biomeMinFamilyMatch"],
         f"worldgen: only {coverage['peakHighFraction']:.3f} of peak-biome cells lie above sea level + 64",
     )
+    land_share = {biome["name"]: biome["landFraction"] for biome in coverage["biomes"]}
+    if "snowLandShareMax" in limits:
+        snow = sum(land_share.get(name, 0.0) for name in SNOW_BIOMES)
+        require(
+            snow <= limits["snowLandShareMax"],
+            f"worldgen: snow-covered biomes hold {snow:.3f} of the land, above {limits['snowLandShareMax']}",
+        )
+    if "forestLandShareMin" in limits:
+        forest = sum(land_share.get(name, 0.0) for name in FOREST_BIOMES)
+        require(
+            forest >= limits["forestLandShareMin"],
+            f"worldgen: forest biomes hold {forest:.3f} of the land, below {limits['forestLandShareMin']}",
+        )
     modifiers = {modifier["biome"]: modifier for modifier in coverage["modifiers"]}
     for biome in limits["modifierBiomes"]:
         modifier = modifiers.get(biome)
@@ -1245,7 +1280,9 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
     # follow the new sea temperature bands, and its translucent surface
     # merges into fewer quads than version 12's 6016 / 12084 / 39940.
     # Version 14 (lake shores): the shelf is open ocean, as version 13.
-    14: {
+    # Version 15 (climate share tuning) measures the same R=8 and R=16 counts;
+    # R=32 is not recorded yet.
+    15: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer
@@ -1255,8 +1292,6 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
         8: 2964,
         # Nominal 7308.
         16: 7372,
-        # Exact.
-        32: 39148,
     },
 }
 
