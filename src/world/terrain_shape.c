@@ -971,6 +971,39 @@ void EvaluatePreRiverColumn(int LatticeX, int LatticeZ, uint64_t Seed,
   *OutCoast = Coords.Values[SHAPE_COORD_COAST];
 }
 
+// Per-thread memo of recent landform bases: a lake column's shore distance
+// reads its neighbours' too.
+enum {
+  LANDFORM_MEMO_SLOTS = 512
+};
+
+typedef struct {
+  int X;
+  int Z;
+  uint64_t Seed;
+  bool Valid;
+  float Base;
+} LandformMemoEntry;
+
+float EvaluateLandformBase(int LatticeX, int LatticeZ, uint64_t Seed) {
+  static _Thread_local LandformMemoEntry SMemo[LANDFORM_MEMO_SLOTS];
+  const unsigned int HALF_BITS = 32U;
+  uint64_t Key = ((uint64_t)(uint32_t)LatticeX << HALF_BITS) |
+                 (uint64_t)(uint32_t)LatticeZ;
+  LandformMemoEntry *Entry =
+      &SMemo[SplitMix64(Key ^ Seed) % (uint64_t)LANDFORM_MEMO_SLOTS];
+  if (Entry->Valid && Entry->X == LatticeX && Entry->Z == LatticeZ &&
+      Entry->Seed == Seed) {
+    return Entry->Base;
+  }
+  ShapeCoords Coords;
+  ColumnShape Shape = SplineShape(LatticeX, LatticeZ, Seed, &Coords);
+  ApplyShapeModifiers(LatticeX, LatticeZ, &Shape.Base, &Shape.Variation, Seed);
+  *Entry = (LandformMemoEntry){
+      .X = LatticeX, .Z = LatticeZ, .Seed = Seed, .Valid = true, .Base = Shape.Base};
+  return Shape.Base;
+}
+
 static float WaterOfRiver(const RiverColumn *River) {
   return (River->Water != RIVER_NO_WATER) ? (float)River->Water
                                           : (float)SEA_LEVEL;

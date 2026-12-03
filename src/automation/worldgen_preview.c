@@ -948,6 +948,9 @@ enum {
   ATLAS_RIVER_DRAINS = 1,
   ATLAS_RIVER_ENDORHEIC = 2,
   ATLAS_RIVER_LAKE = 3,
+  // Kinds of dry lake columns.
+  ATLAS_LAKE_SILL = 1,
+  ATLAS_LAKE_DRY_BED = 2,
   // Lake columns the levee survey checks around each lake, in blocks.
   ATLAS_LEVEE_MARGIN = 32,
   ATLAS_RIDGE_KINDS = 3,
@@ -1031,6 +1034,10 @@ typedef struct {
   // lakes), sampled with the rest when rivers are rasterised.
   int16_t *LakeWater;
   uint32_t *LakeId;
+  // Whether the lattice column a lake claims stands at or above its level:
+  // ATLAS_LAKE_SILL where the bank rule raised it over higher water nearby,
+  // ATLAS_LAKE_DRY_BED otherwise.
+  unsigned char *LakeDry;
   bool RiversRasterised;
   struct AtlasRiverStats *Rivers;
 } AtlasGrid;
@@ -1120,14 +1127,20 @@ static void *AtlasSampleRows(void *Arg) {
       if (Grid->LakeWater != NULL) {
         Grid->LakeWater[Cell] = (int16_t)RIVER_NO_WATER;
         Grid->LakeId[Cell] = 0;
+        Grid->LakeDry[Cell] = 0U;
         int Level = RIVER_NO_WATER;
         uint32_t Id = 0;
+        int LatticeX = FloorDiv(X, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
+        int LatticeZ = FloorDiv(Z, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
         if (Grid->Land[Cell] &&
-            RiverLakeAt(FloorDiv(X, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP,
-                        FloorDiv(Z, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP,
-                        Grid->Seed, &Level, &Id)) {
+            RiverLakeAt(LatticeX, LatticeZ, Grid->Seed, &Level, &Id)) {
           Grid->LakeWater[Cell] = (int16_t)Level;
           Grid->LakeId[Cell] = Id;
+          if (GetPreliminarySurface(LatticeX, LatticeZ, Grid->Seed) >= Level) {
+            ColumnShape Shape = EvaluateColumnShape(LatticeX, LatticeZ, Grid->Seed);
+            Grid->LakeDry[Cell] = (Shape.Levee > 0.0F) ? (unsigned char)ATLAS_LAKE_SILL
+                                                       : (unsigned char)ATLAS_LAKE_DRY_BED;
+          }
         }
       }
       if (Grid->Biomes) {
@@ -2891,6 +2904,14 @@ static bool AddLakes(cJSON *Node, const AtlasGrid *Grid) {
   bool Ok = Labels != NULL && Stack != NULL;
   long LandPixels = 0;
   long LakePixels = 0;
+  // Land pixels a lake claims, and those of them whose lattice column stands
+  // at or above the lake's level: sills over higher water nearby and dry lake
+  // beds, all and of sink lakes alone (not ponds).
+  long ClaimedPixels = 0;
+  long SillPixels = 0;
+  long DryBedPixels = 0;
+  long SinkClaimedPixels = 0;
+  long SinkDryBedPixels = 0;
   int SinkLakes = 0;
   int Ponds = 0;
   int Fragments = 0;
@@ -2903,6 +2924,15 @@ static bool AddLakes(cJSON *Node, const AtlasGrid *Grid) {
   }
   for (size_t Start = 0; Ok && Start < Count; Start++) {
     LandPixels += Grid->Land[Start] ? 1 : 0;
+    if (Grid->Land[Start] && Grid->LakeWater[Start] != RIVER_NO_WATER) {
+      ClaimedPixels++;
+      SillPixels += (Grid->LakeDry[Start] == ATLAS_LAKE_SILL) ? 1 : 0;
+      DryBedPixels += (Grid->LakeDry[Start] == ATLAS_LAKE_DRY_BED) ? 1 : 0;
+      if ((Grid->LakeId[Start] & RIVER_POND_ID_BIT) == 0U) {
+        SinkClaimedPixels++;
+        SinkDryBedPixels += (Grid->LakeDry[Start] == ATLAS_LAKE_DRY_BED) ? 1 : 0;
+      }
+    }
     if (Grid->River[Start] != ATLAS_RIVER_LAKE || Labels[Start] >= 0) {
       continue;
     }
@@ -2977,6 +3007,21 @@ static bool AddLakes(cJSON *Node, const AtlasGrid *Grid) {
                               (double)(SinkLakes + Ponds) * Scale);
       cJSON_AddNumberToObject(Lakes, "areaShareOfLand",
                               (LandPixels > 0) ? (double)LakePixels / (double)LandPixels
+                                               : 0.0);
+      cJSON_AddNumberToObject(Lakes, "dryBedShare",
+                              (ClaimedPixels > 0)
+                                  ? (double)DryBedPixels / (double)ClaimedPixels
+                                  : 0.0);
+      cJSON_AddNumberToObject(Lakes, "sinkDryBedShare",
+                              (SinkClaimedPixels > 0)
+                                  ? (double)SinkDryBedPixels / (double)SinkClaimedPixels
+                                  : 0.0);
+      cJSON_AddNumberToObject(Lakes, "sillShare",
+                              (ClaimedPixels > 0)
+                                  ? (double)SillPixels / (double)ClaimedPixels
+                                  : 0.0);
+      cJSON_AddNumberToObject(Lakes, "dryBedShareOfLand",
+                              (LandPixels > 0) ? (double)DryBedPixels / (double)LandPixels
                                                : 0.0);
       cJSON_AddNumberToObject(Lakes, "submergedLinks", Stats->SubmergedLinks);
       AddDoubleQuantiles(Lakes, "eqDiameter", Diameters, DiameterCount,
@@ -3173,13 +3218,15 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   bool Lakes = RiversLoaded() && Grid.Step <= ATLAS_RIVER_MAX_STEP;
   Grid.LakeWater = Lakes ? (int16_t *)calloc(Count, sizeof(int16_t)) : NULL;
   Grid.LakeId = Lakes ? (uint32_t *)calloc(Count, sizeof(uint32_t)) : NULL;
+  Grid.LakeDry = Lakes ? (unsigned char *)calloc(Count, 1) : NULL;
   AtlasRiverStats RiverStats = {0};
   Grid.Rivers = &RiverStats;
   cJSON *Root = cJSON_CreateObject();
   cJSON *Layers = cJSON_CreateArray();
   bool Ok = Grid.Surface != NULL && Grid.Coast != NULL && Grid.Rugged != NULL &&
             Grid.Land != NULL && Grid.River != NULL && Grid.RiverWater != NULL &&
-            (!Lakes || (Grid.LakeWater != NULL && Grid.LakeId != NULL)) &&
+            (!Lakes || (Grid.LakeWater != NULL && Grid.LakeId != NULL &&
+                        Grid.LakeDry != NULL)) &&
             (!Biomes || (Grid.Biome != NULL && Grid.Temperature != NULL &&
                          Grid.Humidity != NULL && Grid.Shadow != NULL)) &&
             Root != NULL && Layers != NULL;
@@ -3242,6 +3289,7 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   free(Grid.RiverWater);
   free(Grid.LakeWater);
   free(Grid.LakeId);
+  free(Grid.LakeDry);
   free(RiverStats.Ridge);
   for (int Kind = 0; Kind < ATLAS_RIDGE_KINDS; Kind++) {
     free(RiverStats.RidgeKind[Kind]);

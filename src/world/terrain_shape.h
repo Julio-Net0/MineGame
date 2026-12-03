@@ -121,6 +121,10 @@ float GetShapeFloorBound(void);
 void EvaluatePreRiverColumn(int LatticeX, int LatticeZ, uint64_t Seed,
                             float *OutBase, float *OutCoast);
 
+// The base height of a lattice column with its landform modifiers, before
+// rivers: the ground a sink lake floods or leaves dry.
+float EvaluateLandformBase(int LatticeX, int LatticeZ, uint64_t Seed);
+
 // The one shape function: the column cache, the preliminary surface, and the
 // density probe all call it, so they cannot diverge.
 ColumnShape EvaluateColumnShape(int LatticeX, int LatticeZ, uint64_t Seed);

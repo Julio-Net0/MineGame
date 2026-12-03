@@ -630,7 +630,9 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # Version 13 (climate v2): the relief matches version 12, but the spawn
     # turns from forest to snowy plains and the landform modifiers follow the
     # new biomes, so the trees and surface the sight lines cross change.
-    13: {
+    # Version 14 (lake shores follow the terrain): no lake reaches the
+    # regression poses, so every count equals version 13.
+    14: {
         8: {
             "spawn": 143,
             "far": 118,
@@ -1055,7 +1057,17 @@ BIOME_MAP_SIDE = 1024
 # (Plains), ocean match 1.0, peak match 1.0, modifier agreement >= 0.999 over
 # dry cells (Stony Peaks); river and lake cells over a landform take the water
 # biome and are reported as fullWaterFraction (Desert 0.082) instead.
+# Version 14 (lake shores follow the terrain): as version 13; dry ground inside
+# a lake's cell is land again, so it keeps its land biome.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    14: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        "modifierMinAgreement": 0.95,
+        "riverRidgeShareReported": 0.19,
+    },
     13: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1232,7 +1244,8 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
     # Version 13 (climate v2): the shelf's ocean biomes and water tints
     # follow the new sea temperature bands, and its translucent surface
     # merges into fewer quads than version 12's 6016 / 12084 / 39940.
-    13: {
+    # Version 14 (lake shores): the shelf is open ocean, as version 13.
+    14: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer

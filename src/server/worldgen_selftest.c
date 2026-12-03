@@ -1096,6 +1096,35 @@ static size_t ContainIndex(int X, int Y, int Z) {
          (size_t)Z;
 }
 
+// The shore of a sink lake on the way from its node to a neighbour outside it:
+// the first lattice column past the node's lake on that line, or the midpoint
+// of the two nodes when the line never leaves the lake.
+static void LakeShoreToward(const RiverNodeInfo *Node, const RiverNodeInfo *Near,
+                            uint64_t Seed, int *OutX, int *OutZ) {
+  *OutX = (Node->X + Near->X) / 2;
+  *OutZ = (Node->Z + Near->Z) / 2;
+  float Dx = (float)(Near->X - Node->X);
+  float Dz = (float)(Near->Z - Node->Z);
+  int Steps = (int)(sqrtf((Dx * Dx) + (Dz * Dz)) / (float)SHAPE_LATTICE_STEP);
+  bool Wet = false;
+  for (int Step = 0; Step <= Steps; Step++) {
+    float T = (Steps > 0) ? (float)Step / (float)Steps : 0.0F;
+    int X = Node->X + (int)lroundf(Dx * T);
+    int Z = Node->Z + (int)lroundf(Dz * T);
+    X -= ((X % SHAPE_LATTICE_STEP) + SHAPE_LATTICE_STEP) % SHAPE_LATTICE_STEP;
+    Z -= ((Z % SHAPE_LATTICE_STEP) + SHAPE_LATTICE_STEP) % SHAPE_LATTICE_STEP;
+    int Level = RIVER_NO_WATER;
+    uint32_t Id = 0;
+    bool InLake = RiverLakeAt(X, Z, Seed, &Level, &Id) && Level == Node->LakeLevel;
+    if (Wet && !InLake) {
+      *OutX = X;
+      *OutZ = Z;
+      return;
+    }
+    Wet = Wet || InLake;
+  }
+}
+
 // Lower corner columns of the regions: the deep sea column's, then coast
 // columns in grid search order. Returns how many were found.
 static int FindContainRegions(uint64_t Seed,
@@ -1131,8 +1160,8 @@ static int FindContainRegions(uint64_t Seed,
       }
     }
   }
-  // Lakes: a placed pond's rim first, then sink lake edges (between a lake
-  // node and a neighbour outside that lake).
+  // Lakes: a placed pond's rim first, then sink lake shores (on the way from a
+  // lake node to a neighbour outside that lake).
   const int LAKE_END = Found + CONTAIN_LAKE_REGIONS;
   for (int Ring = 0; Ring <= CONTAIN_POND_REACH && Found == COAST_END; Ring++) {
     for (int Dx = -Ring; Dx <= Ring && Found == COAST_END; Dx++) {
@@ -1169,8 +1198,11 @@ static int FindContainRegions(uint64_t Seed,
                              Near.LakeLevel == Node.LakeLevel)) {
             continue;
           }
-          Origins[Found][0] = FloorDivChunk((Node.X + Near.X) / 2) - (CONTAIN_REGION_SIDE / 2);
-          Origins[Found][1] = FloorDivChunk((Node.Z + Near.Z) / 2) - (CONTAIN_REGION_SIDE / 2);
+          int ShoreX = 0;
+          int ShoreZ = 0;
+          LakeShoreToward(&Node, &Near, Seed, &ShoreX, &ShoreZ);
+          Origins[Found][0] = FloorDivChunk(ShoreX) - (CONTAIN_REGION_SIDE / 2);
+          Origins[Found][1] = FloorDivChunk(ShoreZ) - (CONTAIN_REGION_SIDE / 2);
           Found++;
           break;
         }
@@ -1178,7 +1210,7 @@ static int FindContainRegions(uint64_t Seed,
     }
   }
   LogInfo("WORLDGEN_TEST: containment regions: 1 deep sea, %d coast, %d lake "
-          "(%d pond rim, %d sink lake edge), then rivers",
+          "(%d pond rim, %d sink lake shore), then rivers",
           COAST_END - 1, Found - COAST_END, Ponds, Found - COAST_END - Ponds);
   // River channels: the region centred on a link's via point, which lies on
   // the channel, every other river cell along the search rings so the

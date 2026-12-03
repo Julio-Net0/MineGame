@@ -110,6 +110,11 @@ typedef struct {
   // dam of at most LakePourDam blocks.
   float LakePourSample;
   float LakePourDam;
+  // Only columns whose ground (landforms included) lies below the level hold
+  // the lake; around its shore the distance to the edge is the height above
+  // or below the level over the ground's slope, at most LakeShoreRun blocks
+  // per block.
+  float LakeShoreRun;
   // Placed ponds: one chance in PondChance per PondCell grid cell, radius
   // PondRadiusMin..PondRadiusMax at the lowest of PondCandidates points, level
   // one below the lowest of PondRimSamples rim points; skipped when the rim
@@ -261,6 +266,7 @@ static bool ParseRivers(const cJSON *Json, RiverParams *Out) {
       .LakeMinDepth = ReadNumber(Lakes, "minDepth", 0.0F),
       .LakePourSample = ReadNumber(Lakes, "pourSample", 0.0F),
       .LakePourDam = ReadNumber(Lakes, "pourDam", 0.0F),
+      .LakeShoreRun = ReadNumber(Lakes, "shoreRun", 0.0F),
       .PondCell = (int)ReadNumber(Ponds, "cell", 0.0F),
       .PondChance = ReadNumber(Ponds, "chance", 0.0F),
       .PondRadiusMin = ReadNumber(Ponds, "radiusMin", 0.0F),
@@ -297,7 +303,7 @@ static bool ParseRivers(const cJSON *Json, RiverParams *Out) {
          Out->ShoreSample > 0.0F && Out->SillMargin > 0.0F &&
          Out->LakeMaxNodes >= 0 && Out->LakeMaxDepth >= 0.0F &&
          Out->LakeMinAboveSea >= 0.0F && Out->LakePourSample >= 1.0F &&
-         Out->LakePourDam >= 0.0F &&
+         Out->LakePourDam >= 0.0F && Out->LakeShoreRun > 0.0F &&
          Out->PondCell >= MIN_POND_CELL &&
          Out->PondChance >= 0.0F && Out->PondChance <= 1.0F &&
          Out->PondRadiusMin > 0.0F && Out->PondRadiusMax >= Out->PondRadiusMin &&
@@ -1851,10 +1857,12 @@ static void FillLakeNode(LakeNodes *Nodes, int Slot, const NodeRecord *Node,
 
 // Sink lake extent: a column belongs to the lake of its nearest node among the
 // 3x3 cells around it (the level keeps the water below the terrain on the
-// edge of the basin's columns). Sets the lake's level and id and, through
-// OutEdge, a signed distance to the edge: negative inside.
+// edge of the basin's columns) where its ground, landforms included, lies
+// below the level, so the shore follows the terrain. Sets the lake's level and id and,
+// through OutEdge, a signed distance to the shore: negative inside.
 static void SinkLakeAt(const LakeNodes *Nodes, int LatticeX, int LatticeZ,
-                       int *OutLevel, uint32_t *OutId, float *OutEdge) {
+                       uint64_t Seed, int *OutLevel, uint32_t *OutId,
+                       float *OutEdge) {
   *OutLevel = RIVER_NO_WATER;
   *OutEdge = INFINITY;
   if (!Nodes->Any) {
@@ -1896,13 +1904,29 @@ static void SinkLakeAt(const LakeNodes *Nodes, int LatticeX, int LatticeZ,
     double ToB = ((Px - Bx) * (Px - Bx)) + ((Pz - Bz) * (Pz - Bz));
     Boundary = fmin(Boundary, (ToB - NearestSq) / (BISECTOR * Span));
   }
-  if (OwnLake != RIVER_NO_WATER) {
-    *OutLevel = OwnLake;
-    *OutId = OwnId;
-    *OutEdge = -(float)Boundary;
+  if (OwnLake == RIVER_NO_WATER) {
+    *OutEdge = (float)Boundary;
     return;
   }
-  *OutEdge = (float)Boundary;
+  // The distance to the shore is the height above the level over the
+  // terrain's slope (the distance to that contour, to first order), at most
+  // LakeShoreRun blocks per block where the ground is flat.
+  float Terrain = EvaluateLandformBase(LatticeX, LatticeZ, Seed);
+  float TerrainX = EvaluateLandformBase(LatticeX + SHAPE_LATTICE_STEP, LatticeZ, Seed);
+  float TerrainZ = EvaluateLandformBase(LatticeX, LatticeZ + SHAPE_LATTICE_STEP, Seed);
+  float SlopeX = (TerrainX - Terrain) / (float)SHAPE_LATTICE_STEP;
+  float SlopeZ = (TerrainZ - Terrain) / (float)SHAPE_LATTICE_STEP;
+  float Slope = fmaxf(sqrtf((SlopeX * SlopeX) + (SlopeZ * SlopeZ)),
+                      1.0F / GetRiverState()->Params.LakeShoreRun);
+  float Shore = (Terrain - (float)OwnLake) / Slope;
+  if (!(Shore < 0.0F)) {
+    // Dry ground inside the lake's cell: land.
+    *OutEdge = Shore;
+    return;
+  }
+  *OutLevel = OwnLake;
+  *OutId = OwnId;
+  *OutEdge = fmaxf(-(float)Boundary, Shore);
 }
 
 typedef struct {
@@ -2134,7 +2158,7 @@ static RiverColumn RiverColumnFresh(int LatticeX, int LatticeZ, uint64_t Seed,
         }
       }
     }
-    SinkLakeAt(&Nodes, LatticeX, LatticeZ, &LakeLevel, &LakeId, &LakeEdge);
+    SinkLakeAt(&Nodes, LatticeX, LatticeZ, Seed, &LakeLevel, &LakeId, &LakeEdge);
     Column.LakeEdge = LakeEdge;
     Column.Edge = fminf(Column.Edge, LakeEdge);
     if (LakeLevel != RIVER_NO_WATER) {
@@ -2237,7 +2261,7 @@ bool RiverLakeAt(int LatticeX, int LatticeZ, uint64_t Seed, int *OutLevel,
     }
   }
   float Edge = 0.0F;
-  SinkLakeAt(&Nodes, LatticeX, LatticeZ, OutLevel, OutId, &Edge);
+  SinkLakeAt(&Nodes, LatticeX, LatticeZ, Seed, OutLevel, OutId, &Edge);
   int GridX = FloorDiv(LatticeX, Params->PondCell);
   int GridZ = FloorDiv(LatticeZ, Params->PondCell);
   for (int Dz = -1; Dz <= 1; Dz++) {

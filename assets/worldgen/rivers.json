@@ -13,7 +13,7 @@
   "depth": { "source": 4, "mouth": 16 },
   "stepSpacing": 16,
   "route": { "levels": 3, "candidates": 7, "spread": 0.3, "smoothing": 2 },
-  "lakes": { "maxNodes": 64, "maxDepth": 64, "minAboveSea": 2, "minDepth": 3, "pourSample": 8, "pourDam": 8 },
+  "lakes": { "maxNodes": 64, "maxDepth": 64, "minAboveSea": 2, "minDepth": 3, "pourSample": 8, "pourDam": 8, "shoreRun": 8 },
   "ponds": {
     "cell": 2048, "chance": 0.3, "radiusMin": 128, "radiusMax": 192,
     "candidates": 4, "maxRimRange": 24, "minAboveSea": 8, "clearance": 64,
