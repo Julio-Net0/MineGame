@@ -389,6 +389,206 @@ Color8 GetBiomeTint(int BiomeId, TintSource Source) {
   }
 }
 
+// Biome search tuning. The search scans square rings around the start with a
+// step that widens with distance: every LOCATE_STEP_FINE blocks out to
+// LOCATE_FINE_REACH, every LOCATE_STEP_MID out to LOCATE_MID_REACH, then every
+// LOCATE_STEP_COARSE. A ring sample is a candidate when the target wins on its
+// cheap climate (SearchCheapWins); a candidate is refined towards the start on
+// grids a quarter as wide, down to one sample per biome cell, and only the
+// last grid resolves the real biome, confirmed with SampleBiomeAt. The fine
+// rings catch the thin biomes (rivers, lakes, shores) near the start; the
+// coarse ones reach the 1.5-3k climate biomes far away at a bounded cost.
+enum {
+  LOCATE_STEP_FINE = 16,
+  LOCATE_FINE_REACH = 512,
+  LOCATE_STEP_MID = 64,
+  LOCATE_MID_REACH = 2048,
+  LOCATE_STEP_COARSE = 256,
+  LOCATE_REFINE_DIVISOR = 4,
+  // Candidates one search may refine; each costs two cheap 9 x 9 windows and
+  // one resolved one at most.
+  LOCATE_MAX_REFINES = 64,
+  // How far below the surface an underground biome is sampled.
+  LOCATE_UNDERGROUND_DEPTH = 25,
+};
+
+typedef struct {
+  const BiomeType *Target;
+  int BiomeId;
+  int StartX;
+  int StartZ;
+  bool Underground;
+  // The target needs river or lake water, which only the resolved sample
+  // knows; its candidates are resolved at once.
+  bool NeedsWater;
+  uint64_t Seed;
+  bool Found;
+  float BestDist;
+  int BestX;
+  int BestZ;
+  int Refines;
+} BiomeSearch;
+
+static float SearchDepth(const BiomeSearch *Search) {
+  return Search->Underground ? (float)LOCATE_UNDERGROUND_DEPTH : 0.0F;
+}
+
+// The resolved biome of the cell holding (X, Z) at the search depth: the
+// surface, or LOCATE_UNDERGROUND_DEPTH below it. Equal to SampleBiomeAt at that
+// depth without evaluating the column's floor.
+static int SearchResolve(const BiomeSearch *Search, int X, int Z) {
+  BiomeClimate Climate =
+      SampleColumnClimate(BiomeCellCenter(X), BiomeCellCenter(Z), Search->Seed);
+  Climate.Depth = SearchDepth(Search);
+  return ResolveBiome(&Climate);
+}
+
+// Whether the target wins the selection on the cheap climate at (X, Z): the
+// nearest lattice column before landforms and rivers, and the climate without
+// the rain shadow's upwind terrain samples. The shadow only lowers humidity,
+// by at most ClimateRainShadowMax() of it, so on land the test tries the
+// unshadowed humidity, the fully shadowed one and their middle. A water
+// target is tested as if its water were there; the resolved sample decides
+// whether it is.
+static bool SearchCheapWins(const BiomeSearch *Search, int X, int Z) {
+  ColumnShape Column = EvaluateColumnShapeUnmodified(
+      FloorToLatticeStep(X + (SHAPE_LATTICE_STEP / 2)),
+      FloorToLatticeStep(Z + (SHAPE_LATTICE_STEP / 2)), Search->Seed, NULL);
+  int Water = Search->NeedsWater ? (int)Search->Target->Ranges[CLIMATE_WATER].Min
+                                 : COLUMN_WATER_NONE;
+  ClimateSample Sample = ClimateAtUnshadowed(X, Z, Column.ClimateBase, Column.Coast,
+                                             true, Search->Seed);
+  BiomeClimate Climate;
+  Climate.Axes[CLIMATE_TEMPERATURE] = Sample.Temperature;
+  Climate.Axes[CLIMATE_HUMIDITY] = Sample.Humidity;
+  Climate.Axes[CLIMATE_VARIANT] = Sample.Variant;
+  Climate.Axes[CLIMATE_ELEVATION] = Column.ClimateBase;
+  Climate.Axes[CLIMATE_COAST] = Column.Coast;
+  Climate.Axes[CLIMATE_MOUNTAIN] = Column.Mountain;
+  Climate.Axes[CLIMATE_WATER] = (float)Water;
+  Climate.Depth = SearchDepth(Search);
+
+  float Shadow = (Column.Coast > 0.0F) ? ClimateRainShadowMax() : 0.0F;
+  int Tries = (Shadow > 0.0F) ? 3 : 1;
+  for (int Try = 0; Try < Tries; Try++) {
+    float Share = (Tries > 1) ? Shadow * (float)Try / (float)(Tries - 1) : 0.0F;
+    Climate.Axes[CLIMATE_HUMIDITY] = Sample.Humidity * (1.0F - Share);
+    if (ResolveBiome(&Climate) == Search->BiomeId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A candidate: the target wins on the cheap climate, and a water target is
+// already resolved, since rivers and lakes are too thin for the cheap climate
+// to see.
+static bool SearchCandidate(const BiomeSearch *Search, int X, int Z) {
+  if (!SearchCheapWins(Search, X, Z)) {
+    return false;
+  }
+  return !Search->NeedsWater || SearchResolve(Search, X, Z) == Search->BiomeId;
+}
+
+static float SearchDistance(const BiomeSearch *Search, int X, int Z) {
+  float Dx = (float)(X - Search->StartX);
+  float Dz = (float)(Z - Search->StartZ);
+  return sqrtf((Dx * Dx) + (Dz * Dz));
+}
+
+// Walks from a candidate at (X, Z) found on a Step grid towards the start:
+// each pass scans the previous grid's window around the current point on a
+// grid a quarter as wide and keeps the passing sample nearest the start. The
+// passes test candidates; the last one, on biome cells, resolves the biome,
+// and its point is confirmed with SampleBiomeAt before it may become the
+// result. A pass with no passing sample drops the candidate.
+static void SearchRefine(BiomeSearch *Search, int X, int Z, int Step) {
+  int CurX = X;
+  int CurZ = Z;
+  for (int Span = Step; Span > 0; Span /= LOCATE_REFINE_DIVISOR) {
+    int Fine = Span / LOCATE_REFINE_DIVISOR;
+    bool Last = (Fine <= BIOME_CELL_SIZE);
+    if (Last) {
+      Fine = BIOME_CELL_SIZE;
+    }
+    bool Hit = false;
+    int NextX = CurX;
+    int NextZ = CurZ;
+    float NextDist = 0.0F;
+    for (int Dz = -Span; Dz <= Span; Dz += Fine) {
+      for (int Dx = -Span; Dx <= Span; Dx += Fine) {
+        int PosX = CurX + Dx;
+        int PosZ = CurZ + Dz;
+        float Dist = SearchDistance(Search, PosX, PosZ);
+        if (Hit && Dist >= NextDist) {
+          continue;
+        }
+        bool Pass = Last ? (SearchResolve(Search, PosX, PosZ) == Search->BiomeId)
+                         : SearchCandidate(Search, PosX, PosZ);
+        if (Pass) {
+          Hit = true;
+          NextX = PosX;
+          NextZ = PosZ;
+          NextDist = Dist;
+        }
+      }
+    }
+    if (!Hit) {
+      return;
+    }
+    CurX = NextX;
+    CurZ = NextZ;
+    if (Last) {
+      break;
+    }
+  }
+
+  int SurfaceY = GetPreliminaryFloor(CurX, CurZ, Search->Seed);
+  int SampleY = Search->Underground ? SurfaceY - LOCATE_UNDERGROUND_DEPTH : SurfaceY;
+  if (SampleBiomeAt(CurX, SampleY, CurZ, Search->Seed, NULL) != Search->BiomeId) {
+    return;
+  }
+  float Dist = SearchDistance(Search, CurX, CurZ);
+  if (!Search->Found || Dist < Search->BestDist) {
+    Search->Found = true;
+    Search->BestDist = Dist;
+    Search->BestX = CurX;
+    Search->BestZ = CurZ;
+  }
+}
+
+// Scans the square rings FirstRing..LastRing of a Step grid around the start,
+// nearest first. Stops once a ring cannot hold a point nearer than the best
+// confirmed hit: a sample on ring R lies at least R * Step from the start, and
+// its refinement moves at most about a Step nearer. Returns true when that
+// bound ended the search.
+static bool SearchRings(BiomeSearch *Search, int Step, int FirstRing, int LastRing) {
+  static const int DIR_X[4] = {1, 0, -1, 0};
+  static const int DIR_Z[4] = {0, 1, 0, -1};
+  for (int Ring = FirstRing; Ring <= LastRing; Ring++) {
+    if (Search->Found && (float)((Ring - 1) * Step) > Search->BestDist) {
+      return true;
+    }
+    int PosX = Search->StartX - (Ring * Step);
+    int PosZ = Search->StartZ - (Ring * Step);
+    for (int Edge = 0; Edge < 4; Edge++) {
+      for (int Idx = 0; Idx < 2 * Ring; Idx++) {
+        float Dist = SearchDistance(Search, PosX, PosZ);
+        bool MayBeNearer =
+            !Search->Found || Dist - (float)(2 * Step) < Search->BestDist;
+        if (MayBeNearer && Search->Refines < LOCATE_MAX_REFINES &&
+            SearchCandidate(Search, PosX, PosZ)) {
+          Search->Refines++;
+          SearchRefine(Search, PosX, PosZ, Step);
+        }
+        PosX += DIR_X[Edge] * Step;
+        PosZ += DIR_Z[Edge] * Step;
+      }
+    }
+  }
+  return false;
+}
+
 bool FindBiomeLocation(int BiomeId, int StartX, int StartZ, int MaxRadius,
                        uint64_t Seed, int *OutX, int *OutZ, float *OutDistance) {
   const BiomeType *Target = GetBiomeDef(BiomeId);
@@ -396,92 +596,54 @@ bool FindBiomeLocation(int BiomeId, int StartX, int StartZ, int MaxRadius,
     return false;
   }
 
-  bool IsUnderground = (strcmp(Target->Family, "underground") == 0);
-  const int STEP = 16;
-  const int UNDERGROUND_DEPTH_OFFSET = 25;
-  int MaxRings = MaxRadius / STEP;
-  if (MaxRings < 1) {
-    MaxRings = 1;
+  BiomeSearch Search = {
+      .Target = Target,
+      .BiomeId = BiomeId,
+      .StartX = StartX,
+      .StartZ = StartZ,
+      .Underground = (strcmp(Target->Family, "underground") == 0),
+      .NeedsWater =
+          !RangeContains(Target->Ranges[CLIMATE_WATER], (float)COLUMN_WATER_NONE),
+      .Seed = Seed,
+      .BestDist = RANGE_UNBOUNDED_MAX,
+  };
+  if (!RangeContains(Target->Depth, SearchDepth(&Search))) {
+    return false;
+  }
+  if (SearchResolve(&Search, StartX, StartZ) == BiomeId) {
+    SearchRefine(&Search, StartX, StartZ, BIOME_CELL_SIZE);
   }
 
-  int CenterSampleY =
-      IsUnderground
-          ? (GetPreliminaryFloor(StartX, StartZ, Seed) - UNDERGROUND_DEPTH_OFFSET)
-          : GetPreliminaryFloor(StartX, StartZ, Seed);
-  if (SampleBiomeAt(StartX, CenterSampleY, StartZ, Seed, NULL) == BiomeId) {
-    if (OutX != NULL) {
-      *OutX = StartX;
+  // Each band starts on the first ring past the previous band's reach.
+  static const int STEPS[3] = {LOCATE_STEP_FINE, LOCATE_STEP_MID, LOCATE_STEP_COARSE};
+  static const int REACH[3] = {LOCATE_FINE_REACH, LOCATE_MID_REACH, INT_MAX};
+  int Covered = 0;
+  for (int Band = 0; Band < 3 && Covered < MaxRadius; Band++) {
+    int Reach = (REACH[Band] < MaxRadius) ? REACH[Band] : MaxRadius;
+    int FirstRing = (Covered / STEPS[Band]) + 1;
+    int LastRing = Reach / STEPS[Band];
+    if (LastRing < FirstRing) {
+      LastRing = FirstRing;
     }
-    if (OutZ != NULL) {
-      *OutZ = StartZ;
-    }
-    if (OutDistance != NULL) {
-      *OutDistance = 0.0F;
-    }
-    return true;
-  }
-
-  const int MAX_EVALUATIONS = 40000;
-  int Evaluations = 0;
-
-  bool Found = false;
-  float BestDist = RANGE_UNBOUNDED_MAX;
-  int BestX = 0;
-  int BestZ = 0;
-
-  for (int Ring = 1; Ring <= MaxRings; Ring++) {
-    int Side = 2 * Ring;
-    int PosX = StartX - (Ring * STEP);
-    int PosZ = StartZ - (Ring * STEP);
-    const int STEP_X[4] = {STEP, 0, -STEP, 0};
-    const int STEP_Z[4] = {0, STEP, 0, -STEP};
-
-    for (int Edge = 0; Edge < 4; Edge++) {
-      for (int StepIdx = 0; StepIdx < Side; StepIdx++) {
-        if (++Evaluations > MAX_EVALUATIONS) {
-          goto ExitBiomeSearch;
-        }
-
-        int SampleY =
-            IsUnderground
-                ? (GetPreliminaryFloor(PosX, PosZ, Seed) - UNDERGROUND_DEPTH_OFFSET)
-                : GetPreliminaryFloor(PosX, PosZ, Seed);
-        if (SampleBiomeAt(PosX, SampleY, PosZ, Seed, NULL) == BiomeId) {
-          float Dx = (float)(PosX - StartX);
-          float Dz = (float)(PosZ - StartZ);
-          float Dist = sqrtf((Dx * Dx) + (Dz * Dz));
-          if (!Found || Dist < BestDist) {
-            Found = true;
-            BestDist = Dist;
-            BestX = PosX;
-            BestZ = PosZ;
-          }
-        }
-
-        PosX += STEP_X[Edge];
-        PosZ += STEP_Z[Edge];
-      }
-    }
-
-    if (Found) {
+    if (SearchRings(&Search, STEPS[Band], FirstRing, LastRing)) {
       break;
     }
+    Covered = LastRing * STEPS[Band];
   }
 
-ExitBiomeSearch:
-  if (Found) {
-    if (OutX != NULL) {
-      *OutX = BestX;
-    }
-    if (OutZ != NULL) {
-      *OutZ = BestZ;
-    }
-    if (OutDistance != NULL) {
-      *OutDistance = BestDist;
-    }
-    return true;
+  if (!Search.Found) {
+    return false;
   }
-  return false;
+  if (OutX != NULL) {
+    *OutX = Search.BestX;
+  }
+  if (OutZ != NULL) {
+    *OutZ = Search.BestZ;
+  }
+  if (OutDistance != NULL) {
+    *OutDistance = Search.BestDist;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------

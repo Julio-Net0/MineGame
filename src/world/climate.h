@@ -39,11 +39,21 @@ void ClimateLoad(const struct cJSON *Root, const char *FilePath);
 ClimateSample ClimateAt(int X, int Z, float Height, float Coast, bool Dither,
                         uint64_t Seed);
 
+// ClimateAt without the rain shadow, which costs upwind terrain samples. The
+// shadow only lowers humidity, by at most ClimateRainShadowMax() of it, so
+// the shadowed humidity lies in [Humidity * (1 - max), Humidity]; for scans
+// that need a cheap bound, such as the biome search.
+ClimateSample ClimateAtUnshadowed(int X, int Z, float Height, float Coast,
+                                  bool Dither, uint64_t Seed);
+
 // The rain shadow factor at (X, Z) in [0, 1] (0 with the shadow off): the
 // share of humidity the high ground upwind takes away.
 float ClimateRainShadow(int X, int Z, uint64_t Seed);
 
 // Whether the rain shadow is enabled (biome_params.json climate.rainShadow).
 bool ClimateRainShadowOn(void);
+
+// The largest share of humidity the rain shadow can take away (0 when off).
+float ClimateRainShadowMax(void);
 
 #endif

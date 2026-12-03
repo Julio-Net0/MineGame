@@ -193,9 +193,16 @@ int SampleBiomeAt(int X, int Y, int Z, uint64_t Seed, BiomeClimate *OutClimate);
 // biome, so an untinted face multiplies by 1 and keeps its current color.
 Color8 GetBiomeTint(int BiomeId, TintSource Source);
 
-// Locates the nearest cell of BiomeId within MaxRadius blocks from (StartX, StartZ)
-// in concentric square rings with Step block increments. Returns true if found,
-// filling OutX, OutZ, and OutDistance.
+// Locates the nearest cell of BiomeId within MaxRadius blocks from (StartX,
+// StartZ): square rings 16 blocks apart out to 512 blocks, 64 apart out to 2048,
+// then 256 apart. A ring sample where the target wins on a cheap climate (no
+// landforms, rivers or rain shadow) is refined towards the start down to one
+// biome cell, where the biome is resolved and confirmed with SampleBiomeAt.
+// Rivers and lakes are resolved on the rings. A biome narrower than the ring
+// step where it lies may be missed, and the result is the nearest hit the
+// rings see, not always the exact nearest cell. Underground biomes are sampled
+// 25 blocks below the surface. Deterministic; returns true if found, filling
+// OutX, OutZ and OutDistance.
 bool FindBiomeLocation(int BiomeId, int StartX, int StartZ, int MaxRadius,
                        uint64_t Seed, int *OutX, int *OutZ, float *OutDistance);
 

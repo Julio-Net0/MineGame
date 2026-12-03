@@ -14,6 +14,7 @@
 #include "core/log.h"
 #include "core/utils.h"
 #include "core/profiler.h"
+#include "platform/platform.h"
 #include "world/world.h"
 #include "persistence/world_save.h"
 #include "core/launch_options.h"
@@ -473,6 +474,9 @@ static int FindPrefabByMatch(const char *Name) {
   return -1;
 }
 
+// /locate reports how long the search took.
+static const double MS_PER_SECOND = 1000.0;
+
 static void CommandLocate(const char *Args, CommandContext *Ctx) {
   if (Args == (void *)0) {
     ReturnCommand(Ctx->Chat, LOG_LEVEL_ERROR,
@@ -515,7 +519,8 @@ static void CommandLocate(const char *Args, CommandContext *Ctx) {
   int PlayerX = (int)__builtin_floorf(Ctx->Player->Position.x + BLOCK_HALF_SIZE);
   int PlayerZ = (int)__builtin_floorf(Ctx->Player->Position.z + BLOCK_HALF_SIZE);
   uint64_t Seed = GetWorldSeed();
-  const int MAX_SEARCH_RADIUS = 3000;
+  // Biomes are 1.5-3k blocks across, so a search must reach several of them.
+  const int MAX_SEARCH_RADIUS = 32768;
 
   if (CompareString(Subcmd, "biome") == 0) {
     int BiomeId = FindBiomeByMatch(SavePtr);
@@ -530,18 +535,21 @@ static void CommandLocate(const char *Args, CommandContext *Ctx) {
     int FoundX = 0;
     int FoundZ = 0;
     float Distance = 0.0F;
-    if (FindBiomeLocation(BiomeId, PlayerX, PlayerZ, MAX_SEARCH_RADIUS, Seed,
-                          &FoundX, &FoundZ, &Distance)) {
+    double SearchStart = PlatformGetTime();
+    bool Located = FindBiomeLocation(BiomeId, PlayerX, PlayerZ, MAX_SEARCH_RADIUS,
+                                     Seed, &FoundX, &FoundZ, &Distance);
+    double SearchMs = (PlatformGetTime() - SearchStart) * MS_PER_SECOND;
+    if (Located) {
       char Msg[MSG_BUFFER_SIZE];
       snprintf(Msg, sizeof(Msg),
-               "Nearest %s is at [%d, ~, %d] (%.1f blocks away)",
-               Def->Name, FoundX, FoundZ, (double)Distance);
+               "Nearest %s is at [%d, ~, %d] (%.1f blocks away, %.0f ms)",
+               Def->Name, FoundX, FoundZ, (double)Distance, SearchMs);
       ReturnCommand(Ctx->Chat, LOG_LEVEL_INFO, Msg);
     } else {
       char Msg[MSG_BUFFER_SIZE];
       snprintf(Msg, sizeof(Msg),
-               "Could not find biome '%s' within %d blocks.", Def->Name,
-               MAX_SEARCH_RADIUS);
+               "Could not find biome '%s' within %d blocks (%.0f ms).", Def->Name,
+               MAX_SEARCH_RADIUS, SearchMs);
       ReturnCommand(Ctx->Chat, LOG_LEVEL_WARN, Msg);
     }
   } else if (CompareString(Subcmd, "prefab") == 0 ||

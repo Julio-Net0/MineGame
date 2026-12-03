@@ -393,6 +393,11 @@ float ClimateRainShadow(int X, int Z, uint64_t Seed) {
 
 bool ClimateRainShadowOn(void) { return GetClimateState()->Rain.On; }
 
+float ClimateRainShadowMax(void) {
+  const ClimateState *State = GetClimateState();
+  return State->Rain.On ? State->Rain.Strength : 0.0F;
+}
+
 // ---- Climate -----------------------------------------------------------------
 
 // Three values in [-1, 1] from one hash of the column.
@@ -409,8 +414,8 @@ static void DitherAt(int X, int Z, uint64_t Seed, float Out[3]) {
   }
 }
 
-ClimateSample ClimateAt(int X, int Z, float Height, float Coast, bool Dither,
-                        uint64_t Seed) {
+static ClimateSample ClimateWithShadow(int X, int Z, float Height, float Coast,
+                                       bool Dither, bool Shadow, uint64_t Seed) {
   const ClimateState *State = GetClimateState();
   double WarpX = 0.0;
   double WarpZ = 0.0;
@@ -450,10 +455,20 @@ ClimateSample ClimateAt(int X, int Z, float Height, float Coast, bool Dither,
   Humidity *= 1.0F - (State->ContinentalDry *
                       SmoothStep(State->ContinentalNear, State->ContinentalFar,
                                  Coast));
-  if (State->Rain.On && Coast > 0.0F) {
+  if (Shadow && State->Rain.On && Coast > 0.0F) {
     Humidity *= 1.0F - ClimateRainShadow(X, Z, Seed);
   }
   return (ClimateSample){.Temperature = Clamp01(Temperature),
                          .Humidity = Clamp01(Humidity),
                          .Variant = Clamp01(Variant)};
+}
+
+ClimateSample ClimateAt(int X, int Z, float Height, float Coast, bool Dither,
+                        uint64_t Seed) {
+  return ClimateWithShadow(X, Z, Height, Coast, Dither, true, Seed);
+}
+
+ClimateSample ClimateAtUnshadowed(int X, int Z, float Height, float Coast,
+                                  bool Dither, uint64_t Seed) {
+  return ClimateWithShadow(X, Z, Height, Coast, Dither, false, Seed);
 }
