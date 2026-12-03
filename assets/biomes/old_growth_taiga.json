@@ -1,0 +1,51 @@
+{
+  "id": 37,
+  "name": "Old Growth Taiga",
+  "family": "lowland",
+  "parents": ["Taiga"],
+  "depth": [-1000.0, 11.0],
+  "humidity": [0.6, 1],
+  "variant": [0.45, 1],
+  "surfaceBlock": "podzol",
+  "subsurfaceBlock": "coarse_dirt",
+  "underwaterBlock": "gravel",
+  "subsurfaceDepth": 3,
+  "steepBlock": "Stone",
+  "grassTint": [104, 156, 98],
+  "foliageTint": [74, 118, 80],
+  "previewColor": [40, 80, 60],
+  "floraDensity": 0.3,
+  "flora": [
+    {
+      "block": "fern",
+      "weight": 6
+    },
+    {
+      "block": "brown_mushroom",
+      "weight": 2
+    },
+    {
+      "block": "red_mushroom",
+      "weight": 1
+    },
+    {
+      "block": "TallGrass",
+      "weight": 2
+    }
+  ],
+  "structureDensity": 0.75,
+  "structures": [
+    {
+      "prefab": "spruce_tall",
+      "weight": 5
+    },
+    {
+      "prefab": "spruce_small",
+      "weight": 2
+    },
+    {
+      "prefab": "boulder_mossy",
+      "weight": 1
+    }
+  ]
+}

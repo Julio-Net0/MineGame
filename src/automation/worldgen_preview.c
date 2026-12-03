@@ -2257,9 +2257,20 @@ static unsigned char *FillStrips(const AtlasGrid *Grid) {
   return Class;
 }
 
+// Temperature range minimum that places an ocean biome in its band: a
+// sub-biome's first parent's, since the sub-biome lies inside that parent.
+static float OceanBandMin(int Id) {
+  const BiomeType *Biome = GetBiomeDef(Id);
+  if (Biome->ParentCount > 0 && Biome->ParentIds[0] >= 0) {
+    Biome = GetBiomeDef(Biome->ParentIds[0]);
+  }
+  return Biome->Ranges[CLIMATE_TEMPERATURE].Min;
+}
+
 // Sea temperature band of an ocean biome: the rank of its temperature range's
 // minimum among the distinct minimums of every ocean biome, so a deep variant
-// shares its shallow sibling's band. -1 off the ocean.
+// shares its shallow sibling's band and a sub-biome its parent's. -1 off the
+// ocean.
 static void OceanBands(int Bands[BIOME_REGISTRY_SIZE], int *OutCount) {
   float Mins[BIOME_REGISTRY_SIZE];
   int Distinct = 0;
@@ -2268,7 +2279,7 @@ static void OceanBands(int Bands[BIOME_REGISTRY_SIZE], int *OutCount) {
     if (GetBiomeDef(Id)->Id != Id || !AtlasOceanBiome(Id)) {
       continue;
     }
-    float Min = GetBiomeDef(Id)->Ranges[CLIMATE_TEMPERATURE].Min;
+    float Min = OceanBandMin(Id);
     bool Seen = false;
     for (int Idx = 0; Idx < Distinct; Idx++) {
       Seen = Seen || Mins[Idx] == Min;
@@ -2281,7 +2292,7 @@ static void OceanBands(int Bands[BIOME_REGISTRY_SIZE], int *OutCount) {
     if (GetBiomeDef(Id)->Id != Id || !AtlasOceanBiome(Id)) {
       continue;
     }
-    float Min = GetBiomeDef(Id)->Ranges[CLIMATE_TEMPERATURE].Min;
+    float Min = OceanBandMin(Id);
     int Rank = 0;
     for (int Idx = 0; Idx < Distinct; Idx++) {
       Rank += (Mins[Idx] < Min) ? 1 : 0;

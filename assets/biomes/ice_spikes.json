@@ -1,0 +1,24 @@
+{
+  "id": 36,
+  "name": "Ice Spikes",
+  "family": "lowland",
+  "parents": ["Snowy Plains"],
+  "depth": [-1000.0, 11.0],
+  "humidity": [0, 0.45],
+  "variant": [0.85, 1],
+  "surfaceBlock": "snow_block",
+  "subsurfaceBlock": "packed_ice",
+  "underwaterBlock": "packed_ice",
+  "subsurfaceDepth": 3,
+  "frozenWater": true,
+  "grassTint": [128, 180, 151],
+  "foliageTint": [96, 161, 123],
+  "previewColor": [170, 220, 250],
+  "structureDensity": 0.3,
+  "structures": [
+    {
+      "prefab": "ice_spike",
+      "weight": 1
+    }
+  ]
+}

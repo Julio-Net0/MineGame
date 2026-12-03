@@ -1,0 +1,16 @@
+{
+  "id": 45,
+  "name": "Coral Reef",
+  "family": "ocean",
+  "parents": ["Warm Ocean"],
+  "depth": [-1000.0, 11.0],
+  "elevation": [-30, -2],
+  "surfaceBlock": "Sand",
+  "subsurfaceBlock": "Sand",
+  "underwaterBlock": "Sand",
+  "subsurfaceDepth": 3,
+  "grassTint": [141, 179, 96],
+  "foliageTint": [119, 171, 47],
+  "waterTint": [67, 213, 238],
+  "previewColor": [240, 120, 170]
+}

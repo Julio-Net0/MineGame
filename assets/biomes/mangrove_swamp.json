@@ -1,0 +1,36 @@
+{
+  "id": 41,
+  "name": "Mangrove Swamp",
+  "family": "lowland",
+  "parents": ["Jungle"],
+  "depth": [-1000.0, 11.0],
+  "humidity": [0.7, 1],
+  "elevation": [3, 30],
+  "coast": [0, 600],
+  "surfaceBlock": "mud",
+  "subsurfaceBlock": "mud",
+  "underwaterBlock": "mud",
+  "subsurfaceDepth": 4,
+  "grassTint": [106, 112, 57],
+  "foliageTint": [90, 140, 40],
+  "waterTint": [58, 122, 106],
+  "previewColor": [80, 110, 60],
+  "floraDensity": 0.15,
+  "flora": [
+    {
+      "block": "TallGrass",
+      "weight": 4
+    },
+    {
+      "block": "fern",
+      "weight": 2
+    }
+  ],
+  "structureDensity": 0.45,
+  "structures": [
+    {
+      "prefab": "swamp_oak",
+      "weight": 1
+    }
+  ]
+}

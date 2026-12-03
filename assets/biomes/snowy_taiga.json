@@ -1,0 +1,34 @@
+{
+  "id": 35,
+  "name": "Snowy Taiga",
+  "family": "lowland",
+  "parents": ["Snowy Plains"],
+  "depth": [-1000.0, 11.0],
+  "humidity": [0.45, 1],
+  "surfaceBlock": "snow_block",
+  "subsurfaceBlock": "Dirt",
+  "underwaterBlock": "gravel",
+  "subsurfaceDepth": 3,
+  "frozenWater": true,
+  "grassTint": [128, 180, 151],
+  "foliageTint": [96, 161, 123],
+  "previewColor": [60, 110, 100],
+  "floraDensity": 0.08,
+  "flora": [
+    {
+      "block": "fern",
+      "weight": 3
+    }
+  ],
+  "structureDensity": 0.5,
+  "structures": [
+    {
+      "prefab": "spruce_small",
+      "weight": 3
+    },
+    {
+      "prefab": "spruce_tall",
+      "weight": 2
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "id": 38,
+  "name": "Dark Forest",
+  "family": "lowland",
+  "parents": ["Forest"],
+  "depth": [-1000.0, 11.0],
+  "humidity": [0.48, 1],
+  "variant": [0, 0.3],
+  "surfaceBlock": "Grass",
+  "subsurfaceBlock": "Dirt",
+  "underwaterBlock": "Dirt",
+  "subsurfaceDepth": 3,
+  "grassTint": [80, 122, 50],
+  "foliageTint": [58, 104, 30],
+  "previewColor": [30, 70, 20],
+  "floraDensity": 0.2,
+  "flora": [
+    {
+      "block": "TallGrass",
+      "weight": 6
+    },
+    {
+      "block": "fern",
+      "weight": 2
+    },
+    {
+      "block": "brown_mushroom",
+      "weight": 2
+    },
+    {
+      "block": "red_mushroom",
+      "weight": 2
+    }
+  ],
+  "structureDensity": 0.85,
+  "structures": [
+    {
+      "prefab": "oak_small",
+      "weight": 3
+    },
+    {
+      "prefab": "swamp_oak",
+      "weight": 2
+    }
+  ]
+}

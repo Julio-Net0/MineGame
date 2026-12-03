@@ -1,0 +1,51 @@
+{
+  "id": 44,
+  "name": "Tropical Island",
+  "family": "lowland",
+  "parents": ["Jungle", "Savanna"],
+  "depth": [-1000.0, 11.0],
+  "temperature": [0.7, 1],
+  "continent": [-100000, -600],
+  "surfaceBlock": "Grass",
+  "subsurfaceBlock": "Dirt",
+  "underwaterBlock": "Sand",
+  "subsurfaceDepth": 3,
+  "grassTint": [110, 200, 70],
+  "foliageTint": [70, 180, 30],
+  "waterTint": [67, 213, 238],
+  "previewColor": [120, 220, 110],
+  "floraDensity": 0.35,
+  "flora": [
+    {
+      "block": "TallGrass",
+      "weight": 8
+    },
+    {
+      "block": "fern",
+      "weight": 3
+    },
+    {
+      "block": "bush",
+      "weight": 3
+    },
+    {
+      "block": "Flower",
+      "weight": 1
+    }
+  ],
+  "structureDensity": 0.3,
+  "structures": [
+    {
+      "prefab": "jungle_bush",
+      "weight": 4
+    },
+    {
+      "prefab": "jungle_big",
+      "weight": 1
+    },
+    {
+      "prefab": "oak_small",
+      "weight": 1
+    }
+  ]
+}

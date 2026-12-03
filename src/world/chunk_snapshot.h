@@ -19,13 +19,20 @@
 // chunk-local coordinates span -1..CHUNK_SIZE inclusive.
 #define SNAPSHOT_BLOCK_SPAN (CHUNK_SIZE + 2)
 
-// Tint interpolates across the four horizontal biome cells around a block. A
-// block at the chunk's low edge resolves to cell 4*Cx-1 and one at the high edge
-// to 4*Cx+3, and the interpolation also samples +1, giving six cells across X
-// and Z. The vertical cell index is used directly with no neighbour sampling, so
-// the chunk's own four cells are enough there.
-#define SNAPSHOT_BIOME_SPAN_XZ (BIOME_CELLS_PER_CHUNK + 2)
+// Tint interpolates across the four horizontal biome cell corners around a
+// block, and each corner carries the mean tint of the cells within
+// BIOME_TINT_BLEND_RADIUS of it. A block at the chunk's low edge resolves to
+// corner 4*Cx-1 and one at the high edge to 4*Cx+3, and the interpolation also
+// samples +1, giving six corners across X and Z (SNAPSHOT_TINT_SPAN_XZ) and,
+// with the blend's reach, the cells from 4*Cx-3 to 4*Cx+6. The vertical cell
+// index is used directly with no neighbour sampling, so the chunk's own four
+// cells are enough there.
+#define SNAPSHOT_TINT_SPAN_XZ (BIOME_CELLS_PER_CHUNK + 2)
+#define SNAPSHOT_BIOME_MARGIN (1 + BIOME_TINT_BLEND_RADIUS)
+#define SNAPSHOT_BIOME_SPAN_XZ (BIOME_CELLS_PER_CHUNK + (2 * SNAPSHOT_BIOME_MARGIN))
 #define SNAPSHOT_BIOME_SPAN_Y (BIOME_CELLS_PER_CHUNK)
+// Grass, foliage and water: the tint sources that read the biome.
+#define SNAPSHOT_TINT_SOURCES 3
 
 typedef struct World World;
 
@@ -45,7 +52,8 @@ typedef struct {
   BlockID Blocks[SNAPSHOT_BLOCK_SPAN][SNAPSHOT_BLOCK_SPAN]
                 [SNAPSHOT_BLOCK_SPAN];
 
-  // Origin is cell (4*ChunkX - 1, 4*ChunkY, 4*ChunkZ - 1).
+  // Origin is cell (4*ChunkX - SNAPSHOT_BIOME_MARGIN, 4*ChunkY,
+  // 4*ChunkZ - SNAPSHOT_BIOME_MARGIN).
   unsigned char BiomeCells[SNAPSHOT_BIOME_SPAN_XZ][SNAPSHOT_BIOME_SPAN_Y]
                           [SNAPSHOT_BIOME_SPAN_XZ];
 
@@ -55,6 +63,15 @@ typedef struct {
   // be resolved at capture time.
   unsigned char BiomeCellPresent[SNAPSHOT_BIOME_SPAN_XZ][SNAPSHOT_BIOME_SPAN_Y]
                                 [SNAPSHOT_BIOME_SPAN_XZ];
+
+  // Blended tint of every corner tint interpolation reads, per source
+  // (TINT_GRASS first): [Source][Corner X][Cell Y][Corner Z], corner origin
+  // (4*ChunkX - 1, 4*ChunkY, 4*ChunkZ - 1). A cell whose chunk was not loaded
+  // counts as the nearest of the chunk's own cells, so the edge of the loaded
+  // world fades to the local colour. Filled by SnapshotBlendTints, which the
+  // mesh worker runs before meshing so the main thread's capture stays cheap.
+  Color8 BlendTint[SNAPSHOT_TINT_SOURCES][SNAPSHOT_TINT_SPAN_XZ]
+                  [SNAPSHOT_BIOME_SPAN_Y][SNAPSHOT_TINT_SPAN_XZ];
 
   // Sky light, indexed like Blocks: GetSkyLightFromWorld's reading of every
   // cell, so an absent neighbour the load left out as rock holds 0 and any
@@ -66,6 +83,11 @@ typedef struct {
 // Main thread only.
 void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
                           ChunkSnapshot *Out);
+
+// Fills BlendTint from BiomeCells and BiomeCellPresent. CaptureChunkSnapshot
+// leaves it to the caller: the mesh worker runs it on its own copy before
+// VoxelMeshChunk, off the main thread.
+void SnapshotBlendTints(ChunkSnapshot *Snap);
 
 // Block at chunk-local coordinates, which may be -1 through CHUNK_SIZE.
 BlockID SnapshotBlockAt(const ChunkSnapshot *Snap, int LocalX, int LocalY,

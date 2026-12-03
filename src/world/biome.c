@@ -40,12 +40,24 @@ enum {
 
 // JSON keys of the climate axes, in ClimateAxis order.
 static const char *const CLIMATE_AXIS_KEYS[CLIMATE_AXIS_COUNT] = {
-    "temperature", "humidity", "variant", "elevation",
-    "coast",       "mountain", "water"};
+    "temperature", "humidity", "variant",  "elevation",
+    "coast",       "mountain", "water",    "continent"};
 
 static BiomeType *GetBiomeRegistry(void) {
   static BiomeType SBiomeRegistry[BIOME_REGISTRY_SIZE];
   return SBiomeRegistry;
+}
+
+// Parent names a sub-biome declared, kept until every definition is loaded and
+// the names can resolve to ids (ResolveBiomeParents).
+typedef struct {
+  char Names[MAX_BIOME_PARENTS][MAX_BIOME_NAME_SIZE];
+  int Count;
+} PendingParents;
+
+static PendingParents *GetPendingParents(void) {
+  static PendingParents SPending[BIOME_REGISTRY_SIZE];
+  return SPending;
 }
 
 static int *GetLoadedBiomesCountPtr(void) {
@@ -66,6 +78,7 @@ static BiomeParams *GetParamsPtr(void) {
       SParams.AxisWeights[Axis] = UNIT_MAX;
     }
     SParams.AxisWeights[CLIMATE_ELEVATION] = BLOCK_AXIS_WEIGHT;
+    SParams.AxisWeights[CLIMATE_CONTINENT] = BLOCK_AXIS_WEIGHT;
     SParams.AxisWeights[CLIMATE_COAST] = BLOCK_AXIS_WEIGHT;
     SParams.AxisWeights[CLIMATE_WATER] = WATER_WEIGHT;
     SParams.SteepSlope = STEEP_SLOPE;
@@ -132,6 +145,8 @@ void InitBiomeRegistry(void) {
     Registry[Idx].StructureCount = 0;
     Registry[Idx].StructureTotalWeight = 0;
     Registry[Idx].StructureDensity = 0.0F;
+    Registry[Idx].ParentCount = 0;
+    GetPendingParents()[Idx].Count = 0;
   }
   *GetLoadedBiomesCountPtr() = 0;
   *GetSurfaceBand() = (DepthBand){INT_MIN, INT_MAX};
@@ -176,6 +191,7 @@ BiomeClimate BiomeClimateFromTerrain(int X, int Z, float Elevation, float Coast,
   Climate.Axes[CLIMATE_COAST] = Coast;
   Climate.Axes[CLIMATE_MOUNTAIN] = Mountain;
   Climate.Axes[CLIMATE_WATER] = (float)Water;
+  Climate.Axes[CLIMATE_CONTINENT] = SampleContinentCoast(X, Z, Seed);
   Climate.Depth = 0.0F;
   return Climate;
 }
@@ -242,33 +258,6 @@ static float RangeGap(BiomeRange Range, float Value) {
   return 0.0F;
 }
 
-int ResolveBiome(const BiomeClimate *Climate) {
-  const BiomeType *Registry = GetBiomeRegistry();
-  const float *Weights = GetParamsPtr()->AxisWeights;
-  int BestId = BIOME_FALLBACK_ID;
-  float BestDistance = 0.0F;
-  bool Found = false;
-
-  // Ascending ids with a strict comparison: equal distances keep the lower id.
-  for (int Idx = 0; Idx < BIOME_REGISTRY_SIZE; Idx++) {
-    const BiomeType *Biome = &Registry[Idx];
-    if (Biome->Id == -1 || !RangeContains(Biome->Depth, Climate->Depth)) {
-      continue;
-    }
-    float Distance = 0.0F;
-    for (int Axis = 0; Axis < CLIMATE_AXIS_COUNT; Axis++) {
-      float Gap = RangeGap(Biome->Ranges[Axis], Climate->Axes[Axis]);
-      Distance += Weights[Axis] * Gap * Gap;
-    }
-    if (!Found || Distance < BestDistance) {
-      BestId = Biome->Id;
-      BestDistance = Distance;
-      Found = true;
-    }
-  }
-  return BestId;
-}
-
 // Weighted squared distance from Climate to Biome's ranges.
 static float ClimateDistance(const BiomeType *Biome, const BiomeClimate *Climate) {
   const float *Weights = GetParamsPtr()->AxisWeights;
@@ -280,6 +269,63 @@ static float ClimateDistance(const BiomeType *Biome, const BiomeClimate *Climate
   return Distance;
 }
 
+// Every declared range of Biome contains the matching axis of Climate.
+static bool ClimateInsideRanges(const BiomeType *Biome,
+                                const BiomeClimate *Climate) {
+  for (int Axis = 0; Axis < CLIMATE_AXIS_COUNT; Axis++) {
+    if (!RangeContains(Biome->Ranges[Axis], Climate->Axes[Axis])) {
+      return false;
+    }
+  }
+  return RangeContains(Biome->Depth, Climate->Depth);
+}
+
+static bool IsParentOf(const BiomeType *Child, int ParentId) {
+  for (int Idx = 0; Idx < Child->ParentCount; Idx++) {
+    if (Child->ParentIds[Idx] == ParentId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The first sub-biome of ParentId, in id order, that claims Climate, or
+// ParentId when none does.
+static int ApplySubBiomes(int ParentId, const BiomeClimate *Climate) {
+  const BiomeType *Registry = GetBiomeRegistry();
+  for (int Idx = 0; Idx < BIOME_REGISTRY_SIZE; Idx++) {
+    const BiomeType *Biome = &Registry[Idx];
+    if (Biome->Id != -1 && Biome->ParentCount > 0 &&
+        IsParentOf(Biome, ParentId) && ClimateInsideRanges(Biome, Climate)) {
+      return Biome->Id;
+    }
+  }
+  return ParentId;
+}
+
+int ResolveBiome(const BiomeClimate *Climate) {
+  const BiomeType *Registry = GetBiomeRegistry();
+  int BestId = BIOME_FALLBACK_ID;
+  float BestDistance = 0.0F;
+  bool Found = false;
+
+  // Ascending ids with a strict comparison: equal distances keep the lower id.
+  for (int Idx = 0; Idx < BIOME_REGISTRY_SIZE; Idx++) {
+    const BiomeType *Biome = &Registry[Idx];
+    if (Biome->Id == -1 || Biome->ParentCount > 0 ||
+        !RangeContains(Biome->Depth, Climate->Depth)) {
+      continue;
+    }
+    float Distance = ClimateDistance(Biome, Climate);
+    if (!Found || Distance < BestDistance) {
+      BestId = Biome->Id;
+      BestDistance = Distance;
+      Found = true;
+    }
+  }
+  return Found ? ApplySubBiomes(BestId, Climate) : BestId;
+}
+
 float BiomeSelectionMargin(int BiomeId, const BiomeClimate *Climate) {
   const float NOT_ELIGIBLE = -1.0e9F;
   const BiomeType *Registry = GetBiomeRegistry();
@@ -288,11 +334,14 @@ float BiomeSelectionMargin(int BiomeId, const BiomeClimate *Climate) {
       !RangeContains(Registry[BiomeId].Depth, Climate->Depth)) {
     return NOT_ELIGIBLE;
   }
+  if (Registry[BiomeId].ParentCount > 0) {
+    return 0.0F;
+  }
   float Own = ClimateDistance(&Registry[BiomeId], Climate);
   float Other = -1.0F;
   for (int Idx = 0; Idx < BIOME_REGISTRY_SIZE; Idx++) {
     const BiomeType *Biome = &Registry[Idx];
-    if (Idx == BiomeId || Biome->Id == -1 ||
+    if (Idx == BiomeId || Biome->Id == -1 || Biome->ParentCount > 0 ||
         !RangeContains(Biome->Depth, Climate->Depth)) {
       continue;
     }
@@ -389,6 +438,63 @@ Color8 GetBiomeTint(int BiomeId, TintSource Source) {
   }
 }
 
+void BlendBiomeTints(const unsigned char *Ids, int Width, int Depth,
+                     TintSource Source, Color8 *Out) {
+  enum { CHANNELS = 3, MAX = BIOME_TINT_BLEND_MAX_GRID };
+  const int SIDE = BIOME_TINT_BLEND_SIDE;
+  const int AREA = SIDE * SIDE;
+  int OutDepth = Depth - (2 * BIOME_TINT_BLEND_RADIUS);
+  int OutWidth = Width - (2 * BIOME_TINT_BLEND_RADIUS);
+  // One biome over the whole grid, the usual case away from borders: every
+  // window's mean is its tint.
+  bool Uniform = true;
+  for (int Idx = 1; Idx < Width * Depth && Uniform; Idx++) {
+    Uniform = Ids[Idx] == Ids[0];
+  }
+  if (Uniform) {
+    Color8 Tint = GetBiomeTint(Ids[0], Source);
+    Tint.A = (unsigned char)COLOR_CHANNEL_MAX;
+    for (int Idx = 0; Idx < OutWidth * OutDepth; Idx++) {
+      Out[Idx] = Tint;
+    }
+    return;
+  }
+  // Window sums along Z first, then along X.
+  int RowSums[MAX][MAX][CHANNELS] = {{{0}}};
+  for (int X = 0; X < Width; X++) {
+    Color8 Tints[MAX] = {{0}};
+    for (int Z = 0; Z < Depth; Z++) {
+      Tints[Z] = GetBiomeTint(Ids[(X * Depth) + Z], Source);
+    }
+    for (int Z = 0; Z < OutDepth; Z++) {
+      int Sum[CHANNELS] = {0, 0, 0};
+      for (int K = 0; K < SIDE; K++) {
+        Sum[0] += Tints[Z + K].R;
+        Sum[1] += Tints[Z + K].G;
+        Sum[2] += Tints[Z + K].B;
+      }
+      for (int C = 0; C < CHANNELS; C++) {
+        RowSums[X][Z][C] = Sum[C];
+      }
+    }
+  }
+  for (int X = 0; X < OutWidth; X++) {
+    for (int Z = 0; Z < OutDepth; Z++) {
+      int Sum[CHANNELS] = {0, 0, 0};
+      for (int K = 0; K < SIDE; K++) {
+        for (int C = 0; C < CHANNELS; C++) {
+          Sum[C] += RowSums[X + K][Z][C];
+        }
+      }
+      Color8 *Mean = &Out[(X * OutDepth) + Z];
+      Mean->R = (unsigned char)((Sum[0] + (AREA / 2)) / AREA);
+      Mean->G = (unsigned char)((Sum[1] + (AREA / 2)) / AREA);
+      Mean->B = (unsigned char)((Sum[2] + (AREA / 2)) / AREA);
+      Mean->A = (unsigned char)COLOR_CHANNEL_MAX;
+    }
+  }
+}
+
 // Biome search tuning. The search scans square rings around the start with a
 // step that widens with distance: every LOCATE_STEP_FINE blocks out to
 // LOCATE_FINE_REACH, every LOCATE_STEP_MID out to LOCATE_MID_REACH, then every
@@ -466,6 +572,7 @@ static bool SearchCheapWins(const BiomeSearch *Search, int X, int Z) {
   Climate.Axes[CLIMATE_COAST] = Column.Coast;
   Climate.Axes[CLIMATE_MOUNTAIN] = Column.Mountain;
   Climate.Axes[CLIMATE_WATER] = (float)Water;
+  Climate.Axes[CLIMATE_CONTINENT] = SampleContinentCoast(X, Z, Search->Seed);
   Climate.Depth = SearchDepth(Search);
 
   float Shadow = (Column.Coast > 0.0F) ? ClimateRainShadowMax() : 0.0F;
@@ -833,6 +940,70 @@ static void ParseStructures(const cJSON *Json, const char *FilePath,
   }
 }
 
+// Keeps the names of the "parents" array for ResolveBiomeParents.
+static void ParseParents(const cJSON *Json, const char *FilePath, int BiomeId) {
+  PendingParents *Pending = &GetPendingParents()[BiomeId];
+  Pending->Count = 0;
+  const cJSON *Parents = cJSON_GetObjectItemCaseSensitive(Json, "parents");
+  if (Parents == NULL) {
+    return;
+  }
+  if (cJSON_IsArray(Parents) == 0) {
+    LogWarn("BIOME: %s 'parents' is not an array, ignored", FilePath);
+    return;
+  }
+  const cJSON *Item = NULL;
+  cJSON_ArrayForEach(Item, Parents) {
+    if (cJSON_IsString(Item) == 0) {
+      LogWarn("BIOME: %s has a parent that is not a name, ignored", FilePath);
+      continue;
+    }
+    if (Pending->Count == MAX_BIOME_PARENTS) {
+      LogWarn("BIOME: %s declares more than %d parents, the rest are ignored",
+              FilePath, MAX_BIOME_PARENTS);
+      break;
+    }
+    SafeStrncpy(Pending->Names[Pending->Count], Item->valuestring,
+                MAX_BIOME_NAME_SIZE);
+    Pending->Count++;
+  }
+}
+
+// Turns the parent names of every loaded sub-biome into registry ids. A name
+// that is not loaded, or names another sub-biome, is dropped with an error; a
+// sub-biome left without parents is never selected.
+static void ResolveBiomeParents(void) {
+  BiomeType *Registry = GetBiomeRegistry();
+  for (int Idx = 0; Idx < BIOME_REGISTRY_SIZE; Idx++) {
+    Registry[Idx].ParentCount = 0;
+  }
+  for (int Idx = 0; Idx < BIOME_REGISTRY_SIZE; Idx++) {
+    const PendingParents *Pending = &GetPendingParents()[Idx];
+    BiomeType *Biome = &Registry[Idx];
+    if (Biome->Id == -1 || Pending->Count == 0) {
+      continue;
+    }
+    for (int Name = 0; Name < Pending->Count; Name++) {
+      int ParentId = FindBiomeByName(Pending->Names[Name]);
+      if (ParentId < 0 || ParentId == Idx ||
+          GetPendingParents()[ParentId].Count > 0) {
+        LogError("BIOME: %s parent '%s' is not a loaded top-level biome",
+                 Biome->Name, Pending->Names[Name]);
+        continue;
+      }
+      Biome->ParentIds[Biome->ParentCount] = ParentId;
+      Biome->ParentCount++;
+    }
+    if (Biome->ParentCount == 0) {
+      // Still a sub-biome, so it never competes; with no parent it never wins.
+      LogError("BIOME: %s has no valid parent and is never selected",
+               Biome->Name);
+      Biome->ParentIds[0] = -1;
+      Biome->ParentCount = 1;
+    }
+  }
+}
+
 static void ParseBiomeFile(const char *FilePath) {
   char *FileContent = ReadTextFile(FilePath);
   if (FileContent == NULL) {
@@ -935,6 +1106,7 @@ static void ParseBiomeFile(const char *FilePath) {
 
   ParseFlora(Json, FilePath, Biome);
   ParseStructures(Json, FilePath, Biome);
+  ParseParents(Json, FilePath, ParsedId);
 
   if (IsNewEntry) {
     (*GetLoadedBiomesCountPtr())++;
@@ -1005,6 +1177,7 @@ void LoadAllBiomeDefinitions(const char *DirectoryPath) {
     }
   }
 
+  ResolveBiomeParents();
   ComputeSurfaceBand();
   LogInfo("BIOME: surface depth band %d..%d resolves once per cell column",
           GetSurfaceBand()->Low, GetSurfaceBand()->High);

@@ -716,8 +716,9 @@ static void SnapshotFromChunk(const Chunk *Source, ChunkSnapshot *Out) {
   for (int Cx = 0; Cx < BIOME_CELLS_PER_CHUNK; Cx++) {
     for (int Cy = 0; Cy < BIOME_CELLS_PER_CHUNK; Cy++) {
       for (int Cz = 0; Cz < BIOME_CELLS_PER_CHUNK; Cz++) {
-        Out->BiomeCells[Cx + 1][Cy][Cz + 1] = Source->BiomeMap[Cx][Cy][Cz];
-        Out->BiomeCellPresent[Cx + 1][Cy][Cz + 1] = 1;
+        Out->BiomeCells[Cx + SNAPSHOT_BIOME_MARGIN][Cy][Cz + SNAPSHOT_BIOME_MARGIN] =
+            Source->BiomeMap[Cx][Cy][Cz];
+        Out->BiomeCellPresent[Cx + SNAPSHOT_BIOME_MARGIN][Cy][Cz + SNAPSHOT_BIOME_MARGIN] = 1;
       }
     }
   }
@@ -904,10 +905,10 @@ static void FillSnapshot(ChunkSnapshot *Snap, const TestBlocks *B,
   for (int Cx = 0; Cx < BIOME_CELLS_PER_CHUNK; Cx++) {
     for (int Cy = 0; Cy < BIOME_CELLS_PER_CHUNK; Cy++) {
       for (int Cz = 0; Cz < BIOME_CELLS_PER_CHUNK; Cz++) {
-        Snap->BiomeCells[Cx + 1][Cy][Cz + 1] = (unsigned char)(
+        Snap->BiomeCells[Cx + SNAPSHOT_BIOME_MARGIN][Cy][Cz + SNAPSHOT_BIOME_MARGIN] = (unsigned char)(
             ColumnNoise(Cx + (int)BiomeSalt, (Cy * BIOME_CELLS_PER_CHUNK) + Cz) %
             (uint32_t)NOISE_BIOMES);
-        Snap->BiomeCellPresent[Cx + 1][Cy][Cz + 1] = 1;
+        Snap->BiomeCellPresent[Cx + SNAPSHOT_BIOME_MARGIN][Cy][Cz + SNAPSHOT_BIOME_MARGIN] = 1;
       }
     }
   }

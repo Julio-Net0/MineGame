@@ -634,7 +634,9 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # regression poses, so every count equalled version 13.
     # Version 15 (climate share tuning): the spawn turns from snowy plains to
     # taiga and the snow and forest borders move.
-    15: {
+    # Version 16 (sub-biomes, 5 x 5 tint blend): no sub-biome reached the
+    # regression poses, so every count equalled version 15.
+    16: {
         8: {
             "spawn": 199,
             "far": 134,
@@ -1053,8 +1055,22 @@ SNOW_BIOMES = (
     "Jagged Peaks",
     "Frozen River",
     "Frozen Lake",
+    "Snowy Taiga",
+    "Ice Spikes",
 )
-FOREST_BIOMES = ("Forest", "Birch Forest", "Taiga", "Swamp", "Jungle", "Grove")
+FOREST_BIOMES = (
+    "Forest",
+    "Birch Forest",
+    "Taiga",
+    "Swamp",
+    "Jungle",
+    "Grove",
+    "Snowy Taiga",
+    "Old Growth Taiga",
+    "Dark Forest",
+    "Sparse Jungle",
+    "Mangrove Swamp",
+)
 # Biome map thresholds per generator version (generatorVersion in
 # spawn_worldgen.json). Every terrain change re-records its own entry; a missing
 # entry fails instead of judging the new world against older numbers.
@@ -1079,7 +1095,22 @@ FOREST_BIOMES = ("Forest", "Birch Forest", "Taiga", "Swamp", "Jungle", "Grove")
 # on 0.332 of the land, ocean match 1.0, peak match 1.0, modifier agreement
 # >= 0.997 (Stony Peaks). The 64k atlas of seeds s1-s3 shows all 32 surface
 # biomes, snow on 13-15% and forest on 28-33% of the land.
+# Version 16 (11 sub-biomes, a continent axis for tropical islands): 43
+# distinct biomes, largest land share 0.157 (Plains), snow on 0.139 and forest
+# on 0.349 of the land, ocean match 1.0, peak match 1.0, modifier agreement
+# >= 0.997 (Stony Peaks). The 64k atlas of seeds s1-s3 shows all 43 surface
+# biomes, snow on 13-15% and forest on 30-35% of the land.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    16: {
+        "biomeMinDistinct": 40,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        "modifierMinAgreement": 0.95,
+        "riverRidgeShareReported": 0.19,
+        "snowLandShareMax": 0.18,
+        "forestLandShareMin": 0.2,
+    },
     15: {
         "biomeMinDistinct": 30,
         "biomeMaxLandShare": 0.25,
@@ -1291,7 +1322,9 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
     # merges into fewer quads than version 12's 6016 / 12084 / 39940.
     # Version 14 (lake shores): the shelf is open ocean, as version 13.
     # Version 15 (climate share tuning) measures the same counts.
-    15: {
+    # Version 16 blends water tints over 5 x 5 biome cells, which moves where
+    # the shelf's translucent quads split: 2900 / 7376 / 38920.
+    16: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer
@@ -1299,10 +1332,10 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
         # translucent merging multiplies the count.
         # Nominal 2900.
         8: 2964,
-        # Nominal 7308.
-        16: 7372,
+        # Nominal 7376.
+        16: 7440,
         # Exact.
-        32: 39148,
+        32: 38920,
     },
 }
 

@@ -19,15 +19,22 @@
 // the climate (world/climate.h: temperature, humidity and a sub-biome variant
 // in [0, 1]) and the terrain class scalars of the lattice columns around it
 // (elevation and coast distance in blocks, mountainness in [0, 1], and the
-// water the column holds: 0 none, 1 river, 2 lake). Elevation is the terrain
+// water the column holds: 0 none, 1 river, 2 lake), and the continent's own
+// coast distance before islands (SampleContinentCoast: negative on an island
+// that the coast features raised from the sea). Elevation is the terrain
 // before landform modifiers and rivers, the height the modifiers' own weights
 // read, so a landform and its biome agree. Depth is PreliminaryFloor - Y:
 // below the lowest level terrain noise can open, so a positive depth beyond
 // the surface band is cave space, never a cliff face.
 //
 // Selection filters biomes by depth range, then picks the one whose declared
-// axis ranges lie nearest the cell's axes (weighted squared gap). Tuning
-// lives in assets/biome_params.json and assets/biomes/*.json.
+// axis ranges lie nearest the cell's axes (weighted squared gap). A sub-biome
+// (a definition declaring "parents") takes no part in that contest: once a
+// parent wins, the first of its sub-biomes, in id order, whose declared ranges
+// all contain the cell's axes replaces it. A sub-biome is a box carved out of
+// its parents' regions, so the parents' borders with every other biome stay
+// where they were. Tuning lives in assets/biome_params.json and
+// assets/biomes/*.json.
 
 enum {
   BIOME_REGISTRY_SIZE = 64,
@@ -37,6 +44,8 @@ enum {
   MAX_BIOME_FLORA = 8,
   // Upper bound on distinct prefab structures a single biome can place.
   MAX_BIOME_STRUCTURES = 8,
+  // Upper bound on the parents a sub-biome can be carved out of.
+  MAX_BIOME_PARENTS = 4,
   // Biome resolution: one biome id per BIOME_CELL_SIZE^3 block cell. Climate is
   // a low-frequency field, so storing one biome per block would cost 64x the
   // memory to record a value that barely changes across a cell.
@@ -53,6 +62,7 @@ typedef enum {
   CLIMATE_COAST,
   CLIMATE_MOUNTAIN,
   CLIMATE_WATER,
+  CLIMATE_CONTINENT,
   CLIMATE_AXIS_COUNT
 } ClimateAxis;
 
@@ -119,6 +129,10 @@ typedef struct {
   int StructureCount;
   int StructureTotalWeight;
   float StructureDensity;
+  // Registry ids of the biomes this sub-biome is carved out of; ParentCount 0
+  // for a biome that competes in the nearest-range selection itself.
+  int ParentIds[MAX_BIOME_PARENTS];
+  int ParentCount;
   char Name[MAX_BIOME_NAME_SIZE];
   // Optional grouping for tools and coverage checks ("ocean", "coast",
   // "lowland", "highland", "peak", "water", "underground"); empty when
@@ -175,7 +189,10 @@ int ResolveBiome(const BiomeClimate *Climate);
 // depth-eligible biome's distance minus the square root of BiomeId's own.
 // Positive inside the biome's selected region and continuous there; 0 on its
 // border. Outside it the result is only guaranteed to be <= 0: the scan stops at
-// the first biome at least as near.
+// the first biome at least as near. Sub-biomes are not competitors here, so a
+// parent's margin stays continuous across the boxes carved out of it (a
+// landform keyed on it carries into them), and a sub-biome itself always gets
+// 0: landform modifiers key on biomes that compete in the selection.
 float BiomeSelectionMargin(int BiomeId, const BiomeClimate *Climate);
 
 // Registry id of the loaded biome named Name, or -1.
@@ -192,6 +209,24 @@ int SampleBiomeAt(int X, int Y, int Z, uint64_t Seed, BiomeClimate *OutClimate);
 // Biome tint for a face declaring Source. White for TINT_NONE or an unloaded
 // biome, so an untinted face multiplies by 1 and keeps its current color.
 Color8 GetBiomeTint(int BiomeId, TintSource Source);
+
+enum {
+  // Biome tints blend over a square of cells this many cells from the centre
+  // on each side (5 x 5 cells, 20 blocks), so a border fades over about 20
+  // blocks instead of one cell.
+  BIOME_TINT_BLEND_RADIUS = 2,
+  BIOME_TINT_BLEND_SIDE = (2 * BIOME_TINT_BLEND_RADIUS) + 1,
+  // Largest cell grid BlendBiomeTints accepts on each side.
+  BIOME_TINT_BLEND_MAX_GRID = 16
+};
+
+// The mean Source tint of every BIOME_TINT_BLEND_SIDE x BIOME_TINT_BLEND_SIDE
+// window of a Width x Depth grid of biome ids (Ids[X * Depth + Z]), written to
+// Out[X * (Depth - 2R) + Z] for the (Width - 2R) x (Depth - 2R) window centres.
+// Each channel is rounded to nearest, so a window of one biome gives its
+// declared tint exactly. Width and Depth lie in (2R, BIOME_TINT_BLEND_MAX_GRID].
+void BlendBiomeTints(const unsigned char *Ids, int Width, int Depth,
+                     TintSource Source, Color8 *Out);
 
 // Locates the nearest cell of BiomeId within MaxRadius blocks from (StartX,
 // StartZ): square rings 16 blocks apart out to 512 blocks, 64 apart out to 2048,

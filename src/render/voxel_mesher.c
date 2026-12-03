@@ -114,6 +114,17 @@ static int FloorDivCells(int Value, int Divisor) {
     return Quotient;
 }
 
+static int ClampCorner(int Value, int Max) {
+    if (Value < 0) {
+        return 0;
+    }
+    return (Value > Max) ? Max : Value;
+}
+
+static bool SameColor(Color8 A, Color8 B) {
+    return A.R == B.R && A.G == B.G && A.B == B.B;
+}
+
 static Color8 BilinearTint(Color8 T00, Color8 T10, Color8 T01, Color8 T11,
                             float Fx, float Fz) {
     float W00 = (1.0F - Fx) * (1.0F - Fz);
@@ -132,16 +143,19 @@ static Color8 BilinearTint(Color8 T00, Color8 T10, Color8 T01, Color8 T11,
     return Out;
 }
 
-// Tint for one block, interpolated across the four horizontal biome cells around
-// it. No vertical interpolation: tint does not need it and it would triple the
+// Tint for one block, interpolated across the four horizontal biome cell
+// centres around it, each carrying the mean tint of the 5 x 5 cells around it
+// (the snapshot's BlendTint), so a biome border fades over about 20 blocks. No
+// vertical interpolation: tint does not need it and it would triple the
 // lookups.
 //
 // The interpolation weights need no explicit quantization. Cell centres sit at
 // global block 4c+2, so an integer block position always lands on an exact
 // quarter-step between two centres, and Fx/Fz can only ever be 0, 0.25, 0.5 or
 // 0.75. Tint therefore takes a bounded set of values across a border by
-// construction, which is what keeps greedy merging alive there, while inside a
-// biome every block still resolves to the palette's exact declared colour.
+// construction, which keeps greedy merging alive there, while more than two
+// cells inside a biome every block still resolves to the palette's exact
+// declared colour.
 static Color8 ComputeBlockTint(const ChunkSnapshot *Snap, int Wx, int Wy,
                                 int Wz, const BlockType *Def) {
     TintSource Source = Def->Tint;
@@ -154,28 +168,28 @@ static Color8 ComputeBlockTint(const ChunkSnapshot *Snap, int Wx, int Wy,
         return Def->TintColor;
     }
 
-    // The block's own cell, used as the fallback when a neighbouring chunk is
-    // absent, so the edge of the loaded world fades to the local colour instead
-    // of snapping to a default biome.
-    unsigned char LocalBiome = SnapshotLocalBiome(
-        Snap, Wx - (Snap->ChunkX * CHUNK_SIZE),
-        Wy - (Snap->ChunkY * CHUNK_SIZE),
-        Wz - (Snap->ChunkZ * CHUNK_SIZE));
-
-    int CellY = FloorDivCells(Wy, BIOME_CELL_SIZE);
     int LatX = FloorDivCells(Wx - BIOME_CELL_CENTER, BIOME_CELL_SIZE);
     int LatZ = FloorDivCells(Wz - BIOME_CELL_CENTER, BIOME_CELL_SIZE);
+    // Corner indices from the snapshot's corner origin (4*ChunkX - 1), and the
+    // chunk's own vertical cell, clamped as SnapshotLocalBiome clamps.
+    int Tx = ClampCorner(LatX - ((Snap->ChunkX * BIOME_CELLS_PER_CHUNK) - 1),
+                         SNAPSHOT_TINT_SPAN_XZ - 2);
+    int Tz = ClampCorner(LatZ - ((Snap->ChunkZ * BIOME_CELLS_PER_CHUNK) - 1),
+                         SNAPSHOT_TINT_SPAN_XZ - 2);
+    int Cy = ClampCorner(FloorDivCells(Wy, BIOME_CELL_SIZE) -
+                             (Snap->ChunkY * BIOME_CELLS_PER_CHUNK),
+                         BIOME_CELLS_PER_CHUNK - 1);
+    int Index = (int)Source - TINT_GRASS;
+    Color8 T00 = Snap->BlendTint[Index][Tx][Cy][Tz];
+    Color8 T10 = Snap->BlendTint[Index][Tx + 1][Cy][Tz];
+    Color8 T01 = Snap->BlendTint[Index][Tx][Cy][Tz + 1];
+    Color8 T11 = Snap->BlendTint[Index][Tx + 1][Cy][Tz + 1];
 
-    unsigned char B00 = SnapshotBiomeCell(Snap, LatX, CellY, LatZ, LocalBiome);
-    unsigned char B10 = SnapshotBiomeCell(Snap, LatX + 1, CellY, LatZ, LocalBiome);
-    unsigned char B01 = SnapshotBiomeCell(Snap, LatX, CellY, LatZ + 1, LocalBiome);
-    unsigned char B11 = SnapshotBiomeCell(Snap, LatX + 1, CellY, LatZ + 1, LocalBiome);
-
-    // Interior fast path: one biome under all four corners makes the
-    // interpolation an identity, so return the declared colour directly rather
-    // than trusting float arithmetic to reproduce it byte-for-byte.
-    if (B00 == B10 && B00 == B01 && B00 == B11) {
-        return GetBiomeTint(B00, Source);
+    // Interior fast path: one colour under all four corners makes the
+    // interpolation an identity, so return it directly rather than trusting
+    // float arithmetic to reproduce it byte-for-byte.
+    if (SameColor(T00, T10) && SameColor(T00, T01) && SameColor(T00, T11)) {
+        return T00;
     }
 
     float Fx = (float)(Wx - BIOME_CELL_CENTER - (LatX * BIOME_CELL_SIZE)) /
@@ -183,9 +197,7 @@ static Color8 ComputeBlockTint(const ChunkSnapshot *Snap, int Wx, int Wy,
     float Fz = (float)(Wz - BIOME_CELL_CENTER - (LatZ * BIOME_CELL_SIZE)) /
                (float)BIOME_CELL_SIZE;
 
-    return BilinearTint(GetBiomeTint(B00, Source), GetBiomeTint(B10, Source),
-                        GetBiomeTint(B01, Source), GetBiomeTint(B11, Source),
-                        Fx, Fz);
+    return BilinearTint(T00, T10, T01, T11, Fx, Fz);
 }
 
 // The tint a face carries. What it ends up colouring is the shader's call: on a
@@ -594,33 +606,35 @@ static unsigned char LodBiomeAt(const VoxelLodBiomes *Biomes, int X, int Y, int 
 
 // A level-1 voxel's biome-blended tint. Biome cells are 4 blocks wide and a
 // level-1 voxel 2, aligned, so a voxel lies inside one cell column and all
-// four of its blocks share the same four surrounding cells; the bilinear blend
-// is separable, so the mean of the four blocks' chunk tints is the blend at
-// their mean weights. A cell's biome is its voxels' (a voxel never straddles
-// two cells).
+// four of its blocks share the same four surrounding corners; the bilinear
+// blend is separable, so the mean of the four blocks' chunk tints is the blend
+// at their mean weights. A cell's biome is its voxels' (a voxel never
+// straddles two cells), and each corner carries the 5 x 5 cell mean
+// VoxelPrepareLodSection stored, as a chunk's does.
 static Color8 LodBlendedTint(const VoxelLodBiomes *Biomes, int Lx, int Ly, int Lz,
                              TintSource Source) {
-    enum { VOXEL_BLOCKS = 2, CELL_VOXELS = BIOME_CELL_SIZE / VOXEL_BLOCKS };
+    enum { VOXEL_BLOCKS = 2 };
     int Wx = Biomes->OriginX + (Lx * VOXEL_BLOCKS);
     int Wz = Biomes->OriginZ + (Lz * VOXEL_BLOCKS);
     int LatX = FloorDivCells(Wx - BIOME_CELL_CENTER, BIOME_CELL_SIZE);
     int LatZ = FloorDivCells(Wz - BIOME_CELL_CENTER, BIOME_CELL_SIZE);
-    int Vx = (LatX * CELL_VOXELS) - (Biomes->OriginX / VOXEL_BLOCKS);
-    int Vz = (LatZ * CELL_VOXELS) - (Biomes->OriginZ / VOXEL_BLOCKS);
-    unsigned char B00 = LodBiomeAt(Biomes, Vx, Ly, Vz);
-    unsigned char B10 = LodBiomeAt(Biomes, Vx + CELL_VOXELS, Ly, Vz);
-    unsigned char B01 = LodBiomeAt(Biomes, Vx, Ly, Vz + CELL_VOXELS);
-    unsigned char B11 = LodBiomeAt(Biomes, Vx + CELL_VOXELS, Ly, Vz + CELL_VOXELS);
-    if (B00 == B10 && B00 == B01 && B00 == B11) {
-        return GetBiomeTint(B00, Source);
+    int Tx = ClampCorner(LatX - (FloorDivCells(Biomes->OriginX, BIOME_CELL_SIZE) - 1),
+                         VOXEL_LOD_TINT_SPAN - 2);
+    int Tz = ClampCorner(LatZ - (FloorDivCells(Biomes->OriginZ, BIOME_CELL_SIZE) - 1),
+                         VOXEL_LOD_TINT_SPAN - 2);
+    int Index = (int)Source - TINT_GRASS;
+    Color8 T00 = Biomes->BlendTint[Index][Tx][Ly][Tz];
+    Color8 T10 = Biomes->BlendTint[Index][Tx + 1][Ly][Tz];
+    Color8 T01 = Biomes->BlendTint[Index][Tx][Ly][Tz + 1];
+    Color8 T11 = Biomes->BlendTint[Index][Tx + 1][Ly][Tz + 1];
+    if (SameColor(T00, T10) && SameColor(T00, T01) && SameColor(T00, T11)) {
+        return T00;
     }
     float Fx = ((float)(Wx - BIOME_CELL_CENTER - (LatX * BIOME_CELL_SIZE)) + ROUND_BIAS) /
                (float)BIOME_CELL_SIZE;
     float Fz = ((float)(Wz - BIOME_CELL_CENTER - (LatZ * BIOME_CELL_SIZE)) + ROUND_BIAS) /
                (float)BIOME_CELL_SIZE;
-    return BilinearTint(GetBiomeTint(B00, Source), GetBiomeTint(B10, Source),
-                        GetBiomeTint(B01, Source), GetBiomeTint(B11, Source),
-                        Fx, Fz);
+    return BilinearTint(T00, T10, T01, T11, Fx, Fz);
 }
 
 // A LOD voxel's tint, with the same per-block rules a chunk face follows (no
@@ -1166,6 +1180,34 @@ static void FillBiomeMargin(VoxelLodBiomes *Biomes, const LodSection *Neighbour,
     }
 }
 
+// The blended corner tints of a level-1 section (VoxelLodBiomes.BlendTint):
+// two voxels make a cell, so the cell grid is every other voxel of Cells.
+static void BlendLodTints(VoxelLodBiomes *Biomes) {
+    enum { CELL_VOXELS = 2, CELLS = VOXEL_LOD_BIOME_SPAN / CELL_VOXELS };
+    unsigned char Ids[CELLS * CELLS];
+    Color8 Blended[VOXEL_LOD_TINT_SPAN * VOXEL_LOD_TINT_SPAN];
+    for (int Y = 0; Y < CHUNK_SIZE; Y++) {
+        for (int Cx = 0; Cx < CELLS; Cx++) {
+            for (int Cz = 0; Cz < CELLS; Cz++) {
+                int Cell = (Cx * CELLS) + Cz;
+                int Vx = Cx * CELL_VOXELS;
+                int Vz = Cz * CELL_VOXELS;
+                Ids[Cell] = Biomes->Cells[Vx][Y][Vz];
+            }
+        }
+        for (int Source = 0; Source < VOXEL_LOD_TINT_SOURCES; Source++) {
+            BlendBiomeTints(Ids, CELLS, CELLS, (TintSource)(TINT_GRASS + Source),
+                            Blended);
+            for (int Tx = 0; Tx < VOXEL_LOD_TINT_SPAN; Tx++) {
+                for (int Tz = 0; Tz < VOXEL_LOD_TINT_SPAN; Tz++) {
+                    Biomes->BlendTint[Source][Tx][Y][Tz] =
+                        Blended[(Tx * VOXEL_LOD_TINT_SPAN) + Tz];
+                }
+            }
+        }
+    }
+}
+
 // Corners of the biome margin: the nearest -X/+X margin cell along Z.
 static void FillBiomeCorners(VoxelLodBiomes *Biomes) {
     for (int X = 0; X < VOXEL_LOD_BIOME_SPAN; X++) {
@@ -1330,6 +1372,11 @@ void VoxelPrepareLodSection(VoxelLodInput *Input, LodVoxel Decoded[LOD_SECTION_V
 
 void VoxelMeshLodInput(VoxelMesher *Mesher, VoxelLodInput *Input,
                        const VoxelLodPlace *Place) {
+    // The blended corner tints are derived here, on the worker, rather than
+    // in VoxelPrepareLodSection on the main thread.
+    if (Input->Biomes.Blend) {
+        BlendLodTints(&Input->Biomes);
+    }
     ResetMesher(Mesher, &Input->Biomes);
     // Up to level 3 a voxel is narrower than a chunk, so the 1:1 columns cut
     // the section every CHUNK_SIZE >> Level voxels. Coarser sections reach the

@@ -129,6 +129,7 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
     memset(Out->Blocks, 0, sizeof(Out->Blocks));
     memset(Out->BiomeCells, 0, sizeof(Out->BiomeCells));
     memset(Out->BiomeCellPresent, 0, sizeof(Out->BiomeCellPresent));
+    memset(Out->BlendTint, 0, sizeof(Out->BlendTint));
     memset(Out->SkyLight, SKY_LIGHT_FULL, sizeof(Out->SkyLight));
     return;
   }
@@ -190,9 +191,11 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
     }
   }
 
-  int BaseCellX = (ChunkVal->ChunkX * BIOME_CELLS_PER_CHUNK) - 1;
+  int BaseCellX =
+      (ChunkVal->ChunkX * BIOME_CELLS_PER_CHUNK) - SNAPSHOT_BIOME_MARGIN;
   int BaseCellY = ChunkVal->ChunkY * BIOME_CELLS_PER_CHUNK;
-  int BaseCellZ = (ChunkVal->ChunkZ * BIOME_CELLS_PER_CHUNK) - 1;
+  int BaseCellZ =
+      (ChunkVal->ChunkZ * BIOME_CELLS_PER_CHUNK) - SNAPSHOT_BIOME_MARGIN;
 
   for (int Ox = 0; Ox < SNAPSHOT_BIOME_SPAN_XZ; Ox++) {
     int LocalCellX = (BaseCellX + Ox) - (ChunkVal->ChunkX * BIOME_CELLS_PER_CHUNK);
@@ -215,6 +218,49 @@ void CaptureChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
         } else {
           Out->BiomeCells[Ox][Oy][Oz] = 0;
           Out->BiomeCellPresent[Ox][Oy][Oz] = 0;
+        }
+      }
+    }
+  }
+}
+
+// The nearest snapshot index of the chunk's own cells.
+static int ClampOwnCell(int Index) {
+  const int LOW = SNAPSHOT_BIOME_MARGIN;
+  const int HIGH = SNAPSHOT_BIOME_MARGIN + BIOME_CELLS_PER_CHUNK - 1;
+  if (Index < LOW) {
+    return LOW;
+  }
+  return (Index > HIGH) ? HIGH : Index;
+}
+
+// The biome a blend reads at snapshot cell (Ox, Oy, Oz): its own, or, where
+// its chunk was not loaded, the nearest of the chunk's own cells.
+static unsigned char BlendCellBiome(const ChunkSnapshot *Snap, int Ox, int Oy,
+                                    int Oz) {
+  if (Snap->BiomeCellPresent[Ox][Oy][Oz] != 0) {
+    return Snap->BiomeCells[Ox][Oy][Oz];
+  }
+  return Snap->BiomeCells[ClampOwnCell(Ox)][Oy][ClampOwnCell(Oz)];
+}
+
+void SnapshotBlendTints(ChunkSnapshot *Snap) {
+  unsigned char Ids[SNAPSHOT_BIOME_SPAN_XZ * SNAPSHOT_BIOME_SPAN_XZ];
+  Color8 Blended[SNAPSHOT_TINT_SPAN_XZ * SNAPSHOT_TINT_SPAN_XZ];
+  for (int Oy = 0; Oy < SNAPSHOT_BIOME_SPAN_Y; Oy++) {
+    for (int Ox = 0; Ox < SNAPSHOT_BIOME_SPAN_XZ; Ox++) {
+      for (int Oz = 0; Oz < SNAPSHOT_BIOME_SPAN_XZ; Oz++) {
+        Ids[(Ox * SNAPSHOT_BIOME_SPAN_XZ) + Oz] =
+            BlendCellBiome(Snap, Ox, Oy, Oz);
+      }
+    }
+    for (int Source = 0; Source < SNAPSHOT_TINT_SOURCES; Source++) {
+      BlendBiomeTints(Ids, SNAPSHOT_BIOME_SPAN_XZ, SNAPSHOT_BIOME_SPAN_XZ,
+                      (TintSource)(TINT_GRASS + Source), Blended);
+      for (int Tx = 0; Tx < SNAPSHOT_TINT_SPAN_XZ; Tx++) {
+        for (int Tz = 0; Tz < SNAPSHOT_TINT_SPAN_XZ; Tz++) {
+          Snap->BlendTint[Source][Tx][Oy][Tz] =
+              Blended[(Tx * SNAPSHOT_TINT_SPAN_XZ) + Tz];
         }
       }
     }
@@ -254,8 +300,10 @@ unsigned char SnapshotLocalBiome(const ChunkSnapshot *Snap, int LocalX,
   if (CellZ < 0) { CellZ = 0; }
   if (CellZ >= BIOME_CELLS_PER_CHUNK) { CellZ = BIOME_CELLS_PER_CHUNK - 1; }
 
-  // The chunk's own cells sit one in from the snapshot origin on X and Z.
-  return Snap->BiomeCells[CellX + 1][CellY][CellZ + 1];
+  // The chunk's own cells sit SNAPSHOT_BIOME_MARGIN in from the snapshot
+  // origin on X and Z.
+  return Snap->BiomeCells[CellX + SNAPSHOT_BIOME_MARGIN][CellY]
+                         [CellZ + SNAPSHOT_BIOME_MARGIN];
 }
 
 #ifdef MINEGAME_SNAPSHOT_VERIFY
@@ -325,9 +373,11 @@ int VerifyChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
   // exercised with a value no palette uses, so a cell that should have fallen
   // back but did not is caught rather than coincidentally matching.
   const unsigned char PROBE_FALLBACK = 0xFEU;
-  int BaseCellX = (ChunkVal->ChunkX * BIOME_CELLS_PER_CHUNK) - 1;
+  int BaseCellX =
+      (ChunkVal->ChunkX * BIOME_CELLS_PER_CHUNK) - SNAPSHOT_BIOME_MARGIN;
   int BaseCellY = ChunkVal->ChunkY * BIOME_CELLS_PER_CHUNK;
-  int BaseCellZ = (ChunkVal->ChunkZ * BIOME_CELLS_PER_CHUNK) - 1;
+  int BaseCellZ =
+      (ChunkVal->ChunkZ * BIOME_CELLS_PER_CHUNK) - SNAPSHOT_BIOME_MARGIN;
 
   for (int Ox = 0; Ox < SNAPSHOT_BIOME_SPAN_XZ; Ox++) {
     for (int Oy = 0; Oy < SNAPSHOT_BIOME_SPAN_Y; Oy++) {
@@ -380,9 +430,11 @@ int VerifyChunkSnapshot(World *WorldVal, const Chunk *ChunkVal,
 
 unsigned char SnapshotBiomeCell(const ChunkSnapshot *Snap, int CellX, int CellY,
                                 int CellZ, unsigned char Fallback) {
-  int Ox = CellX - ((Snap->ChunkX * BIOME_CELLS_PER_CHUNK) - 1);
+  int Ox = CellX -
+           ((Snap->ChunkX * BIOME_CELLS_PER_CHUNK) - SNAPSHOT_BIOME_MARGIN);
   int Oy = CellY - (Snap->ChunkY * BIOME_CELLS_PER_CHUNK);
-  int Oz = CellZ - ((Snap->ChunkZ * BIOME_CELLS_PER_CHUNK) - 1);
+  int Oz = CellZ -
+           ((Snap->ChunkZ * BIOME_CELLS_PER_CHUNK) - SNAPSHOT_BIOME_MARGIN);
 
   if (Ox < 0 || Ox >= SNAPSHOT_BIOME_SPAN_XZ || Oy < 0 ||
       Oy >= SNAPSHOT_BIOME_SPAN_Y || Oz < 0 || Oz >= SNAPSHOT_BIOME_SPAN_XZ) {

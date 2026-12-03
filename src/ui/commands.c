@@ -430,12 +430,13 @@ static void CommandBiome(const char *Args, CommandContext *Ctx) {
   char Msg[MSG_BUFFER_SIZE];
   snprintf(Msg, sizeof(Msg),
            "Biome: %s [%d] | T:%.3f H:%.3f V:%.3f Elev:%.0f Coast:%.0f "
-           "M:%.2f Water:%.0f D:%.0f",
+           "M:%.2f Water:%.0f Cont:%.0f D:%.0f",
            (Biome->Id < 0) ? "(none loaded)" : Biome->Name, BiomeId,
            (double)Axes[CLIMATE_TEMPERATURE], (double)Axes[CLIMATE_HUMIDITY],
            (double)Axes[CLIMATE_VARIANT], (double)Axes[CLIMATE_ELEVATION],
            (double)Axes[CLIMATE_COAST], (double)Axes[CLIMATE_MOUNTAIN],
-           (double)Axes[CLIMATE_WATER], (double)Climate.Depth);
+           (double)Axes[CLIMATE_WATER], (double)Axes[CLIMATE_CONTINENT],
+           (double)Climate.Depth);
   ReturnCommand(Ctx->Chat, (Biome->Id < 0) ? LOG_LEVEL_WARN : LOG_LEVEL_INFO,
                 Msg);
 }

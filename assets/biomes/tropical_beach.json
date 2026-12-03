@@ -1,0 +1,30 @@
+{
+  "id": 43,
+  "name": "Tropical Beach",
+  "family": "coast",
+  "parents": ["Beach"],
+  "depth": [-1000.0, 11.0],
+  "temperature": [0.75, 1],
+  "surfaceBlock": "Sand",
+  "subsurfaceBlock": "Sand",
+  "underwaterBlock": "Sand",
+  "subsurfaceDepth": 4,
+  "grassTint": [110, 200, 70],
+  "foliageTint": [70, 180, 30],
+  "waterTint": [67, 213, 238],
+  "previewColor": [255, 225, 140],
+  "floraDensity": 0.02,
+  "flora": [
+    {
+      "block": "bush",
+      "weight": 1
+    }
+  ],
+  "structureDensity": 0.02,
+  "structures": [
+    {
+      "prefab": "jungle_bush",
+      "weight": 1
+    }
+  ]
+}

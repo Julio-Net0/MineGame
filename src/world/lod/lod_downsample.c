@@ -440,9 +440,11 @@ void LodDownsampleSnapshot(const ChunkSnapshot *Snap, LodPatch8 *Out) {
             ReduceGroupKey(Ids, Tiers, Members, X * 2, Y * 2, Z * 2, &Tier);
         LodVoxel Value = LOD_VOXEL_AIR;
         if (Winner != LOD_VOXEL_AIR) {
-          // The chunk's own biome cells sit one in from the snapshot origin
-          // on X and Z, exactly where SnapshotLocalBiome reads them.
-          unsigned Biome = Snap->BiomeCells[(X / 2) + 1][Y / 2][(Z / 2) + 1];
+          // The chunk's own biome cells sit SNAPSHOT_BIOME_MARGIN in from the
+          // snapshot origin on X and Z, exactly where SnapshotLocalBiome
+          // reads them.
+          unsigned Biome = Snap->BiomeCells[(X / 2) + SNAPSHOT_BIOME_MARGIN][Y / 2]
+                                           [(Z / 2) + SNAPSHOT_BIOME_MARGIN];
           unsigned Light = SnapshotGroupLight(Snap, &View, (BlockID)Winner,
                                               X * 2, Y * 2, Z * 2);
           Value = LodVoxelPack((BlockID)Winner, Biome, Light,

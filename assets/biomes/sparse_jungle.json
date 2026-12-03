@@ -1,0 +1,45 @@
+{
+  "id": 40,
+  "name": "Sparse Jungle",
+  "family": "lowland",
+  "parents": ["Jungle"],
+  "depth": [-1000.0, 11.0],
+  "humidity": [0, 0.6],
+  "surfaceBlock": "Grass",
+  "subsurfaceBlock": "Dirt",
+  "underwaterBlock": "Sand",
+  "subsurfaceDepth": 3,
+  "grassTint": [100, 190, 64],
+  "foliageTint": [70, 176, 30],
+  "previewColor": [90, 170, 50],
+  "floraDensity": 0.4,
+  "flora": [
+    {
+      "block": "TallGrass",
+      "weight": 8
+    },
+    {
+      "block": "fern",
+      "weight": 4
+    },
+    {
+      "block": "bush",
+      "weight": 3
+    }
+  ],
+  "structureDensity": 0.25,
+  "structures": [
+    {
+      "prefab": "jungle_bush",
+      "weight": 4
+    },
+    {
+      "prefab": "jungle_big",
+      "weight": 1
+    },
+    {
+      "prefab": "acacia",
+      "weight": 1
+    }
+  ]
+}

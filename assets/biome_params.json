@@ -67,7 +67,8 @@
     "elevation": 0.0001,
     "coast": 0.0001,
     "mountain": 1.0,
-    "water": 100.0
+    "water": 100.0,
+    "continent": 0.0001
   },
   "steepSlope": 1.4
 }

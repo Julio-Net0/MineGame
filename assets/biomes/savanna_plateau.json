@@ -1,0 +1,43 @@
+{
+  "id": 42,
+  "name": "Savanna Plateau",
+  "family": "highland",
+  "parents": ["Meadow", "Shattered Hills"],
+  "depth": [-1000.0, 11.0],
+  "temperature": [0.62, 1],
+  "humidity": [0, 0.5],
+  "surfaceBlock": "Grass",
+  "subsurfaceBlock": "coarse_dirt",
+  "underwaterBlock": "Sand",
+  "subsurfaceDepth": 3,
+  "steepBlock": "Stone",
+  "grassTint": [191, 183, 85],
+  "foliageTint": [174, 164, 42],
+  "previewColor": [165, 150, 80],
+  "floraDensity": 0.3,
+  "flora": [
+    {
+      "block": "tall_dry_grass",
+      "weight": 4
+    },
+    {
+      "block": "short_dry_grass",
+      "weight": 4
+    },
+    {
+      "block": "TallGrass",
+      "weight": 2
+    }
+  ],
+  "structureDensity": 0.08,
+  "structures": [
+    {
+      "prefab": "acacia",
+      "weight": 3
+    },
+    {
+      "prefab": "boulder_stone",
+      "weight": 1
+    }
+  ]
+}

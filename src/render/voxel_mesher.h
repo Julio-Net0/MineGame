@@ -90,9 +90,16 @@ void VoxelMeshChunk(VoxelMesher *Mesher, const ChunkSnapshot *Snap);
 
 enum {
   // Horizontal margin of neighbour biomes around a section, in voxels: what
-  // a level-1 voxel's tint blend reads (see VoxelMeshLodSection).
-  VOXEL_LOD_BIOME_MARGIN = 2,
-  VOXEL_LOD_BIOME_SPAN = CHUNK_SIZE + (2 * VOXEL_LOD_BIOME_MARGIN)
+  // a level-1 voxel's tint blend reads (see VoxelMeshLodSection), one cell
+  // for the interpolation and BIOME_TINT_BLEND_RADIUS cells for the blend, at
+  // two level-1 voxels per cell.
+  VOXEL_LOD_BIOME_MARGIN = 2 * (1 + BIOME_TINT_BLEND_RADIUS),
+  VOXEL_LOD_BIOME_SPAN = CHUNK_SIZE + (2 * VOXEL_LOD_BIOME_MARGIN),
+  // Cell corners a level-1 section's tint interpolation reads on each side:
+  // its eight cells, one before and one after.
+  VOXEL_LOD_TINT_SPAN = (CHUNK_SIZE / 2) + 2,
+  // Grass, foliage and water.
+  VOXEL_LOD_TINT_SOURCES = 3
 };
 
 typedef struct VoxelLodBiomes {
@@ -106,12 +113,17 @@ typedef struct VoxelLodBiomes {
   // Level 1 blends tints across biome cells exactly as chunks do; the
   // section's world origin in blocks places the cells.
   bool Blend;
+  // With Blend, the blended tint of every corner, as a chunk snapshot's
+  // BlendTint: [Source][Corner X][Y][Corner Z], corner 0 one cell before the
+  // section's first cell. VoxelMeshLodInput fills it on the worker.
+  Color8 BlendTint[VOXEL_LOD_TINT_SOURCES][VOXEL_LOD_TINT_SPAN][CHUNK_SIZE]
+                  [VOXEL_LOD_TINT_SPAN];
   int OriginX;
   int OriginZ;
 } VoxelLodBiomes;
 
 // What meshing a LOD section reads: its voxels laid out as a snapshot grid,
-// its neighbours' in the margin, and their biomes. About 19 KB.
+// its neighbours' in the margin, and their biomes. About 55 KB.
 typedef struct {
   ChunkSnapshot Grid;
   VoxelLodBiomes Biomes;
