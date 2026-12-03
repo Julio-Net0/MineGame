@@ -633,7 +633,7 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # Version 14 (lake shores follow the terrain): no lake reached the
     # regression poses, so every count equalled version 13.
     # Version 15 (climate share tuning): the spawn turns from snowy plains to
-    # taiga and the snow and forest borders move. R=32 is not recorded yet.
+    # taiga and the snow and forest borders move.
     15: {
         8: {
             "spawn": 199,
@@ -651,6 +651,16 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
             "after_ticks": 191,
             "landed": 64,
             "after_walk": 1666,
+            "after_break": 2,
+            "after_place": 2,
+            "after_jump": 2,
+        },
+        32: {
+            "spawn": 2856,
+            "far": 191,
+            "after_ticks": 191,
+            "landed": 64,
+            "after_walk": 2880,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
@@ -1280,8 +1290,7 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
     # follow the new sea temperature bands, and its translucent surface
     # merges into fewer quads than version 12's 6016 / 12084 / 39940.
     # Version 14 (lake shores): the shelf is open ocean, as version 13.
-    # Version 15 (climate share tuning) measures the same R=8 and R=16 counts;
-    # R=32 is not recorded yet.
+    # Version 15 (climate share tuning) measures the same counts.
     15: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
@@ -1292,6 +1301,8 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
         8: 2964,
         # Nominal 7308.
         16: 7372,
+        # Exact.
+        32: 39148,
     },
 }
 
