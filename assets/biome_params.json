@@ -1,29 +1,73 @@
 {
   "temperatureNoise": {
-    "kind": "opensimplex2",
+    "kind": "gradient",
     "fractal": "fbm",
-    "octaves": 2,
-    "frequency": 0.0005,
+    "octaves": 3,
+    "wavelength": 10240,
     "lacunarity": 2.0,
     "gain": 0.5
   },
   "humidityNoise": {
-    "kind": "opensimplex2",
+    "kind": "gradient",
     "fractal": "fbm",
-    "octaves": 2,
-    "frequency": 0.0006,
+    "octaves": 3,
+    "wavelength": 9216,
     "lacunarity": 2.0,
     "gain": 0.5
+  },
+  "variantNoise": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 4096,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "seaTemperatureNoise": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 40960,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "edgeNoise": {
+    "kind": "gradient",
+    "fractal": "fbm",
+    "octaves": 3,
+    "wavelength": 512,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "climate": {
+    "temperatureCdf": "assets/worldgen/climate_temperature_cdf.json",
+    "humidityCdf": "assets/worldgen/climate_humidity_cdf.json",
+    "variantCdf": "assets/worldgen/climate_variant_cdf.json",
+    "seaTemperatureCdf": "assets/worldgen/climate_sea_temperature_cdf.json",
+    "edgeAmplitude": 160,
+    "dither": 0.003,
+    "lapse": 0.0012,
+    "lapseStart": 100,
+    "continentality": { "dry": 0.4, "near": 300, "far": 4000 },
+    "sea": { "near": 0, "far": 2000 },
+    "rainShadow": {
+      "enabled": true,
+      "gridStep": 128,
+      "wind": [1, 0],
+      "distances": [256, 512, 1024, 2048],
+      "low": 40,
+      "high": 220,
+      "strength": 0.6
+    }
   },
   "axisWeights": {
     "temperature": 1.0,
     "humidity": 1.0,
-    "continentalness": 2.0,
-    "erosion": 1.0,
-    "weirdness": 1.0,
-    "peaksValleys": 1.0
+    "variant": 1.0,
+    "elevation": 0.0001,
+    "coast": 0.0001,
+    "mountain": 1.0,
+    "water": 100.0
   },
-  "lapse": 0.0015,
-  "lapseStart": 80,
   "steepSlope": 1.4
 }

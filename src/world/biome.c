@@ -40,10 +40,8 @@ enum {
 
 // JSON keys of the climate axes, in ClimateAxis order.
 static const char *const CLIMATE_AXIS_KEYS[CLIMATE_AXIS_COUNT] = {
-    "temperature", "humidity",  "continentalness",
-    "erosion",     "weirdness", "peaksValleys"};
-
-static void DefineClimateFields(void);
+    "temperature", "humidity", "variant", "elevation",
+    "coast",       "mountain", "water"};
 
 static BiomeType *GetBiomeRegistry(void) {
   static BiomeType SBiomeRegistry[BIOME_REGISTRY_SIZE];
@@ -55,32 +53,21 @@ static int *GetLoadedBiomesCountPtr(void) {
   return &SLoadedBiomesCount;
 }
 
-static NoiseFieldDesc DefaultClimateDesc(float Frequency) {
-  const int OCTAVES = 3;
-  NoiseFieldDesc Desc = NoiseDefaultDesc();
-  Desc.Octaves = OCTAVES;
-  Desc.Frequency = Frequency;
-  return Desc;
-}
-
 static BiomeParams *GetParamsPtr(void) {
   static BiomeParams SParams;
   static bool SInitialized = false;
   if (!SInitialized) {
-    const float TEMPERATURE_FREQUENCY = 0.0012F;
-    const float HUMIDITY_FREQUENCY = 0.0016F;
-    const float CONTINENTALNESS_WEIGHT = 2.0F;
-    const float LAPSE = 0.0025F;
-    const float LAPSE_START = 64.0F;
+    // Elevation and coast are in blocks: a 100-block gap weighs like a full
+    // unit of temperature. Water is a class, never traded for climate.
+    const float BLOCK_AXIS_WEIGHT = 1.0e-4F;
+    const float WATER_WEIGHT = 100.0F;
     const float STEEP_SLOPE = 1.4F;
-    SParams.Temperature = DefaultClimateDesc(TEMPERATURE_FREQUENCY);
-    SParams.Humidity = DefaultClimateDesc(HUMIDITY_FREQUENCY);
     for (int Axis = 0; Axis < CLIMATE_AXIS_COUNT; Axis++) {
       SParams.AxisWeights[Axis] = UNIT_MAX;
     }
-    SParams.AxisWeights[CLIMATE_CONTINENTALNESS] = CONTINENTALNESS_WEIGHT;
-    SParams.Lapse = LAPSE;
-    SParams.LapseStart = LAPSE_START;
+    SParams.AxisWeights[CLIMATE_ELEVATION] = BLOCK_AXIS_WEIGHT;
+    SParams.AxisWeights[CLIMATE_COAST] = BLOCK_AXIS_WEIGHT;
+    SParams.AxisWeights[CLIMATE_WATER] = WATER_WEIGHT;
     SParams.SteepSlope = STEEP_SLOPE;
     SInitialized = true;
   }
@@ -151,7 +138,7 @@ void InitBiomeRegistry(void) {
 
   // Defaults first, so climate sampling is defined even when no params file
   // loads; LoadBiomeParams redefines the same fields in place.
-  DefineClimateFields();
+  ClimateInit();
 }
 
 const BiomeType *GetBiomeDef(int BiomeId) {
@@ -169,12 +156,6 @@ const BiomeType *GetBiomeDef(int BiomeId) {
 // Climate sampling
 // ---------------------------------------------------------------------------
 
-static void DefineClimateFields(void) {
-  const BiomeParams *Params = GetParamsPtr();
-  ClimateConfigure(&Params->Temperature, &Params->Humidity, Params->Lapse,
-                   Params->LapseStart);
-}
-
 int BiomeCellCenter(int Coord) {
   int Cell = Coord / BIOME_CELL_SIZE;
   if ((Coord % BIOME_CELL_SIZE != 0) && (Coord < 0)) {
@@ -183,21 +164,67 @@ int BiomeCellCenter(int Coord) {
   return (Cell * BIOME_CELL_SIZE) + (BIOME_CELL_SIZE / 2);
 }
 
-BiomeClimate SampleColumnClimate(int X, int Z, int Surface, uint64_t Seed) {
-  ShapeCoords Coords = SampleShapeCoords(X, Z, Seed);
-
+BiomeClimate BiomeClimateFromTerrain(int X, int Z, float Elevation, float Coast,
+                                     float Mountain, int Water, bool Dither,
+                                     uint64_t Seed) {
+  ClimateSample Sample = ClimateAt(X, Z, Elevation, Coast, Dither, Seed);
   BiomeClimate Climate;
-  Climate.Axes[CLIMATE_TEMPERATURE] =
-      ClimateTemperature(X, Z, (float)Surface, Seed);
-  Climate.Axes[CLIMATE_HUMIDITY] = ClimateHumidity(X, Z, Seed);
-  Climate.Axes[CLIMATE_CONTINENTALNESS] =
-      Coords.Values[SHAPE_COORD_CONTINENTALNESS];
-  Climate.Axes[CLIMATE_EROSION] = Coords.Values[SHAPE_COORD_EROSION];
-  Climate.Axes[CLIMATE_WEIRDNESS] = Coords.Values[SHAPE_COORD_WEIRDNESS];
-  Climate.Axes[CLIMATE_PEAKS_VALLEYS] =
-      Coords.Values[SHAPE_COORD_PEAKS_VALLEYS];
+  Climate.Axes[CLIMATE_TEMPERATURE] = Sample.Temperature;
+  Climate.Axes[CLIMATE_HUMIDITY] = Sample.Humidity;
+  Climate.Axes[CLIMATE_VARIANT] = Sample.Variant;
+  Climate.Axes[CLIMATE_ELEVATION] = Elevation;
+  Climate.Axes[CLIMATE_COAST] = Coast;
+  Climate.Axes[CLIMATE_MOUNTAIN] = Mountain;
+  Climate.Axes[CLIMATE_WATER] = (float)Water;
   Climate.Depth = 0.0F;
   return Climate;
+}
+
+static int FloorToLatticeStep(int Value) {
+  int Quotient = Value / SHAPE_LATTICE_STEP;
+  if ((Value % SHAPE_LATTICE_STEP != 0) && (Value < 0)) {
+    Quotient--;
+  }
+  return Quotient * SHAPE_LATTICE_STEP;
+}
+
+// The cell's water kind from its four lattice corners: a lake or river when at
+// least half of them hold one, a lake before a river.
+static int CellWaterKind(const ColumnShape Corners[4]) {
+  const int MAJORITY = 2;
+  int Lakes = 0;
+  int Wet = 0;
+  for (int Idx = 0; Idx < 4; Idx++) {
+    Lakes += (Corners[Idx].WaterKind == COLUMN_WATER_LAKE) ? 1 : 0;
+    Wet += (Corners[Idx].WaterKind != COLUMN_WATER_NONE) ? 1 : 0;
+  }
+  if (Lakes >= MAJORITY) {
+    return COLUMN_WATER_LAKE;
+  }
+  return (Wet >= MAJORITY) ? COLUMN_WATER_RIVER : COLUMN_WATER_NONE;
+}
+
+BiomeClimate SampleColumnClimate(int X, int Z, uint64_t Seed) {
+  int X0 = FloorToLatticeStep(X);
+  int Z0 = FloorToLatticeStep(Z);
+  float Fx = (float)(X - X0) / (float)SHAPE_LATTICE_STEP;
+  float Fz = (float)(Z - Z0) / (float)SHAPE_LATTICE_STEP;
+  ColumnShape Corners[4] = {
+      EvaluateColumnShape(X0, Z0, Seed),
+      EvaluateColumnShape(X0 + SHAPE_LATTICE_STEP, Z0, Seed),
+      EvaluateColumnShape(X0, Z0 + SHAPE_LATTICE_STEP, Seed),
+      EvaluateColumnShape(X0 + SHAPE_LATTICE_STEP, Z0 + SHAPE_LATTICE_STEP,
+                          Seed)};
+  float Elevation =
+      ShapeBilinear(Corners[0].ClimateBase, Corners[1].ClimateBase,
+                    Corners[2].ClimateBase, Corners[3].ClimateBase, Fx, Fz);
+  float Coast = ShapeBilinear(Corners[0].Coast, Corners[1].Coast,
+                              Corners[2].Coast, Corners[3].Coast, Fx, Fz);
+  float Mountain =
+      ShapeBilinear(Corners[0].Mountain, Corners[1].Mountain,
+                    Corners[2].Mountain, Corners[3].Mountain, Fx, Fz);
+  return BiomeClimateFromTerrain(X, Z, Elevation, Coast, Mountain,
+                                 CellWaterKind(Corners), true, Seed);
 }
 
 static bool RangeContains(BiomeRange Range, float Value) {
@@ -330,8 +357,7 @@ int SampleBiomeAt(int X, int Y, int Z, uint64_t Seed, BiomeClimate *OutClimate) 
   int CenterX = BiomeCellCenter(X);
   int CenterY = BiomeCellCenter(Y);
   int CenterZ = BiomeCellCenter(Z);
-  int Surface = GetPreliminarySurface(CenterX, CenterZ, Seed);
-  BiomeClimate Climate = SampleColumnClimate(CenterX, CenterZ, Surface, Seed);
+  BiomeClimate Climate = SampleColumnClimate(CenterX, CenterZ, Seed);
   Climate.Depth =
       (float)(GetPreliminaryFloor(CenterX, CenterZ, Seed) - CenterY);
   if (OutClimate != NULL) {
@@ -776,15 +802,6 @@ void LoadBiomeParams(const char *FilePath) {
   }
 
   BiomeParams *Params = GetParamsPtr();
-  const cJSON *Temperature =
-      cJSON_GetObjectItemCaseSensitive(Json, "temperatureNoise");
-  if (cJSON_IsObject(Temperature) != 0) {
-    ReadNoiseFieldDesc(Temperature, &Params->Temperature, FilePath);
-  }
-  const cJSON *Humidity = cJSON_GetObjectItemCaseSensitive(Json, "humidityNoise");
-  if (cJSON_IsObject(Humidity) != 0) {
-    ReadNoiseFieldDesc(Humidity, &Params->Humidity, FilePath);
-  }
 
   const cJSON *Weights = cJSON_GetObjectItemCaseSensitive(Json, "axisWeights");
   for (int Axis = 0; Axis < CLIMATE_AXIS_COUNT; Axis++) {
@@ -795,26 +812,13 @@ void LoadBiomeParams(const char *FilePath) {
     }
   }
 
-  const struct {
-    const char *Key;
-    float *Out;
-  } SCALARS[] = {{"lapse", &Params->Lapse},
-                 {"lapseStart", &Params->LapseStart},
-                 {"steepSlope", &Params->SteepSlope}};
-  for (size_t Idx = 0; Idx < sizeof(SCALARS) / sizeof(SCALARS[0]); Idx++) {
-    const cJSON *Item = cJSON_GetObjectItemCaseSensitive(Json, SCALARS[Idx].Key);
-    if (cJSON_IsNumber(Item) != 0) {
-      *SCALARS[Idx].Out = (float)Item->valuedouble;
-    }
+  const cJSON *Steep = cJSON_GetObjectItemCaseSensitive(Json, "steepSlope");
+  if (cJSON_IsNumber(Steep) != 0) {
+    Params->SteepSlope = (float)Steep->valuedouble;
   }
+  LogInfo("BIOME: steep slope %.2f", (double)Params->SteepSlope);
 
-  LogInfo("BIOME: climate T freq %.4f, H freq %.4f, lapse %.4f from Y %.0f, "
-          "steep slope %.2f",
-          (double)Params->Temperature.Frequency,
-          (double)Params->Humidity.Frequency, (double)Params->Lapse,
-          (double)Params->LapseStart, (double)Params->SteepSlope);
-
-  DefineClimateFields();
+  ClimateLoad(Json, FilePath);
 
   cJSON_Delete(Json);
   free(FileContent);

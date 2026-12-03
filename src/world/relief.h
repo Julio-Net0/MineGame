@@ -77,10 +77,4 @@ void ApplyReliefEroder(int X, int Z, uint64_t Seed, ReliefSample *Sample);
 // compressed so it approaches capStart + capRange but never reaches it.
 float ReliefSoftCap(float Height);
 
-// Biome compatibility axes derived from the relief until climate v2 replaces
-// them: erosion falls from flat to rugged with Rugged, peaks-and-valleys
-// rises with Height (before erosion).
-float ReliefErosionAxis(const ReliefSample *Sample);
-float ReliefPeaksValleysAxis(const ReliefSample *Sample);
-
 #endif

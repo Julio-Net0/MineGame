@@ -234,9 +234,8 @@ void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
     for (int CellZ = 0; CellZ < BIOME_CELLS_PER_CHUNK; CellZ++) {
       int LocalX = (CellX * BIOME_CELL_SIZE) + CELL_CENTER;
       int LocalZ = (CellZ * BIOME_CELL_SIZE) + CELL_CENTER;
-      int Surface = Entry->Surface[LocalX][LocalZ];
-      Entry->Climate[CellX][CellZ] = SampleColumnClimate(
-          OriginX + LocalX, OriginZ + LocalZ, Surface, Seed);
+      Entry->Climate[CellX][CellZ] =
+          SampleColumnClimate(OriginX + LocalX, OriginZ + LocalZ, Seed);
       Entry->SurfaceBiome[CellX][CellZ] =
           (uint8_t)ResolveBiome(&Entry->Climate[CellX][CellZ]);
 

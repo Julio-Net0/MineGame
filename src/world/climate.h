@@ -1,22 +1,49 @@
 #ifndef WORLD_CLIMATE_H
 #define WORLD_CLIMATE_H
 
-#include "core/noise.h"
+#include <stdbool.h>
 #include <stdint.h>
 
-// Temperature and humidity: salted 2D fields over (X, Z) mapped from [-1, 1] to
-// [0, 1], temperature lowered with height above LapseStart. The one definition
-// shared by biome selection and the terrain shape modifiers. Configured during
-// startup only; read-only and lock-free afterwards.
+// Climate v2: temperature, humidity and a sub-biome variant, each in [0, 1].
+//
+// Every axis is a macro gradient-noise field (int64 lattice plus a double
+// fraction, no libm transcendental) mapped through its CDF table to a uniform
+// value, read at a position displaced by a shared edge warp so the borders the
+// thresholds draw wander instead of following the smooth field. Temperature
+// drops with height above LapseStart; offshore it blends into a slower sea
+// surface temperature field, so the ocean bands are broad and smooth;
+// humidity falls inland with the coast distance (continentality) and, when the
+// rain shadow is on, behind high ground upwind. A small per-column hash
+// dither, optional, breaks the last smooth contour at block scale.
+//
+// The one definition shared by biome selection and the terrain shape
+// modifiers. Configured during startup only; read-only and lock-free after.
 
-void ClimateConfigure(const NoiseFieldDesc *Temperature,
-                      const NoiseFieldDesc *Humidity, float Lapse,
-                      float LapseStart);
+typedef struct {
+  float Temperature;
+  float Humidity;
+  float Variant;
+} ClimateSample;
 
-// Temperature at (X, Z) for ground at Height, clamped to [0, 1].
-float ClimateTemperature(int X, int Z, float Height, uint64_t Seed);
+// Built-in defaults, so climate sampling is defined before any file loads.
+void ClimateInit(void);
 
-// Humidity at (X, Z), clamped to [0, 1].
-float ClimateHumidity(int X, int Z, uint64_t Seed);
+// The "climate" settings of a parsed biome params file (a cJSON object); any
+// key absent keeps its value. FilePath is for messages only.
+struct cJSON;
+void ClimateLoad(const struct cJSON *Root, const char *FilePath);
+
+// Climate of the column at (X, Z): Height is the terrain height the lapse
+// reads (the terrain before landform modifiers and rivers), Coast the signed
+// coast distance (positive inland). Dither adds the per-column hash dither.
+ClimateSample ClimateAt(int X, int Z, float Height, float Coast, bool Dither,
+                        uint64_t Seed);
+
+// The rain shadow factor at (X, Z) in [0, 1] (0 with the shadow off): the
+// share of humidity the high ground upwind takes away.
+float ClimateRainShadow(int X, int Z, uint64_t Seed);
+
+// Whether the rain shadow is enabled (biome_params.json climate.rainShadow).
+bool ClimateRainShadowOn(void);
 
 #endif

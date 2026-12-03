@@ -1,0 +1,17 @@
+{
+  "id": 28,
+  "name": "Frozen River",
+  "family": "water",
+  "depth": [-1000.0, 11.0],
+  "temperature": [0, 0.2],
+  "water": [1, 1],
+  "surfaceBlock": "snow_block",
+  "subsurfaceBlock": "Dirt",
+  "underwaterBlock": "gravel",
+  "subsurfaceDepth": 3,
+  "grassTint": [128, 180, 151],
+  "foliageTint": [96, 161, 123],
+  "waterTint": [57, 56, 201],
+  "previewColor": [160, 160, 255],
+  "frozenWater": true
+}

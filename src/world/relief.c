@@ -64,11 +64,6 @@ typedef struct {
   bool EroderOn;
   NoiseEroderParams Eroder;
   float EroderMinMask;
-  // Biome shim: erosion runs from FlatErosion (G = 0) to RuggedErosion
-  // (G = 1); peaks-and-valleys reaches 0.7 (the peak band) at PeakHeight.
-  float FlatErosion;
-  float RuggedErosion;
-  float PeakHeight;
 } ReliefParams;
 
 typedef struct {
@@ -183,9 +178,6 @@ static bool ParseRelief(const cJSON *Json, ReliefParams *Out) {
   const cJSON *Rugged = cJSON_GetObjectItemCaseSensitive(Json, "ruggedness");
   const cJSON *Heights = cJSON_GetObjectItemCaseSensitive(Json, "heights");
   const cJSON *Islands = cJSON_GetObjectItemCaseSensitive(Json, "islands");
-  const cJSON *Shim = cJSON_GetObjectItemCaseSensitive(Json, "biomeShim");
-  const float DEFAULT_FLAT_EROSION = 0.6F;
-  const float DEFAULT_RUGGED_EROSION = -0.8F;
   *Out = (ReliefParams){
       .LandRamp = ReadNumber(Json, "landRamp", 0.0F),
       .MacroScale = ReadNumber(Json, "macroScale", 1.0F),
@@ -207,10 +199,7 @@ static bool ParseRelief(const cJSON *Json, ReliefParams *Out) {
       .CapStart = ReadNumber(Heights, "capStart", 0.0F),
       .CapRange = ReadNumber(Heights, "capRange", 0.0F),
       .IslandLift = ReadNumber(Islands, "lift", 0.0F),
-      .IslandMaxLift = ReadNumber(Islands, "maxLift", 0.0F),
-      .FlatErosion = ReadNumber(Shim, "flatErosion", DEFAULT_FLAT_EROSION),
-      .RuggedErosion = ReadNumber(Shim, "ruggedErosion", DEFAULT_RUGGED_EROSION),
-      .PeakHeight = ReadNumber(Shim, "peakHeight", 0.0F)};
+      .IslandMaxLift = ReadNumber(Islands, "maxLift", 0.0F)};
   return Out->LandRamp > 0.0F && Out->MacroScale > 0.0F &&
          Out->BeltHigh > Out->BeltLow && Out->BeltPower >= 1 &&
          Out->SegmentHigh > Out->SegmentLow &&
@@ -218,7 +207,7 @@ static bool ParseRelief(const cJSON *Json, ReliefParams *Out) {
          Out->CoastalBias >= 0.0F && Out->CoastalFar > Out->CoastalNear &&
          Out->CapStart > 0.0F && Out->CapRange > 0.0F &&
          Out->IslandLift >= 0.0F && Out->IslandMaxLift >= 0.0F &&
-         Out->PeakHeight > 0.0F && ParseEroder(Json, Out);
+         ParseEroder(Json, Out);
 }
 
 void LoadRelief(const char *FilePath) {
@@ -234,8 +223,8 @@ void LoadRelief(const char *FilePath) {
   bool Ok = ParseRelief(Json, &State->Params);
   cJSON_Delete(Json);
   if (!Ok) {
-    LogError("RELIEF: %s rejected (landRamp, macroScale, capStart, capRange "
-             "and peakHeight must be positive, beltPower at least 1, every "
+    LogError("RELIEF: %s rejected (landRamp, macroScale, capStart and capRange "
+             "must be positive, beltPower at least 1, every "
              "low below its high, weights non-negative, eroder periods from "
              "16 up); land stays flat",
              FilePath);
@@ -491,21 +480,4 @@ float ReliefSoftCap(float Height) {
   }
   float Over = Height - State->Params.CapStart;
   return State->Params.CapStart + (Over / (1.0F + (Over / State->Params.CapRange)));
-}
-
-float ReliefErosionAxis(const ReliefSample *Sample) {
-  const ReliefParams *Params = &GetReliefState()->Params;
-  return Params->FlatErosion +
-         ((Params->RuggedErosion - Params->FlatErosion) * Sample->Rugged);
-}
-
-float ReliefPeaksValleysAxis(const ReliefSample *Sample) {
-  // -1 at sea level, the peak band's floor (0.7) at PeakHeight.
-  const float PEAK_BAND = 1.7F;
-  const ReliefState *State = GetReliefState();
-  if (!State->Loaded) {
-    return -1.0F;
-  }
-  float Pv = -1.0F + (PEAK_BAND * Sample->Height / State->Params.PeakHeight);
-  return fminf(fmaxf(Pv, -1.0F), 1.0F);
 }

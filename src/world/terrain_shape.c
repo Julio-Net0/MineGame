@@ -58,8 +58,6 @@ typedef struct {
   int PointCount;
   int BaseRoot;
   int VariationRoot;
-  // The biome axis continentalness, from the coast distance.
-  int ContinentalnessRoot;
   float CeilingTaper;
   // Share of the world below the continent threshold.
   float OceanShare;
@@ -108,8 +106,7 @@ static const uint64_t FIELD_SALTS[SHAPE_FIELD_COUNT] = {
     0x5A4E0C0000000007ULL, 0x5A4E0C0000000008ULL};
 
 static const char *const COORD_NAMES[SHAPE_COORD_COUNT] = {
-    "continentalness", "erosion", "weirdness",  "peaks_valleys",
-    "coast",           "relief",  "ruggedness", "mountain", "ridge"};
+    "weirdness", "coast", "relief", "ruggedness", "mountain", "ridge"};
 
 // ---------------------------------------------------------------------------
 // Noise fields
@@ -280,7 +277,7 @@ void LoadTerrainNoise(const char *FilePath) {
 
 static int AddConstantSpline(ShapeData *Data, float Value) {
   int Index = Data->SplineCount++;
-  Data->Splines[Index] = (Spline){.Coordinate = SHAPE_COORD_CONTINENTALNESS,
+  Data->Splines[Index] = (Spline){.Coordinate = SHAPE_COORD_COAST,
                                   .FirstPoint = Data->PointCount,
                                   .PointCount = 1};
   Data->Points[Data->PointCount++] =
@@ -329,10 +326,7 @@ static void SetDefaultContinent(ShapeData *Data) {
 static void InstallDefaultShape(ShapeData *Data) {
   const float COAST_LOCATIONS[] = {-3000.0F, -800.0F, 0.0F, 400.0F, 3000.0F};
   const float HEIGHTS[] = {-120.0F, -40.0F, 2.0F, 12.0F, 40.0F};
-  const float COMPAT_LOCATIONS[] = {-3000.0F, 0.0F, 3000.0F};
-  const float COMPAT_VALUES[] = {-0.6F, -0.05F, 0.6F};
   const int BASE_POINTS = (int)(sizeof(HEIGHTS) / sizeof(HEIGHTS[0]));
-  const int COMPAT_POINTS = (int)(sizeof(COMPAT_VALUES) / sizeof(COMPAT_VALUES[0]));
   const float DEFAULT_VARIATION = 4.0F;
   const float DEFAULT_CEILING_TAPER = 64.0F;
 
@@ -340,9 +334,6 @@ static void InstallDefaultShape(ShapeData *Data) {
   Data->BaseRoot = AddPointSpline(Data, SHAPE_COORD_COAST, COAST_LOCATIONS,
                                   HEIGHTS, BASE_POINTS);
   Data->VariationRoot = AddConstantSpline(Data, DEFAULT_VARIATION);
-  Data->ContinentalnessRoot =
-      AddPointSpline(Data, SHAPE_COORD_COAST, COMPAT_LOCATIONS, COMPAT_VALUES,
-                     COMPAT_POINTS);
   Data->CeilingTaper = DEFAULT_CEILING_TAPER;
   SetDefaultContinent(Data);
 }
@@ -412,7 +403,7 @@ static bool ParseSpline(const ParseContext *Ctx, const cJSON *Node, int Depth,
   }
 
   const cJSON *CoordItem = cJSON_GetObjectItemCaseSensitive(Node, "coordinate");
-  ShapeCoordinate Coordinate = SHAPE_COORD_CONTINENTALNESS;
+  ShapeCoordinate Coordinate = SHAPE_COORD_COAST;
   if (cJSON_IsString(CoordItem) == 0 ||
       !ParseCoordinate(CoordItem->valuestring, &Coordinate)) {
     LogError("SHAPE: %s spline '%s' has unknown coordinate '%s'", Ctx->FilePath,
@@ -523,10 +514,8 @@ static bool ParseContinent(const cJSON *Json, ShapeData *Data,
 
 static bool ParseShapeFile(const cJSON *Json, ShapeData *Data,
                            const char *FilePath) {
-  const char *const ROOT_KEYS[] = {"baseHeight", "variation",
-                                   "continentalness"};
-  int *Roots[] = {&Data->BaseRoot, &Data->VariationRoot,
-                  &Data->ContinentalnessRoot};
+  const char *const ROOT_KEYS[] = {"baseHeight", "variation"};
+  int *Roots[] = {&Data->BaseRoot, &Data->VariationRoot};
 
   memset(Data, 0, sizeof(*Data));
   for (size_t Idx = 0; Idx < sizeof(ROOT_KEYS) / sizeof(ROOT_KEYS[0]); Idx++) {
@@ -539,13 +528,6 @@ static bool ParseShapeFile(const cJSON *Json, ShapeData *Data,
     if (!ParseSpline(&Ctx, Node, 1, Roots[Idx])) {
       return false;
     }
-  }
-  if (SplineReads(Data, Data->ContinentalnessRoot,
-                  SHAPE_COORD_CONTINENTALNESS)) {
-    LogError("SHAPE: %s \"continentalness\" spline cannot read "
-             "continentalness",
-             FilePath);
-    return false;
   }
 
   const float DEFAULT_CEILING_TAPER = 64.0F;
@@ -878,22 +860,29 @@ static int FloorDivInt(int Value, int Step) {
   return Quotient;
 }
 
-// The canonical coast distance is the bilinear blend of the four coast grid
-// nodes around the column. The continent and channel fields vary over
-// kilometres, so the blend differs from a per-column evaluation by a small
-// fraction of a block, while one evaluation now serves a whole grid cell.
-static float CoastDistanceParts(int GlobalX, int GlobalZ, uint64_t Seed,
-                                float *OutHotspotCoast) {
+// The canonical continent coast distance is the bilinear blend of the four
+// coast grid nodes around the column. The continent and channel fields vary
+// over kilometres, so the blend differs from a per-column evaluation by a
+// small fraction of a block, while one evaluation now serves a whole grid
+// cell.
+float SampleContinentCoast(int GlobalX, int GlobalZ, uint64_t Seed) {
   const ShapeState *State = GetShapeState();
   int NodeX = FloorDivInt(GlobalX, COAST_GRID_STEP);
   int NodeZ = FloorDivInt(GlobalZ, COAST_GRID_STEP);
   float Fx = (float)(GlobalX - (NodeX * COAST_GRID_STEP)) / (float)COAST_GRID_STEP;
   float Fz = (float)(GlobalZ - (NodeZ * COAST_GRID_STEP)) / (float)COAST_GRID_STEP;
-  float Continent =
-      ShapeBilinear(CoastNodeCached(State, NodeX, NodeZ, Seed),
-                    CoastNodeCached(State, NodeX + 1, NodeZ, Seed),
-                    CoastNodeCached(State, NodeX, NodeZ + 1, Seed),
-                    CoastNodeCached(State, NodeX + 1, NodeZ + 1, Seed), Fx, Fz);
+  return ShapeBilinear(CoastNodeCached(State, NodeX, NodeZ, Seed),
+                       CoastNodeCached(State, NodeX + 1, NodeZ, Seed),
+                       CoastNodeCached(State, NodeX, NodeZ + 1, Seed),
+                       CoastNodeCached(State, NodeX + 1, NodeZ + 1, Seed), Fx,
+                       Fz);
+}
+
+// The coast distance: the continent's, with the coast features applied.
+static float CoastDistanceParts(int GlobalX, int GlobalZ, uint64_t Seed,
+                                float *OutHotspotCoast) {
+  const ShapeState *State = GetShapeState();
+  float Continent = SampleContinentCoast(GlobalX, GlobalZ, Seed);
   float Coast =
       ApplyCoastFeatures(GlobalX, GlobalZ, Seed, Continent, OutHotspotCoast);
   float Clamp = State->Data.CoastClamp;
@@ -906,17 +895,14 @@ float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed) {
 }
 
 // The shape coordinates of a column, with the relief's gully erosion only
-// when Eroded is set; the biome axes come from the relief before erosion, so
-// they are the same either way.
+// when Eroded is set.
 static ShapeCoords ShapeCoordsAt(int GlobalX, int GlobalZ, uint64_t Seed,
                                  bool Eroded) {
   const ShapeState *State = GetShapeState();
-  float X = (float)GlobalX;
-  float Z = (float)GlobalZ;
-  float Weirdness =
-      NoiseSample2D(State->Fields[SHAPE_FIELD_WEIRDNESS], Seed, X, Z);
-
   ShapeCoords Coords;
+  Coords.Values[SHAPE_COORD_WEIRDNESS] =
+      NoiseSample2D(State->Fields[SHAPE_FIELD_WEIRDNESS], Seed,
+                    (float)GlobalX, (float)GlobalZ);
   float HotspotCoast = 0.0F;
   float Coast = CoastDistanceParts(GlobalX, GlobalZ, Seed, &HotspotCoast);
   ReliefSample Relief = SampleRelief(GlobalX, GlobalZ, Seed, Coast, HotspotCoast);
@@ -928,16 +914,6 @@ static ShapeCoords ShapeCoordsAt(int GlobalX, int GlobalZ, uint64_t Seed,
   Coords.Values[SHAPE_COORD_RIDGE] = Relief.Ridge;
   Coords.Values[SHAPE_COORD_RUGGEDNESS] = Relief.Rugged;
   Coords.Values[SHAPE_COORD_MOUNTAIN] = Relief.Mountain;
-  // Biome compatibility axes until climate v2: erosion from the ruggedness,
-  // peaks-and-valleys from the relief height.
-  Coords.Values[SHAPE_COORD_EROSION] = ReliefErosionAxis(&Relief);
-  Coords.Values[SHAPE_COORD_WEIRDNESS] = Weirdness;
-  Coords.Values[SHAPE_COORD_PEAKS_VALLEYS] = ReliefPeaksValleysAxis(&Relief);
-  // The continentalness spline never reads continentalness (checked at load),
-  // so the placeholder is never seen.
-  Coords.Values[SHAPE_COORD_CONTINENTALNESS] = 0.0F;
-  Coords.Values[SHAPE_COORD_CONTINENTALNESS] =
-      EvaluateSpline(&State->Data, State->Data.ContinentalnessRoot, &Coords);
   return Coords;
 }
 
@@ -980,6 +956,10 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
   Shape.WaterLevel = 0.0F;
   Shape.Bed = RIVER_BED_NONE;
   Shape.Levee = 0.0F;
+  Shape.ClimateBase = Shape.Base;
+  Shape.Coast = Coords.Values[SHAPE_COORD_COAST];
+  Shape.Mountain = Coords.Values[SHAPE_COORD_MOUNTAIN];
+  Shape.WaterKind = COLUMN_WATER_NONE;
   return Shape;
 }
 
@@ -1004,6 +984,11 @@ static void ApplyRiver(int LatticeX, int LatticeZ, uint64_t Seed, float Coast,
   RiverColumn River = SampleRiverColumn(LatticeX, LatticeZ, Seed, Coast);
   Shape->WaterLevel = WaterOfRiver(&River);
   Shape->Bed = (int)River.Bed;
+  if (River.Lake) {
+    Shape->WaterKind = COLUMN_WATER_LAKE;
+  } else if (River.Water != RIVER_NO_WATER) {
+    Shape->WaterKind = COLUMN_WATER_RIVER;
+  }
   float ShellWater = Shape->WaterLevel;
   Shape->Levee = 0.0F;
   if (River.Count > 0) {

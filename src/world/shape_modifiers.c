@@ -6,7 +6,6 @@
 #include "core/utils.h"
 #include "third_party/cJSON.h"
 #include "world/biome.h"
-#include "world/climate.h"
 #include "world/terrain_shape.h"
 #include <math.h>
 #include <stdlib.h>
@@ -26,8 +25,8 @@ typedef struct {
 } ModifierState;
 
 static const char *const AXIS_KEYS[SHAPE_MODIFIER_AXES] = {
-    "temperature", "humidity",  "continentalness", "erosion",
-    "weirdness",   "peaksValleys", "ruggedness",   "ridge"};
+    "temperature", "humidity", "variant",    "elevation", "coast",
+    "mountain",    "water",    "ruggedness", "ridge"};
 
 static const char *const FIELD_KEYS[MODIFIER_FIELD_COUNT] = {"spire",
                                                              "duneWarp"};
@@ -241,7 +240,9 @@ float ModifierMarginRamp(const ShapeModifier *Modifier, float SelectionMargin) {
 }
 
 // Climate of one lattice column, sampled on first need and shared by every
-// modifier evaluated there.
+// modifier evaluated there. The column is the terrain before modifiers and
+// rivers, the same scalars a biome cell blends from its lattice corners, and
+// dry: a landform is never keyed to a river or lake.
 typedef struct {
   bool Sampled;
   BiomeClimate Climate;
@@ -252,35 +253,34 @@ static const BiomeClimate *GetLatticeClimate(LatticeClimate *Cache, int X,
                                              const float Coords[SHAPE_COORD_COUNT],
                                              uint64_t Seed) {
   if (!Cache->Sampled) {
-    BiomeClimate *Climate = &Cache->Climate;
-    Climate->Axes[CLIMATE_TEMPERATURE] = ClimateTemperature(X, Z, Base, Seed);
-    Climate->Axes[CLIMATE_HUMIDITY] = ClimateHumidity(X, Z, Seed);
-    Climate->Axes[CLIMATE_CONTINENTALNESS] = Coords[0];
-    Climate->Axes[CLIMATE_EROSION] = Coords[1];
-    Climate->Axes[CLIMATE_WEIRDNESS] = Coords[2];
-    Climate->Axes[CLIMATE_PEAKS_VALLEYS] = Coords[3];
-    Climate->Depth = 0.0F;
+    Cache->Climate = BiomeClimateFromTerrain(
+        X, Z, Base, Coords[SHAPE_COORD_COAST], Coords[SHAPE_COORD_MOUNTAIN],
+        COLUMN_WATER_NONE, false, Seed);
     Cache->Sampled = true;
   }
   return &Cache->Climate;
 }
 
-// The shape axes first; the climate is sampled only when those leave a
-// non-zero weight and the modifier needs temperature, humidity, or its biome.
+// The terrain axes first; the climate is sampled only when those leave a
+// non-zero weight and the modifier needs a climate axis or its biome.
 static float WeightAt(const ShapeModifier *Modifier, int X, int Z, float Base,
                       const float Coords[SHAPE_COORD_COUNT], uint64_t Seed,
                       LatticeClimate *Cache) {
-  float Weight = 1.0F;
-  for (int Shape = 0; Shape < 4 && Weight > 0.0F; Shape++) {
-    Weight *= ModifierAxisRamp(
-        &Modifier->Axes[MODIFIER_AXIS_CONTINENTALNESS + Shape], Coords[Shape]);
-  }
-  Weight *= ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_RUGGEDNESS],
-                             Coords[SHAPE_COORD_RUGGEDNESS]);
-  Weight *= ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_RIDGE],
-                             Coords[SHAPE_COORD_RIDGE]);
+  float Weight =
+      ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_ELEVATION], Base) *
+      ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_COAST],
+                       Coords[SHAPE_COORD_COAST]) *
+      ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_MOUNTAIN],
+                       Coords[SHAPE_COORD_MOUNTAIN]) *
+      ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_WATER],
+                       (float)COLUMN_WATER_NONE) *
+      ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_RUGGEDNESS],
+                       Coords[SHAPE_COORD_RUGGEDNESS]) *
+      ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_RIDGE],
+                       Coords[SHAPE_COORD_RIDGE]);
   bool NeedsClimate = Modifier->Axes[MODIFIER_AXIS_TEMPERATURE].Declared ||
                       Modifier->Axes[MODIFIER_AXIS_HUMIDITY].Declared ||
+                      Modifier->Axes[MODIFIER_AXIS_VARIANT].Declared ||
                       Modifier->BiomeId >= 0;
   if (Weight <= 0.0F || !NeedsClimate) {
     return Weight;
@@ -291,6 +291,8 @@ static float WeightAt(const ShapeModifier *Modifier, int X, int Z, float Base,
                              Climate->Axes[CLIMATE_TEMPERATURE]);
   Weight *= ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_HUMIDITY],
                              Climate->Axes[CLIMATE_HUMIDITY]);
+  Weight *= ModifierAxisRamp(&Modifier->Axes[MODIFIER_AXIS_VARIANT],
+                             Climate->Axes[CLIMATE_VARIANT]);
   if (Weight > 0.0F && Modifier->BiomeId >= 0) {
     Weight *= ModifierMarginRamp(
         Modifier, BiomeSelectionMargin(Modifier->BiomeId, Climate));

@@ -625,35 +625,38 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # erosion leaves as version 9 had it; recorded from repeated identical
     # runs. The interact poses after the break look straight down a
     # one-block shaft, so only the chunks under it render.
-    # Version 12 (lakes): no lake or river reaches the regression poses, so
-    # every count equals versions 10 and 11.
-    12: {
+    # Version 12 (lakes): no lake or river reached the regression poses, so
+    # every count equalled versions 10 and 11.
+    # Version 13 (climate v2): the relief matches version 12, but the spawn
+    # turns from forest to snowy plains and the landform modifiers follow the
+    # new biomes, so the trees and surface the sight lines cross change.
+    13: {
         8: {
-            "spawn": 208,
-            "far": 115,
-            "after_ticks": 115,
+            "spawn": 143,
+            "far": 118,
+            "after_ticks": 118,
             "landed": 32,
-            "after_walk": 185,
+            "after_walk": 131,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
         },
         16: {
-            "spawn": 620,
-            "far": 172,
-            "after_ticks": 172,
+            "spawn": 438,
+            "far": 175,
+            "after_ticks": 175,
             "landed": 64,
-            "after_walk": 1655,
+            "after_walk": 1486,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
         },
         32: {
-            "spawn": 2381,
-            "far": 172,
-            "after_ticks": 172,
+            "spawn": 2215,
+            "far": 175,
+            "after_ticks": 175,
             "landed": 64,
-            "after_walk": 2442,
+            "after_walk": 2277,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
@@ -1048,7 +1051,21 @@ BIOME_MAP_SIDE = 1024
 # ocean match 1.0, peak match 1.0, modifier agreement >= 0.859 (Badlands).
 # Version 10 (relief erosion): 24 distinct biomes, ocean match 1.0, peak match
 # 1.0, modifier agreement >= 0.836 (Badlands).
+# Version 13 (climate v2): 31 distinct biomes, largest land share 0.178
+# (Plains), ocean match 1.0, peak match 1.0, modifier agreement >= 0.999 over
+# dry cells (Stony Peaks); river and lake cells over a landform take the water
+# biome and are reported as fullWaterFraction (Desert 0.082) instead.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    13: {
+        "biomeMinDistinct": 20,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        # Climate v2: the modifiers read the same pre-modifier lattice climate
+        # the biome cells blend, so the landforms follow their biomes again.
+        "modifierMinAgreement": 0.95,
+        "riverRidgeShareReported": 0.19,
+    },
     12: {
         "biomeMinDistinct": 20,
         "biomeMaxLandShare": 0.25,
@@ -1212,19 +1229,21 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
 # lower value (better merging) passes, a higher one means translucent faces
 # stopped merging.
 EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
-    # Version 12 (lakes) measures the same counts as version 10.
-    12: {
+    # Version 13 (climate v2): the shelf's ocean biomes and water tints
+    # follow the new sea temperature bands, and its translucent surface
+    # merges into fewer quads than version 12's 6016 / 12084 / 39940.
+    13: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer
         # edge that depend on eviction order after the /tp; a real loss of
         # translucent merging multiplies the count.
-        # Nominal 6016.
-        8: 6080,
-        # Nominal 12084.
-        16: 12148,
+        # Nominal 2900.
+        8: 2964,
+        # Nominal 7308.
+        16: 7372,
         # Exact.
-        32: 39940,
+        32: 39148,
     },
 }
 

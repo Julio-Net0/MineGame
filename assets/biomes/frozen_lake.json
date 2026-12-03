@@ -1,0 +1,17 @@
+{
+  "id": 30,
+  "name": "Frozen Lake",
+  "family": "water",
+  "depth": [-1000.0, 11.0],
+  "temperature": [0, 0.2],
+  "water": [2, 2],
+  "surfaceBlock": "snow_block",
+  "subsurfaceBlock": "Dirt",
+  "underwaterBlock": "gravel",
+  "subsurfaceDepth": 3,
+  "grassTint": [128, 180, 151],
+  "foliageTint": [96, 161, 123],
+  "waterTint": [57, 56, 201],
+  "previewColor": [180, 190, 250],
+  "frozenWater": true
+}

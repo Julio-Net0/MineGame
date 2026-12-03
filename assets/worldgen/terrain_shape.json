@@ -40,21 +40,6 @@
       { "location": 6000, "value": 70, "derivative": 0 }
     ]
   },
-  "continentalness": {
-    "coordinate": "coast",
-    "points": [
-      { "location": -5000, "value": -0.6, "derivative": 0 },
-      { "location": -2500, "value": -0.42, "derivative": 0.00006 },
-      { "location": -1300, "value": -0.3, "derivative": 0.0001 },
-      { "location": -150, "value": -0.11, "derivative": 0.0002 },
-      { "location": 0, "value": -0.08, "derivative": 0.0003 },
-      { "location": 60, "value": -0.06, "derivative": 0.0003 },
-      { "location": 200, "value": 0.0, "derivative": 0.0002 },
-      { "location": 800, "value": 0.08, "derivative": 0.0002 },
-      { "location": 2000, "value": 0.3, "derivative": 0.00015 },
-      { "location": 5000, "value": 0.7, "derivative": 0 }
-    ]
-  },
   "variation": {
     "coordinate": "coast",
     "points": [

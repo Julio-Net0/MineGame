@@ -1,0 +1,18 @@
+{
+  "id": 31,
+  "name": "Cold Ocean",
+  "family": "ocean",
+  "depth": [-1000.0, 11.0],
+  "temperature": [0.15, 0.35],
+  "elevation": [-110, -2],
+  "coast": [-100000, 100],
+  "water": [0, 0],
+  "surfaceBlock": "gravel",
+  "subsurfaceBlock": "gravel",
+  "underwaterBlock": "gravel",
+  "subsurfaceDepth": 3,
+  "grassTint": [128, 180, 151],
+  "foliageTint": [96, 161, 123],
+  "waterTint": [61, 87, 214],
+  "previewColor": [45, 70, 150]
+}

@@ -2,7 +2,6 @@
 #define BIOME_H
 
 #include "core/color.h"
-#include "core/noise.h"
 #include "core/tint.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,15 +15,18 @@
 // and world/terrain_shape is therefore enough to sample the exact biome
 // function the game uses.
 //
-// A biome cell is described at its centre column by six climate axes plus
-// depth. Temperature and humidity are salted 2D fBm fields mapped to [0,1],
-// temperature lowered with altitude; continentalness, erosion, weirdness, and
-// peaks-and-valleys are the terrain shape's own coordinates. Depth is
-// PreliminaryFloor - Y: below the lowest level terrain noise can open, so a
-// positive depth beyond the surface band is cave space, never a cliff face.
+// A biome cell is described at its centre column by seven axes plus depth:
+// the climate (world/climate.h: temperature, humidity and a sub-biome variant
+// in [0, 1]) and the terrain class scalars of the lattice columns around it
+// (elevation and coast distance in blocks, mountainness in [0, 1], and the
+// water the column holds: 0 none, 1 river, 2 lake). Elevation is the terrain
+// before landform modifiers and rivers, the height the modifiers' own weights
+// read, so a landform and its biome agree. Depth is PreliminaryFloor - Y:
+// below the lowest level terrain noise can open, so a positive depth beyond
+// the surface band is cave space, never a cliff face.
 //
 // Selection filters biomes by depth range, then picks the one whose declared
-// axis ranges lie nearest the cell's climate (weighted squared gap). Tuning
+// axis ranges lie nearest the cell's axes (weighted squared gap). Tuning
 // lives in assets/biome_params.json and assets/biomes/*.json.
 
 enum {
@@ -46,10 +48,11 @@ enum {
 typedef enum {
   CLIMATE_TEMPERATURE = 0,
   CLIMATE_HUMIDITY,
-  CLIMATE_CONTINENTALNESS,
-  CLIMATE_EROSION,
-  CLIMATE_WEIRDNESS,
-  CLIMATE_PEAKS_VALLEYS,
+  CLIMATE_VARIANT,
+  CLIMATE_ELEVATION,
+  CLIMATE_COAST,
+  CLIMATE_MOUNTAIN,
+  CLIMATE_WATER,
   CLIMATE_AXIS_COUNT
 } ClimateAxis;
 
@@ -118,18 +121,13 @@ typedef struct {
   float StructureDensity;
   char Name[MAX_BIOME_NAME_SIZE];
   // Optional grouping for tools and coverage checks ("ocean", "coast",
-  // "lowland", "highland", "peak", "underground"); empty when undeclared.
+  // "lowland", "highland", "peak", "water", "underground"); empty when
+  // undeclared.
   char Family[MAX_BIOME_FAMILY_SIZE];
 } BiomeType;
 
 typedef struct {
-  NoiseFieldDesc Temperature;
-  NoiseFieldDesc Humidity;
   float AxisWeights[CLIMATE_AXIS_COUNT];
-  // Temperature drops by Lapse per block of preliminary surface above
-  // LapseStart.
-  float Lapse;
-  float LapseStart;
   // Slope (horizontal over vertical density gradient) above which a biome's
   // steep block replaces its palette layers.
   float SteepSlope;
@@ -137,7 +135,8 @@ typedef struct {
 
 void InitBiomeRegistry(void);
 
-// Load the shared climate tuning. Missing or malformed files leave the built-in
+// Load the shared climate tuning (axis weights, steep slope, and the climate
+// fields of world/climate.h). Missing or malformed files leave the built-in
 // defaults in place rather than failing.
 void LoadBiomeParams(const char *FilePath);
 
@@ -157,9 +156,18 @@ int GetMaxBiomeSubsurfaceDepth(void);
 // Centre coordinate of the biome cell containing Coord (any axis).
 int BiomeCellCenter(int Coord);
 
-// Climate of the column at (X, Z), whose preliminary surface is Surface; Depth
-// is left 0. Callers pass biome cell centre columns.
-BiomeClimate SampleColumnClimate(int X, int Z, int Surface, uint64_t Seed);
+// The axes of a column from its terrain class scalars: the climate at (X, Z)
+// for that elevation and coast distance, then the scalars themselves; Depth
+// is left 0. Dither adds the climate's per-column dither (biome cells do,
+// the landform modifiers' weight lattice does not).
+BiomeClimate BiomeClimateFromTerrain(int X, int Z, float Elevation, float Coast,
+                                     float Mountain, int Water, bool Dither,
+                                     uint64_t Seed);
+
+// The axes of the biome cell column centred at (X, Z), from the four lattice
+// columns around it (EvaluateColumnShape); Depth is left 0. Callers pass biome
+// cell centre columns.
+BiomeClimate SampleColumnClimate(int X, int Z, uint64_t Seed);
 
 int ResolveBiome(const BiomeClimate *Climate);
 

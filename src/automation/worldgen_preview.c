@@ -10,6 +10,7 @@
 #include "world/cave_fields.h"
 #include "world/block_system.h"
 #include "world/chunk.h"
+#include "world/climate.h"
 #include "world/feature.h"
 #include "world/prefab.h"
 #include "world/relief.h"
@@ -471,8 +472,7 @@ enum {
 static const float SHAPE_QUANTILES[SHAPE_QUANTILE_COUNT] = {0.05F, 0.25F, 0.5F,
                                                             0.75F, 0.95F};
 static const char *const SHAPE_COORD_KEYS[SHAPE_COORD_COUNT] = {
-    "continentalness", "erosion", "weirdness", "peaksValleys", "coast",
-    "relief",          "ruggedness", "mountain", "ridge"};
+    "weirdness", "coast", "relief", "ruggedness", "mountain", "ridge"};
 
 typedef struct {
   float Quantiles[SHAPE_COORD_COUNT][SHAPE_QUANTILE_COUNT];
@@ -501,8 +501,8 @@ static unsigned char UnitToByte(float Value) {
   return (unsigned char)(Unit * BYTE_MAX_F);
 }
 
-// Shape fields at lattice resolution: red continentalness, green erosion, blue
-// peaks-and-valleys, each mapped from [-1, 1]. Their quantiles go into the
+// Shape fields at lattice resolution: red the coast distance (+-4000 blocks),
+// green ruggedness, blue mountainness, each mapped to [-1, 1] first. Their quantiles go into the
 // statistics, which is what spline locations are tuned against.
 static bool WriteShapeMap(const char *OutDir, const char *Name, int OriginX,
                           int OriginZ, int Size, ShapeSummary *Summary) {
@@ -528,9 +528,13 @@ static bool WriteShapeMap(const char *OutDir, const char *Name, int OriginX,
       }
       Samples[((size_t)SHAPE_COORD_COUNT * Count) + Cell] =
           EvaluateColumnShape(X, Z, Seed).Base;
-      PreviewColor Color = {UnitToByte(Coords.Values[SHAPE_COORD_CONTINENTALNESS]),
-                            UnitToByte(Coords.Values[SHAPE_COORD_EROSION]),
-                            UnitToByte(Coords.Values[SHAPE_COORD_PEAKS_VALLEYS])};
+      // UnitToByte maps [-1, 1]; ruggedness and mountain are in [0, 1].
+      const float COAST_SCALE = 1.0F / 4000.0F;
+      const float UNIT_SPAN = 2.0F;
+      PreviewColor Color = {
+          UnitToByte(Coords.Values[SHAPE_COORD_COAST] * COAST_SCALE),
+          UnitToByte((UNIT_SPAN * Coords.Values[SHAPE_COORD_RUGGEDNESS]) - 1.0F),
+          UnitToByte((UNIT_SPAN * Coords.Values[SHAPE_COORD_MOUNTAIN]) - 1.0F)};
       PutPixel(Pixels, Side, Px, Pz, Color);
     }
   }
@@ -687,18 +691,21 @@ typedef struct {
   int OceanWet;
   int PeakCells;
   int PeakHigh;
-  // Per landform modifier: samples with positive and with full weight, and
-  // full-weight samples whose biome is the modifier's own.
+  // Per landform modifier: samples with positive and with full weight, the
+  // full-weight samples a river or lake biome covers, and the dry full-weight
+  // samples whose biome is the modifier's own.
   // Structures the pass would place at the sampled grid cells, per biome and
   // prefab index.
   int Trees[BIOME_REGISTRY_SIZE][TREE_TALLY_PREFABS];
   int ModifierPositive[SHAPE_MODIFIER_MAX];
   int ModifierFull[SHAPE_MODIFIER_MAX];
+  int ModifierWater[SHAPE_MODIFIER_MAX];
   int ModifierAgree[SHAPE_MODIFIER_MAX];
 } BiomeCoverage;
 
 // Weights at the lattice column under the sample, as EvaluateColumnShape
-// computes them.
+// computes them. A landform is keyed to the dry climate: a river or lake cell
+// over it takes the water biome on top, so it counts apart from the agreement.
 static void CountModifiers(BiomeCoverage *Coverage, int X, int Z, int BiomeId,
                            uint64_t Seed) {
   int Count = GetShapeModifierCount();
@@ -708,10 +715,13 @@ static void CountModifiers(BiomeCoverage *Coverage, int X, int Z, int BiomeId,
   int LatticeX = FloorDiv(X, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
   int LatticeZ = FloorDiv(Z, SHAPE_LATTICE_STEP) * SHAPE_LATTICE_STEP;
   const char *BiomeName = GetBiomeDef(BiomeId)->Name;
+  bool Water = strcmp(GetBiomeDef(BiomeId)->Family, "water") == 0;
   for (int Idx = 0; Idx < Count; Idx++) {
     float Weight = ShapeModifierWeightAt(Idx, LatticeX, LatticeZ, Seed);
     Coverage->ModifierPositive[Idx] += (Weight > 0.0F) ? 1 : 0;
-    if (Weight >= 1.0F) {
+    if (Weight >= 1.0F && Water) {
+      Coverage->ModifierWater[Idx]++;
+    } else if (Weight >= 1.0F) {
       Coverage->ModifierFull[Idx]++;
       Coverage->ModifierAgree[Idx] +=
           (strcmp(GetShapeModifier(Idx)->Biome, BiomeName) == 0) ? 1 : 0;
@@ -832,7 +842,12 @@ static bool WriteCoverage(const char *OutDir, const char *Name,
         Fraction(Coverage->ModifierPositive[Idx], Coverage->TotalCells));
     cJSON_AddNumberToObject(
         Entry, "fullFraction",
-        Fraction(Coverage->ModifierFull[Idx], Coverage->TotalCells));
+        Fraction(Coverage->ModifierFull[Idx] + Coverage->ModifierWater[Idx],
+                 Coverage->TotalCells));
+    cJSON_AddNumberToObject(
+        Entry, "fullWaterFraction",
+        Fraction(Coverage->ModifierWater[Idx],
+                 Coverage->ModifierFull[Idx] + Coverage->ModifierWater[Idx]));
     cJSON_AddNumberToObject(
         Entry, "biomeAgreement",
         Fraction(Coverage->ModifierAgree[Idx], Coverage->ModifierFull[Idx]));
@@ -1004,6 +1019,11 @@ typedef struct {
   float *Rugged;
   unsigned char *Land;
   unsigned char *Biome;
+  // Climate of each biome pixel's cell in bytes (0-255 for 0-1): temperature,
+  // humidity and the rain shadow factor (0 at sea and with the shadow off).
+  unsigned char *Temperature;
+  unsigned char *Humidity;
+  unsigned char *Shadow;
   // River layer (ATLAS_RIVER_*) and the level of each river pixel.
   unsigned char *River;
   int16_t *RiverWater;
@@ -1073,6 +1093,13 @@ static int AtlasSurfaceClamped(const AtlasGrid *Grid, int Px, int Pz) {
   return Grid->Surface[AtlasCell(Grid, X, Z)];
 }
 
+static unsigned char AtlasUnitByte(float Value) {
+  const float BYTE_MAX_F = 255.0F;
+  const float ROUND_HALF = 0.5F;
+  float Clamped = fminf(fmaxf(Value, 0.0F), 1.0F);
+  return (unsigned char)((Clamped * BYTE_MAX_F) + ROUND_HALF);
+}
+
 // Each pixel samples the biome-cell centre under the pixel centre, exactly the
 // column worldgen_biome_map and the generator's biome map evaluate.
 static void *AtlasSampleRows(void *Arg) {
@@ -1104,8 +1131,15 @@ static void *AtlasSampleRows(void *Arg) {
         }
       }
       if (Grid->Biomes) {
+        BiomeClimate Climate;
         Grid->Biome[Cell] =
-            (unsigned char)SampleBiomeAt(X, Surface, Z, Grid->Seed, NULL);
+            (unsigned char)SampleBiomeAt(X, Surface, Z, Grid->Seed, &Climate);
+        Grid->Temperature[Cell] =
+            AtlasUnitByte(Climate.Axes[CLIMATE_TEMPERATURE]);
+        Grid->Humidity[Cell] = AtlasUnitByte(Climate.Axes[CLIMATE_HUMIDITY]);
+        Grid->Shadow[Cell] =
+            Grid->Land[Cell] ? AtlasUnitByte(ClimateRainShadow(X, Z, Grid->Seed))
+                             : 0U;
       }
     }
   }
@@ -1586,11 +1620,40 @@ static PreviewColor AtlasRiverColor(const AtlasGrid *Grid, int Px, int Pz) {
   return ScaleColor(AtlasReliefColor(Grid, Px, Pz), DIM);
 }
 
+// Temperature from blue (cold) to red (hot) with humidity as green; the sea
+// dimmed so coasts read.
+static PreviewColor AtlasClimateColor(const AtlasGrid *Grid, int Px, int Pz) {
+  const float SEA_DIM = 0.45F;
+  size_t Cell = AtlasCell(Grid, Px, Pz);
+  unsigned char Temperature = Grid->Temperature[Cell];
+  PreviewColor Color = {Temperature, Grid->Humidity[Cell],
+                        (unsigned char)(UCHAR_MAX - Temperature)};
+  return Grid->Land[Cell] ? Color : ScaleColor(Color, SEA_DIM);
+}
+
+// The relief, browned and darkened by the share of humidity the rain shadow
+// takes away; the sea as in the mask.
+static PreviewColor AtlasShadowColor(const AtlasGrid *Grid, int Px, int Pz) {
+  const PreviewColor DRY = {150, 90, 30};
+  size_t Cell = AtlasCell(Grid, Px, Pz);
+  if (!Grid->Land[Cell]) {
+    return AtlasMaskColor(Grid, Px, Pz);
+  }
+  PreviewColor Relief = AtlasReliefColor(Grid, Px, Pz);
+  float T = (float)Grid->Shadow[Cell] / (float)UCHAR_MAX;
+  return (PreviewColor){
+      (unsigned char)((float)Relief.R + (T * (float)(DRY.R - Relief.R))),
+      (unsigned char)((float)Relief.G + (T * (float)(DRY.G - Relief.G))),
+      (unsigned char)((float)Relief.B + (T * (float)(DRY.B - Relief.B)))};
+}
+
 static const AtlasLayer ATLAS_LAYERS[] = {
     {"mask", false, AtlasMaskColor},
     {"relief", false, AtlasReliefColor},
     {"rugged", false, AtlasRuggedColor},
     {"biome", true, AtlasBiomeColor},
+    {"climate", true, AtlasClimateColor},
+    {"rainshadow", true, AtlasShadowColor},
     {"rivers", false, AtlasRiverColor},
 };
 
@@ -1606,7 +1669,8 @@ static bool AtlasWriteLayers(const char *OutDir, const char *Name,
        Ok && Layer < sizeof(ATLAS_LAYERS) / sizeof(ATLAS_LAYERS[0]); Layer++) {
     const AtlasLayer *Desc = &ATLAS_LAYERS[Layer];
     if ((Desc->NeedsBiomes && !Grid->Biomes) ||
-        (Desc->Color == AtlasRiverColor && !Grid->RiversRasterised)) {
+        (Desc->Color == AtlasRiverColor && !Grid->RiversRasterised) ||
+        (Desc->Color == AtlasShadowColor && !ClimateRainShadowOn())) {
       continue;
     }
     for (int Pz = 0; Pz < Grid->Side; Pz++) {
@@ -2061,6 +2125,186 @@ static bool AtlasAddLand(cJSON *Node, const AtlasGrid *Grid) {
 
 // ---- Biome patches -----------------------------------------------------------
 
+// Shore and water strips (rivers, lakes, beaches) between land biomes.
+static bool AtlasStripBiome(int BiomeId) {
+  const BiomeType *Biome = GetBiomeDef(BiomeId);
+  return strcmp(Biome->Family, "coast") == 0 ||
+         strcmp(Biome->Family, "water") == 0;
+}
+
+static bool AtlasOceanBiome(int BiomeId) {
+  return strcmp(GetBiomeDef(BiomeId)->Family, "ocean") == 0;
+}
+
+// Area-weighted patch quantiles of the land (non-ocean) components of Class
+// under Key, with their speckle share of the whole window. Class values at or
+// above BIOME_REGISTRY_SIZE are left out.
+static bool AddLandPatches(cJSON *Node, const char *Key, const AtlasGrid *Grid,
+                           const unsigned char *Class) {
+  size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
+  int *Labels = (int *)malloc(Count * sizeof(int));
+  int *Stack = (int *)malloc(Count * sizeof(int));
+  AtlasComponents Comps = {NULL, 0, 0};
+  bool Ok = Labels != NULL && Stack != NULL &&
+            LabelComponents(Grid->Side, Class, -1, ATLAS_EDGE_NEIGHBORS,
+                            Labels, Stack, &Comps);
+  free(Stack);
+  unsigned char *CompClass =
+      Ok ? (unsigned char *)malloc((size_t)Comps.Count + 1) : NULL;
+  AtlasPatch *Patches =
+      Ok ? (AtlasPatch *)malloc(((size_t)Comps.Count + 1) * sizeof(AtlasPatch))
+         : NULL;
+  cJSON *Out = Ok ? cJSON_AddObjectToObject(Node, Key) : NULL;
+  Ok = Ok && CompClass != NULL && Patches != NULL && Out != NULL;
+  if (Ok) {
+    for (size_t Cell = 0; Cell < Count; Cell++) {
+      CompClass[Labels[Cell]] = Class[Cell];
+    }
+    int Land = 0;
+    double Speckle = 0.0;
+    for (int Idx = 0; Idx < Comps.Count; Idx++) {
+      int Id = CompClass[Idx];
+      if (Id >= BIOME_REGISTRY_SIZE || AtlasOceanBiome(Id)) {
+        continue;
+      }
+      double Diameter = EquivalentDiameter(Comps.Items[Idx].Area, Grid->Step);
+      Patches[Land++] = (AtlasPatch){Diameter, (double)Comps.Items[Idx].Area};
+      Speckle += (Diameter < ATLAS_SPECKLE_DIAMETER)
+                     ? (double)Comps.Items[Idx].Area
+                     : 0.0;
+    }
+    qsort(Patches, (size_t)Land, sizeof(AtlasPatch), ComparePatches);
+    AddPatchQuantiles(Out, Patches, Land);
+    cJSON_AddNumberToObject(Out, "speckleAreaShare", Speckle / (double)Count);
+  }
+  free(Labels);
+  free(CompClass);
+  free(Patches);
+  free(Comps.Items);
+  return Ok;
+}
+
+// The biome classes with every shore and water strip pixel taken from its
+// nearest land (non-strip, non-ocean) neighbour, one 4-neighbour ring per
+// pass, so the patch sizes read as if rivers, lakes and beaches did not cut.
+// Pixels no land reaches in ATLAS_STRIP_FILL_PASSES become
+// BIOME_REGISTRY_SIZE.
+static unsigned char *FillStrips(const AtlasGrid *Grid) {
+  enum { ATLAS_STRIP_FILL_PASSES = 64 };
+  static const int DX[4] = {1, -1, 0, 0};
+  static const int DZ[4] = {0, 0, 1, -1};
+  int Side = Grid->Side;
+  size_t Count = (size_t)Side * (size_t)Side;
+  unsigned char *Class = (unsigned char *)malloc(Count);
+  unsigned char *Next = (unsigned char *)malloc(Count);
+  unsigned char *Open = (unsigned char *)malloc(Count);
+  bool Ok = Class != NULL && Next != NULL && Open != NULL;
+  if (Ok) {
+    for (size_t Cell = 0; Cell < Count; Cell++) {
+      Class[Cell] = Grid->Biome[Cell];
+      Open[Cell] = AtlasStripBiome(Grid->Biome[Cell]) ? 1U : 0U;
+    }
+    bool Changed = true;
+    for (int Pass = 0; Pass < ATLAS_STRIP_FILL_PASSES && Changed; Pass++) {
+      Changed = false;
+      memcpy(Next, Class, Count);
+      for (int Z = 0; Z < Side; Z++) {
+        for (int X = 0; X < Side; X++) {
+          size_t Cell = AtlasCell(Grid, X, Z);
+          for (int Dir = 0; Open[Cell] && Dir < 4; Dir++) {
+            int Nx = X + DX[Dir];
+            int Nz = Z + DZ[Dir];
+            if (Nx < 0 || Nz < 0 || Nx >= Side || Nz >= Side) {
+              continue;
+            }
+            size_t From = AtlasCell(Grid, Nx, Nz);
+            if (!Open[From] && !AtlasOceanBiome(Class[From])) {
+              Next[Cell] = Class[From];
+              Open[Cell] = 2U;
+            }
+          }
+        }
+      }
+      for (size_t Cell = 0; Cell < Count; Cell++) {
+        Changed = Changed || Open[Cell] == 2U;
+        Open[Cell] = (Open[Cell] == 2U) ? 0U : Open[Cell];
+      }
+      memcpy(Class, Next, Count);
+    }
+    for (size_t Cell = 0; Cell < Count; Cell++) {
+      Class[Cell] = Open[Cell] ? (unsigned char)BIOME_REGISTRY_SIZE : Class[Cell];
+    }
+  }
+  free(Next);
+  free(Open);
+  if (!Ok) {
+    free(Class);
+    return NULL;
+  }
+  return Class;
+}
+
+// Sea temperature band of an ocean biome: the rank of its temperature range's
+// minimum among the distinct minimums of every ocean biome, so a deep variant
+// shares its shallow sibling's band. -1 off the ocean.
+static void OceanBands(int Bands[BIOME_REGISTRY_SIZE], int *OutCount) {
+  float Mins[BIOME_REGISTRY_SIZE];
+  int Distinct = 0;
+  for (int Id = 0; Id < BIOME_REGISTRY_SIZE; Id++) {
+    Bands[Id] = -1;
+    if (GetBiomeDef(Id)->Id != Id || !AtlasOceanBiome(Id)) {
+      continue;
+    }
+    float Min = GetBiomeDef(Id)->Ranges[CLIMATE_TEMPERATURE].Min;
+    bool Seen = false;
+    for (int Idx = 0; Idx < Distinct; Idx++) {
+      Seen = Seen || Mins[Idx] == Min;
+    }
+    if (!Seen) {
+      Mins[Distinct++] = Min;
+    }
+  }
+  for (int Id = 0; Id < BIOME_REGISTRY_SIZE; Id++) {
+    if (GetBiomeDef(Id)->Id != Id || !AtlasOceanBiome(Id)) {
+      continue;
+    }
+    float Min = GetBiomeDef(Id)->Ranges[CLIMATE_TEMPERATURE].Min;
+    int Rank = 0;
+    for (int Idx = 0; Idx < Distinct; Idx++) {
+      Rank += (Mins[Idx] < Min) ? 1 : 0;
+    }
+    Bands[Id] = Rank;
+  }
+  *OutCount = Distinct;
+}
+
+static int PixelBand(const int Bands[BIOME_REGISTRY_SIZE],
+                     const AtlasGrid *Grid, int X, int Z) {
+  if (X >= Grid->Side || Z >= Grid->Side) {
+    return -1;
+  }
+  int Id = Grid->Biome[AtlasCell(Grid, X, Z)];
+  return (Id < BIOME_REGISTRY_SIZE) ? Bands[Id] : -1;
+}
+
+// Edge-adjacent ocean pixel pairs whose sea temperature bands differ by more
+// than one: an ice floe in temperate water, or a skipped band.
+static int CountOceanBandJumps(const AtlasGrid *Grid, int *OutBands) {
+  int Bands[BIOME_REGISTRY_SIZE];
+  OceanBands(Bands, OutBands);
+  int Jumps = 0;
+  for (int Z = 0; Z < Grid->Side; Z++) {
+    for (int X = 0; X < Grid->Side; X++) {
+      int Own = PixelBand(Bands, Grid, X, Z);
+      int Right = PixelBand(Bands, Grid, X + 1, Z);
+      int Down = PixelBand(Bands, Grid, X, Z + 1);
+      Jumps += (Own >= 0 && Right >= 0 && abs(Own - Right) > 1) ? 1 : 0;
+      Jumps += (Own >= 0 && Down >= 0 && abs(Own - Down) > 1) ? 1 : 0;
+    }
+  }
+  return Jumps;
+}
+
 static bool AtlasAddBiomes(cJSON *Node, const AtlasGrid *Grid) {
   size_t Count = (size_t)Grid->Side * (size_t)Grid->Side;
   int *Labels = (int *)malloc(Count * sizeof(int));
@@ -2098,9 +2342,17 @@ static bool AtlasAddBiomes(cJSON *Node, const AtlasGrid *Grid) {
     AddPatchQuantiles(Node, Patches, Comps.Count);
     cJSON_AddNumberToObject(Node, "speckleMaxEqDiameter", ATLAS_SPECKLE_DIAMETER);
     cJSON_AddNumberToObject(Node, "speckleAreaShare", Speckle / (double)Count);
+    int Bands = 0;
+    int Jumps = CountOceanBandJumps(Grid, &Bands);
+    cJSON_AddNumberToObject(Node, "oceanBands", Bands);
+    cJSON_AddNumberToObject(Node, "oceanBandJumps", Jumps);
   }
   free(Patches);
   free(Comps.Items);
+  Ok = Ok && AddLandPatches(Node, "land", Grid, Grid->Biome);
+  unsigned char *Core = Ok ? FillStrips(Grid) : NULL;
+  Ok = Ok && Core != NULL && AddLandPatches(Node, "landNoStrips", Grid, Core);
+  free(Core);
   return Ok;
 }
 
@@ -2913,6 +3165,9 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   Grid.Rugged = (float *)malloc(Count * sizeof(float));
   Grid.Land = (unsigned char *)malloc(Count);
   Grid.Biome = Biomes ? (unsigned char *)malloc(Count) : NULL;
+  Grid.Temperature = Biomes ? (unsigned char *)malloc(Count) : NULL;
+  Grid.Humidity = Biomes ? (unsigned char *)malloc(Count) : NULL;
+  Grid.Shadow = Biomes ? (unsigned char *)malloc(Count) : NULL;
   Grid.River = (unsigned char *)calloc(Count, 1);
   Grid.RiverWater = (int16_t *)calloc(Count, sizeof(int16_t));
   bool Lakes = RiversLoaded() && Grid.Step <= ATLAS_RIVER_MAX_STEP;
@@ -2925,7 +3180,9 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   bool Ok = Grid.Surface != NULL && Grid.Coast != NULL && Grid.Rugged != NULL &&
             Grid.Land != NULL && Grid.River != NULL && Grid.RiverWater != NULL &&
             (!Lakes || (Grid.LakeWater != NULL && Grid.LakeId != NULL)) &&
-            (!Biomes || Grid.Biome != NULL) && Root != NULL && Layers != NULL;
+            (!Biomes || (Grid.Biome != NULL && Grid.Temperature != NULL &&
+                         Grid.Humidity != NULL && Grid.Shadow != NULL)) &&
+            Root != NULL && Layers != NULL;
 
   if (Ok) {
     double Start = PlatformGetTime();
@@ -2978,6 +3235,9 @@ bool WorldgenAtlasWrite(const char *OutDir, const char *Name, int CenterX,
   free(Grid.Rugged);
   free(Grid.Land);
   free(Grid.Biome);
+  free(Grid.Temperature);
+  free(Grid.Humidity);
+  free(Grid.Shadow);
   free(Grid.River);
   free(Grid.RiverWater);
   free(Grid.LakeWater);

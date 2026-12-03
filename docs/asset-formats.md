@@ -12,13 +12,20 @@ A biome is a region of a **climate space**, not a region of the map. Generation 
 
 | Axis | Source | Range |
 |---|---|---|
-| `temperature` | 2D fBm noise over (X, Z) | `[0, 1]` |
-| `humidity` | 2D fBm noise over (X, Z), decorrelated from temperature | `[0, 1]` |
+| `temperature` | Climate v2 temperature field (below), minus the altitude lapse | `[0, 1]` |
+| `humidity` | Climate v2 humidity field, dried inland and in the rain shadow | `[0, 1]` |
+| `variant` | Slow sub-biome field that picks between siblings (forest or birch, desert or badlands) | `[0, 1]` |
+| `elevation` | Terrain height before landform modifiers and rivers, in blocks | blocks |
+| `coast` | Signed coast distance, positive inland | blocks |
+| `mountain` | The relief's ruggedness times mountainness | `[0, 1]` |
+| `water` | `0` dry, `1` river, `2` lake: the river network's water at the cell | class |
 | `depth` | **Derived**: `TerrainHeight - Y` | blocks |
 
-`depth` is what makes biomes three-dimensional. It costs no noise sample — it is simply how far below that column's surface a position sits. Negative above the terrain, `0` at the surface, positive below. Two positions sharing X and Z can therefore resolve to different biomes purely by height, which is how a cave biome coexists under a forest.
+The terrain axes (`elevation`, `coast`, `mountain`, `water`) come from the four 4-block lattice columns around the biome cell, blended bilinearly (`water` by majority of the corners), so a biome reads the same terrain the generator builds. Temperature, humidity and variant are CDF-mapped to uniform values, so a band covers the share of the world its width says (`[0.8, 1]` is a fifth of the climate before the lapse).
 
-Because the noise is fBm without normalization, climate values cluster toward the middle: in practice `temperature` and `humidity` land roughly in `[0.20, 0.84]`, with about 77% of samples between `0.4` and `0.6`. Ranges near the extremes will almost never match. Tune against `/biome`, not against intuition.
+`depth` is what makes biomes three-dimensional. It costs no noise sample � it is simply how far below that column's surface a position sits. Negative above the terrain, `0` at the surface, positive below. Two positions sharing X and Z can therefore resolve to different biomes purely by height, which is how a cave biome coexists under a forest.
+
+Tune against `/biome`, which prints every axis at the player, and the atlas's `climate` layer.
 
 ### `assets/biomes/*.json`
 
@@ -28,10 +35,13 @@ One file per biome. Unknown fields are ignored; a malformed file is reported and
 {
   "id": 1,
   "name": "Forest",
-  "temperature": [0.0, 1.0],
-  "humidity": [0.52, 1.0],
-  "depth": [-1000.0, 1000000.0],
-  "priority": 1,
+  "family": "lowland",
+  "depth": [-1000.0, 11.0],
+  "temperature": [0.4, 0.62],
+  "humidity": [0.4, 0.75],
+  "variant": [0, 0.6],
+  "elevation": [3, 160],
+  "water": [0, 0],
   "surfaceBlock": "Grass",
   "subsurfaceBlock": "Dirt",
   "underwaterBlock": "Sand",
@@ -54,10 +64,12 @@ One file per biome. Unknown fields are ignored; a malformed file is reported and
 |---|---|---|
 | `id` | yes | Registry slot, `0`–`63`. Must be unique. **Id `0` is the fallback** used when a climate point matches no biome, so it should have wide ranges. |
 | `name` | no | Shown by `/biome`. |
-| `temperature` | no | `[min, max]`, inclusive. Omitted means unconstrained. |
-| `humidity` | no | `[min, max]`, inclusive. Omitted means unconstrained. |
+| `family` | no | Grouping for tools and checks: `ocean`, `coast`, `lowland`, `highland`, `peak`, `water` (rivers and lakes) or `underground`. |
+| `temperature`, `humidity`, `variant`, `elevation`, `coast`, `mountain`, `water` | no | `[min, max]` on that climate axis, inclusive. Omitted means unconstrained. |
 | `depth` | no | `[min, max]` in blocks below the surface. Omitted means unconstrained. |
-| `priority` | no | Highest wins when a point falls inside several biomes. Default `0`. |
+| `frozenWater` | no | `true` freezes this biome's sea-level water and river and lake surfaces. |
+| `steepBlock` | no | Replaces the surface blocks where the terrain is steeper than `steepSlope`. |
+| `waterTint`, `previewColor` | no | `[R, G, B]` water colour, and the colour on preview and atlas biome maps. |
 | `surfaceBlock` | **yes** | Block **name**, resolved to an id at load. Placed at the terrain surface. |
 | `subsurfaceBlock` | **yes** | Placed for `subsurfaceDepth` blocks below the surface. |
 | `underwaterBlock` | **yes** | Replaces `surfaceBlock` where the surface is at or below sea level. |
@@ -98,38 +110,28 @@ Block fields take **names**, not numeric ids, and are resolved against the block
 
 Air, water, and stone are **not** part of any palette: they are the biome-independent base that generation places above the terrain, up to sea level, and below the subsurface layer.
 
-### Overlap and fallback
+### Selection
 
-Ranges may overlap freely; `priority` decides. This is how a broad default and a narrow special case coexist:
-
-```
-plains  temperature [0.00, 1.00]  humidity [0.00, 0.52]  priority 0
-forest  temperature [0.00, 1.00]  humidity [0.52, 1.00]  priority 1
-desert  temperature [0.56, 1.00]  humidity [0.00, 0.44]  priority 2   <- wins inside plains
-cave    depth       [8, 1000000]                          priority 10  <- wins below any surface
-```
-
-A point matching nothing falls back to biome `0`.
+Every depth-eligible biome scores the weighted sum of squared gaps between the cell's climate and its ranges (`0` inside every range); the nearest biome wins, and a tie keeps the lower id. A point inside no range therefore still gets its closest biome instead of a fallback, and overlapping ranges resolve by the next axis that separates them. `axisWeights` in `biome_params.json` sets each axis's weight: the block axes (`elevation`, `coast`) weigh `1e-4` per block squared, so a 100-block gap weighs like a whole unit of temperature, and `water` weighs `100`, so a river cell never trades its class for climate.
 
 ### `assets/biome_params.json`
 
-Shared climate-noise tuning. A missing or malformed file leaves the built-in defaults in place.
+The climate fields and selection weights. A missing or malformed file leaves the built-in defaults in place.
 
-```json
-{
-  "scale": 0.008,
-  "octaves": 3,
-  "lacunarity": 2.0,
-  "gain": 0.5
-}
-```
-
-| Field | Meaning |
+| Key | Meaning |
 |---|---|
-| `scale` | Noise frequency. Lower means larger biomes. `0.008` gives features roughly 125 blocks across. |
-| `octaves` | fBm octave count. More means noisier borders. |
-| `lacunarity` | Frequency multiplier per octave. |
-| `gain` | Amplitude multiplier per octave. |
+| `temperatureNoise`, `humidityNoise`, `variantNoise` | `gradient` noise fields (format below) for the three climate axes; about 10k, 9k and 4k block wavelengths. |
+| `seaTemperatureNoise` | Slow `gradient` field (about 40k) for the sea surface temperature. |
+| `edgeNoise` | `gradient` field whose two decorrelated samples warp where the three climate fields are read, so biome borders wander instead of tracing the smooth contours. |
+| `climate.temperatureCdf`, `humidityCdf`, `variantCdf`, `seaTemperatureCdf` | CDF tables mapping each field to a uniform `[0, 1]`. Rebuild with `MineGameServer --noise-cdf "assets/biome_params.json#temperatureNoise" ...` after changing a field; a missing or stale table falls back to a linear map. |
+| `climate.edgeAmplitude` | Edge warp displacement in blocks. |
+| `climate.dither` | Amplitude of a per-column hash dither added to the three axes, which breaks the last smooth contour at block scale. |
+| `climate.lapse`, `lapseStart` | Temperature drops by `lapse` per block of elevation above `lapseStart`. Sea cells sit below it, so the ocean bands follow the sea surface temperature alone. |
+| `climate.sea` | Offshore, temperature blends from the land field to the sea surface field by `smoothstep(near, far, d)`, where `d` is the distance from the continent's own coast (coast features left out, so island shores do not pull land climate into the open sea). The ocean's temperature bands are then broad and ordered. |
+| `climate.continentality` | Humidity is multiplied by `1 - dry * smoothstep(near, far, coast)`: inland is drier. |
+| `climate.rainShadow` | `enabled`, `wind` `[x, z]` (the direction the wind blows towards), up to 8 upwind `distances`, `low`, `high`, `strength`, `gridStep`. On land, humidity is multiplied by `1 - strength * smoothstep(low, high, rise)`, where `rise` is the highest pre-river terrain upwind above the column's own; evaluated on a `gridStep` grid and blended bilinearly. |
+| `axisWeights` | Weight per climate axis in the selection distance. |
+| `steepSlope` | Slope above which a biome's `steepBlock` replaces its surface. |
 
 ### Resolution
 
@@ -235,7 +237,7 @@ Land and sea come from two `gradient` fields in `noise.json` and the `continent`
 - The continent's signed coast distance in blocks is `(v - t) / clamp(|grad v|, minGradient, maxGradient)`, clamped to `±coastClamp`, positive on land. The ceiling keeps the estimate from collapsing where the warp folds the field (false shallow bands far offshore). It is evaluated exactly on a 32-block grid and blended bilinearly between grid nodes.
 - The coast features of `coast.json` (below) then shape S per column. Every caller (shape, biomes, spawn, LOD, atlas) reads the result through `SampleCoastDistance`.
 
-The spline coordinates are `coast` (S), the relief scalars `relief` (relief height in blocks, gullies included), `ruggedness` and `mountain` (both in `[0, 1]`), `ridge` (the eroder's ridge/gully sign in `[-1, 1]`, see `relief.json` below), `weirdness`, and the biome compatibility axes `continentalness`, `erosion` and `peaks_valleys`. The `continentalness` root spline maps `coast` to the continentalness axis that biome selection and the landform modifiers read; it may not read `continentalness` itself. `baseHeight` is the coast profile on `coast` (abyss, continental slope, shelf, shoreface, inland plains); the relief height is added to it, and the sum passes the relief's soft cap. `variation` (how far 3D noise moves the surface) stays at 2-6 blocks.
+The spline coordinates are `coast` (S), the relief scalars `relief` (relief height in blocks, gullies included), `ruggedness` and `mountain` (both in `[0, 1]`), `ridge` (the eroder's ridge/gully sign in `[-1, 1]`, see `relief.json` below) and `weirdness`. `baseHeight` is the coast profile on `coast` (abyss, continental slope, shelf, shoreface, inland plains); the relief height is added to it, and the sum passes the relief's soft cap. `variation` (how far 3D noise moves the surface) stays at 2-6 blocks.
 
 ### `assets/worldgen/relief.json`
 
@@ -252,9 +254,8 @@ Land relief on top of the coast profile, with its noise fields (`reliefMacro`, `
 | `heights` | Relief height = `G * (uplift + mountain * mountainness) + hills * (1 - mountainness)`, with the `reliefHills` amplitude running from `hillsLow` (G = 0) to `hillsHigh` (G = 1). Final land heights above `capStart` are compressed towards `capStart + capRange`. |
 | `islands` | Hotspot-chain islands get a cone of `lift` times their own S, at most `maxLift` blocks. |
 | `eroder` | Optional gully erosion with the slope-aligned eroder (`src/core/noise_eroder.h`): `maxPeriod` down to `minPeriod` (at least 16, the shape lattice limit), `amplitude` of the coarsest octave, `gain`, `flatK`, `cosDamping`, `feedback`, `jitter`. Its delta is multiplied by G * mountainness and skipped where that is at or below `minMask`; its host slope is the relief's analytic gradient. Biome axes use the relief before erosion. |
-| `biomeShim` | Until climate v2: erosion runs from `flatErosion` (G = 0) to `ruggedErosion` (G = 1); peaks-and-valleys reaches 0.7 at a relief height of `peakHeight`. |
 
-Landform modifiers in `assets/worldgen/shape_modifiers.json` may declare `ruggedness` and `ridge` ranges (`[min, max]` or `[min, max, fade]`) next to the climate axes, read from the same coordinates as the splines: spires stand only on eroder ridges (`ridge`), dunes only on plains (`ruggedness`).
+Landform modifiers in `assets/worldgen/shape_modifiers.json` may declare `ruggedness` and `ridge` ranges (`[min, max]` or `[min, max, fade]`) next to the biome climate axes (`temperature`, `humidity`, `variant`, `elevation`, `coast`, `mountain`, `water`), read from the same coordinates as the splines: spires stand only on eroder ridges (`ridge`), dunes only on plains (`ruggedness`).
 
 ### `assets/worldgen/rivers.json`
 
@@ -415,4 +416,4 @@ A `render: "cross"` block is forced **non-solid** and **non-occluding**: it neve
 
 ## Debugging
 
-`/biome` reports the resolved biome at the player's position along with the raw `temperature`, `humidity`, and `depth` that produced it, plus the surface height of that column. It is the intended way to tune ranges: read the real values at a spot, then set ranges that actually contain them.
+`/biome` reports the resolved biome at the player's position along with every climate axis that produced it (`T H V Elev Coast M Water D`). It is the intended way to tune ranges: read the real values at a spot, then set ranges that actually contain them.

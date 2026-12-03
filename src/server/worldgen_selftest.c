@@ -723,17 +723,21 @@ static bool CheckShapeModifiers(uint64_t Seed) {
   const float T_MIN = 0.4F;
   const float T_MAX = 0.6F;
   const float T_FADE = 0.1F;
-  const float PV_MIN = 0.2F;
-  const float PV_MAX = 0.7F;
-  const float PV_FADE = 0.2F;
+  const float ELEVATION_MIN = 80.0F;
+  const float ELEVATION_MAX = 240.0F;
+  const float ELEVATION_FADE = 40.0F;
   ShapeModifier Test = {.Type = SHAPE_MODIFIER_SHATTERED};
   Test.Axes[MODIFIER_AXIS_TEMPERATURE] =
       (ModifierAxis){.Declared = true, .Min = T_MIN, .Max = T_MAX, .Fade = T_FADE};
-  Test.Axes[MODIFIER_AXIS_PEAKS_VALLEYS] = (ModifierAxis){
-      .Declared = true, .Min = PV_MIN, .Max = PV_MAX, .Fade = PV_FADE};
-  // Temperature inside, halfway into its fade, and past it; PV always inside.
+  Test.Axes[MODIFIER_AXIS_ELEVATION] = (ModifierAxis){
+      .Declared = true,
+      .Min = ELEVATION_MIN,
+      .Max = ELEVATION_MAX,
+      .Fade = ELEVATION_FADE};
+  // Temperature inside, halfway into its fade, and past it; elevation always
+  // inside.
   float Climate[SHAPE_MODIFIER_AXES] = {0};
-  Climate[MODIFIER_AXIS_PEAKS_VALLEYS] = (PV_MIN + PV_MAX) * HALF;
+  Climate[MODIFIER_AXIS_ELEVATION] = (ELEVATION_MIN + ELEVATION_MAX) * HALF;
   Climate[MODIFIER_AXIS_TEMPERATURE] = (T_MIN + T_MAX) * HALF;
   float WInside = ShapeModifierWeightOf(&Test, Climate);
   Climate[MODIFIER_AXIS_TEMPERATURE] = T_MAX + (T_FADE * HALF);

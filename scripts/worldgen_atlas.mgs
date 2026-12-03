@@ -8,7 +8,9 @@
 #
 # Each pass writes <name>_mask.png, <name>_relief.png, <name>_rugged.png
 # (ruggedness over land, mountain belts outlined at 0.5), <name>_biome.png
-# (unless "terrain") and <name>_atlas.json, whose "relief" object holds the
+# (unless "terrain"; with it <name>_climate.png, temperature blue to red and
+# humidity as green, and <name>_rainshadow.png when the rain shadow is on) and
+# <name>_atlas.json, whose "relief" object holds the
 # share of land above +200, the plains and belt shares and the belt length,
 # width and elongation quantiles. Passes of 256 blocks per pixel or finer also
 # write <name>_rivers.png (the river network over the relief, blue where it
@@ -30,6 +32,10 @@
 #          Append "terrain" to a line to skip its biome layer.
 #   spawn: 16k at 16 blocks per pixel (1024 px): biome patch sizes and the
 #          reference slope histogram.
+# Biome passes report, under "biomes", the patch sizes of every biome, of the
+# land ("land") and of the land with river, lake and shore strips filled from
+# the nearest land biome ("landNoStrips"), and the edges between ocean pixels
+# whose sea temperature bands differ by more than one ("oceanBandJumps").
 # The atlas never touches chunks, so it runs before the world loads.
 
 worldgen_atlas world2m spawn spawn 2097152 2048 terrain

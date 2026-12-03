@@ -1,0 +1,18 @@
+{
+  "id": 34,
+  "name": "Deep Lukewarm Ocean",
+  "family": "ocean",
+  "depth": [-1000.0, 11.0],
+  "temperature": [0.6, 0.8],
+  "elevation": [-1000, -110],
+  "coast": [-100000, 100],
+  "water": [0, 0],
+  "surfaceBlock": "Sand",
+  "subsurfaceBlock": "gravel",
+  "underwaterBlock": "gravel",
+  "subsurfaceDepth": 3,
+  "grassTint": [141, 179, 96],
+  "foliageTint": [119, 171, 47],
+  "waterTint": [69, 173, 242],
+  "previewColor": [15, 55, 130]
+}

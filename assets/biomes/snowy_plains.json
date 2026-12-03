@@ -3,9 +3,9 @@
   "name": "Snowy Plains",
   "family": "lowland",
   "depth": [-1000.0, 11.0],
-  "temperature": [0.0, 0.2],
-  "continentalness": [-0.06, 1.0],
-  "peaksValleys": [-1.0, 0.2],
+  "temperature": [0, 0.2],
+  "elevation": [3, 160],
+  "water": [0, 0],
   "surfaceBlock": "snow_block",
   "subsurfaceBlock": "Dirt",
   "underwaterBlock": "gravel",
@@ -14,6 +14,17 @@
   "grassTint": [128, 180, 151],
   "foliageTint": [96, 161, 123],
   "previewColor": [235, 240, 245],
+  "floraDensity": 0.04,
+  "flora": [
+    {
+      "block": "fern",
+      "weight": 2
+    },
+    {
+      "block": "dead_bush",
+      "weight": 1
+    }
+  ],
   "structureDensity": 0.08,
   "structures": [
     {

@@ -1,0 +1,16 @@
+{
+  "id": 29,
+  "name": "Lake",
+  "family": "water",
+  "depth": [-1000.0, 11.0],
+  "temperature": [0.2, 1],
+  "water": [2, 2],
+  "surfaceBlock": "Grass",
+  "subsurfaceBlock": "Dirt",
+  "underwaterBlock": "Sand",
+  "subsurfaceDepth": 3,
+  "grassTint": [141, 179, 96],
+  "foliageTint": [119, 171, 47],
+  "waterTint": [63, 118, 228],
+  "previewColor": [40, 90, 200]
+}

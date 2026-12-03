@@ -27,16 +27,12 @@ enum {
 // bound safe, and the worldgen self-test checks it on its samples.
 #define TERRAIN_NOISE_BOUND 1.1F
 
-// The first four are the axes biome selection and the landform modifiers read.
-// Since worldgen v2 they are compatibility values until climate v2 replaces
-// them: the "continentalness" spline derives continentalness from the coast
-// distance, and erosion and peaks-and-valleys come from the relief
-// (relief.h), so those readers keep working on the new terrain.
+// The coordinates the splines read, and that biome selection and the landform
+// modifiers take from a column. Weirdness is a plain noise the abyss floor
+// spline reads; the rest come from the coast distance and the relief
+// (relief.h).
 typedef enum {
-  SHAPE_COORD_CONTINENTALNESS = 0,
-  SHAPE_COORD_EROSION,
-  SHAPE_COORD_WEIRDNESS,
-  SHAPE_COORD_PEAKS_VALLEYS,
+  SHAPE_COORD_WEIRDNESS = 0,
   // Signed distance to the nearest continent coast in blocks, positive inland.
   SHAPE_COORD_COAST,
   // Relief height added to the coast profile, in blocks.
@@ -49,6 +45,14 @@ typedef enum {
   SHAPE_COORD_RIDGE,
   SHAPE_COORD_COUNT
 } ShapeCoordinate;
+
+// What water a lattice column holds besides the sea: none, a river channel or
+// a lake (world/rivers.h).
+typedef enum {
+  COLUMN_WATER_NONE = 0,
+  COLUMN_WATER_RIVER,
+  COLUMN_WATER_LAKE
+} ColumnWaterKind;
 
 typedef struct {
   float Values[SHAPE_COORD_COUNT];
@@ -70,6 +74,13 @@ typedef struct {
   // How far the river's bank and sill rule raised Base to hold a higher water
   // level nearby, in blocks (0 when it did not).
   float Levee;
+  // The terrain biome selection and the climate lapse read: Base before the
+  // landform modifiers and rivers (the height the modifiers' own weights see),
+  // with the column's coast distance, mountainness and water kind.
+  float ClimateBase;
+  float Coast;
+  float Mountain;
+  int WaterKind;
 } ColumnShape;
 
 // Installs the built-in fields and shape. Must run before the loaders.
@@ -84,8 +95,8 @@ void LoadTerrainNoise(const char *FilePath);
 void LoadTerrainShape(const char *FilePath);
 
 // The shape coordinates of a column without the relief's gully erosion
-// (relief is the height before erosion, ridge is 0): what biome selection
-// needs, at a fraction of the cost. The column shape uses the eroded ones.
+// (relief is the height before erosion, ridge is 0), for tools; the column
+// shape uses the eroded ones.
 ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed);
 
 // Signed coast distance at a block column, in blocks, positive on land: the
@@ -95,6 +106,11 @@ ShapeCoords SampleShapeCoords(int GlobalX, int GlobalZ, uint64_t Seed);
 // islands), clamped to the configured range. Reads no shape spline, so spawn
 // search can scan wide areas cheaply.
 float SampleCoastDistance(int GlobalX, int GlobalZ, uint64_t Seed);
+
+// The continent field's own signed coast distance at the column, before the
+// coast features (no fjords, archipelagos or hotspot islands): smooth over
+// kilometres, for fields that must not follow every island shore.
+float SampleContinentCoast(int GlobalX, int GlobalZ, uint64_t Seed);
 
 // Deepest point the base height spline can reach (its lowest numeric value),
 // for consumers that must bound the ocean floor, such as the LOD hand-off.
