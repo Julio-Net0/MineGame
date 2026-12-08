@@ -46,6 +46,8 @@ enum {
   MAX_BIOME_STRUCTURES = 8,
   // Upper bound on the parents a sub-biome can be carved out of.
   MAX_BIOME_PARENTS = 4,
+  // Upper bound on the surface patch kinds of a biome (world/surface_rules.h).
+  MAX_BIOME_SURFACE_PATCHES = 3,
   // Biome resolution: one biome id per BIOME_CELL_SIZE^3 block cell. Climate is
   // a low-frequency field, so storing one biome per block would cost 64x the
   // memory to record a value that barely changes across a cell.
@@ -84,6 +86,13 @@ typedef struct {
   int BlockId;
   int Weight;
 } BiomeFloraEntry;
+
+// One surface patch kind: a block replacing the dry surface block on an area
+// share Coverage of the biome, in patches drawn by world/surface_rules.h.
+typedef struct {
+  int BlockId;
+  float Coverage;
+} BiomeSurfacePatch;
 
 // One prefab structure a biome can place, with its relative selection weight.
 // Prefab names are resolved to registry indices at load time so placement never
@@ -129,6 +138,13 @@ typedef struct {
   int StructureCount;
   int StructureTotalWeight;
   float StructureDensity;
+  // Floor of the snow rule's mountain context on this biome's ground, in
+  // [0, 1]: 1 gives the biome the mountain snow line off the mountains too
+  // (world/surface_rules.h).
+  float SnowMountain;
+  // Optional surface patches (world/surface_rules.h), in declaration order.
+  BiomeSurfacePatch Patches[MAX_BIOME_SURFACE_PATCHES];
+  int PatchCount;
   // Registry ids of the biomes this sub-biome is carved out of; ParentCount 0
   // for a biome that competes in the nearest-range selection itself.
   int ParentIds[MAX_BIOME_PARENTS];

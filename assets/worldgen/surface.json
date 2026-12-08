@@ -1,0 +1,50 @@
+{
+  "snowBlock": "snow_block",
+  "shoreSlopeBlock": "gravel",
+  "bankBlock": "Sand",
+  "soil": {
+    "jitter": 1.0,
+    "mountain": 1.0,
+    "slope": 3.5,
+    "ridge": 0.8,
+    "floorSlope": 0.6,
+    "floorLowland": 1.4
+  },
+  "mountain": {
+    "start": 0.1,
+    "full": 0.2
+  },
+  "snow": {
+    "line": 0.08,
+    "mountainLine": 0.13,
+    "core": 0.06,
+    "coreKeep": 0.4,
+    "gully": 0.14,
+    "ridge": 0.14,
+    "hollow": 0.04,
+    "hollowMax": 2.5,
+    "steepHollow": 1.0,
+    "couloirSlope": 2.0,
+    "slopeStart": 0.7,
+    "slope": 0.06,
+    "maxSlope": 1.3,
+    "dither": 0.02
+  },
+  "shore": {
+    "coast": 64,
+    "low": 3,
+    "high": 6,
+    "slope": 1.0,
+    "bankLow": 2,
+    "bankHigh": 3
+  },
+  "patchNoise": {
+    "kind": "opensimplex2",
+    "fractal": "fbm",
+    "octaves": 2,
+    "wavelength": 32,
+    "lacunarity": 2.0,
+    "gain": 0.5
+  },
+  "patchDither": 0.03
+}

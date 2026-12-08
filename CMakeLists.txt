@@ -92,6 +92,7 @@ set(MINEGAME_SIM_SOURCES
   src/world/prefab_capture.c
   src/world/feature.c
   src/world/surface.c
+  src/world/surface_rules.c
   src/world/terrain_shape.c
   src/world/coast_features.c
   src/world/relief.c
@@ -132,6 +133,7 @@ add_executable(${PROJECT_NAME}
   src/main.c
   src/automation/script.c
   src/automation/worldgen_preview.c
+  src/automation/worldgen_surface.c
   src/automation/skylight_map.c
   ${MINEGAME_SIM_SOURCES}
   src/input/input.c

@@ -187,6 +187,17 @@ static const AgreementMinimums AGREEMENT_MINIMUMS[] = {
      .Surface = {0.0, 88.0, 86.0, 78.0},
      .TreeOccupancy = {0.0, 97.0, 95.5, 94.0},
      .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
+    // The surface rules (B5a) put soil depth, rock, snow, shores and patches
+    // on the palette; the LOD reads the same rules on one block column per
+    // voxel column, so the per-block dithers and slope cost some surface
+    // agreement (measured 98.3 / 96.9 / 95.2%, version 16 99.5 / 99.3 / 98.7%).
+    {.Version = 17,
+     .Occupancy = {0.0, 95.0, 95.0, 95.0},
+     .TopExact = {0.0, 95.0, 95.0, 90.0},
+     .TopNear = {0.0, 98.0, 98.0, 98.0},
+     .Surface = {0.0, 94.0, 92.0, 88.0},
+     .TreeOccupancy = {0.0, 97.0, 95.5, 94.0},
+     .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
 };
 
 static const AgreementMinimums *FindAgreementMinimums(void) {

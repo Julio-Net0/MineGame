@@ -11,9 +11,11 @@
 #include "world/rivers.h"
 #include "world/worldgen_column_cache.h"
 #include "world/stone_filler.h"
+#include "world/surface_rules.h"
 #include "world/worldgen_strata.h"
 #include "world/dense_pool.h"
 #include <emmintrin.h>
+#include <float.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -133,11 +135,15 @@ static BlockID DeterminePaletteBlock(const BiomeType *Biome, int Depth,
 
 BlockID TerrainIceBlockId(void) { return GetTerrainBaseBlocks()->IceId; }
 
+BlockID TerrainRiverBedBlock(int Bed) {
+  return GetTerrainBaseBlocks()->BedIds[Bed];
+}
+
 BlockID TerrainPaletteBlock(const BiomeType *Biome, int Depth, int GlobalY,
-                            int WaterLevel, bool Steep) {
+                            int WaterLevel, bool Steep, int Bed) {
   bool SteepLayer = Steep && Biome->SteepBlockId >= 0;
   return DeterminePaletteBlock(Biome, Depth, GlobalY, 0, WaterLevel, false,
-                               SteepLayer, RIVER_BED_NONE);
+                               SteepLayer, Bed);
 }
 
 unsigned char GetChunkBiomeAtLocal(const Chunk *ChunkVal, int LocalX, int LocalY,
@@ -341,12 +347,13 @@ static CubeClass ClassifyByCorners(int BaseY, const ColumnEntry *Column,
   return CUBE_CLASS_MIXED;
 }
 
-// Whether the terrain at a block is steeper than the biome steep threshold:
+// The terrain slope at a block, compared against the biome steep threshold:
 // the analytic gradient of its cell's trilinear blend, horizontal over
-// vertical. Reads only the cube's shared corners, so the decision is the same
-// on both sides of a cube boundary.
-static bool IsSteepAt(const CubeCorners *Corners, int LocalX, int LocalY,
-                      int LocalZ) {
+// vertical (FLT_MAX where the blend is level vertically). Reads only the
+// cube's shared corners, so the value is the same on both sides of a cube
+// boundary.
+static float SlopeAt(const CubeCorners *Corners, int LocalX, int LocalY,
+                     int LocalZ) {
   int Cx = LocalX / DENSITY_CELL_XZ;
   int Cy = LocalY / DENSITY_CELL_Y;
   int Cz = LocalZ / DENSITY_CELL_XZ;
@@ -374,7 +381,8 @@ static bool IsSteepAt(const CubeCorners *Corners, int LocalX, int LocalY,
               (Fx * (1.0F - Fy) * (C5 - C1)) + ((1.0F - Fx) * Fy * (C6 - C2)) +
               (Fx * Fy * (C7 - C3))) /
              (float)DENSITY_CELL_XZ;
-  return hypotf(Gx, Gz) > GetBiomeParams()->SteepSlope * fabsf(Gy);
+  float Vertical = fabsf(Gy);
+  return (Vertical > 0.0F) ? sqrtf((Gx * Gx) + (Gz * Gz)) / Vertical : FLT_MAX;
 }
 
 // Flood field at the 2 x 3 x 2 lattice points around a cube (its bottom, top,
@@ -405,6 +413,17 @@ static void LoadCubeFlood(const Chunk *ChunkVal, uint64_t SeedVal,
 
 static int FillCubeSolid(Chunk *ChunkVal, BlockID BlockId);
 static int FillCubeUniform(Chunk *ChunkVal, BlockID BlockId);
+
+// Bare rock where the surface rules strip the soil: the stone filler there,
+// pockets included, but never an ore, which stays under a full palette.
+static BlockID ExposedRockBlock(const FillerCube *Filler, int X, int Y, int Z) {
+  BlockID Rock = FillerBlockAt(Filler, X, Y, Z);
+  if (FillerOreKindOf(Rock) < 0) {
+    return Rock;
+  }
+  BlockID Row = Filler->RowBlock[Y - Filler->BaseY];
+  return (Row != 0) ? Row : GetTerrainBaseBlocks()->StoneId;
+}
 
 // A SOLID cube is filler throughout: every block has at least 8 solid blocks
 // above it, deeper than any palette layer. One fill when the filler is uniform
@@ -746,6 +765,13 @@ static int FillCubePerBlock(Chunk *ChunkVal, const ColumnEntry *Column,
       // row's layer block directly.
       uint32_t SlowRows = 0;
       bool HaveSlowRows = false;
+      // The column's surface rule inputs, on its first palette block.
+      SurfaceColumn Surface;
+      bool HaveSurface = false;
+      // The slope of a palette run is its surface block's (the top row of the
+      // cube when the surface lies above it), evaluated once per run.
+      int SlopeRow = -1;
+      float RunSlope = 0.0F;
 
       for (int IdxY = 0; IdxY < CHUNK_SIZE; IdxY++) {
         int GlobalY = BaseY + IdxY;
@@ -772,12 +798,55 @@ static int FillCubePerBlock(Chunk *ChunkVal, const ColumnEntry *Column,
                           : Filler.RowBlock[IdxY];
             break;
           }
-          bool Steep = Corners != NULL && Biome->SteepBlockId >= 0 &&
-                       Depth >= 0 && Depth < Biome->SubsurfaceDepth &&
-                       IsSteepAt(Corners, IdxX, IdxY, IdxZ);
+          float Slope = 0.0F;
+          if (Corners != NULL && Depth >= 0) {
+            int Row = IdxY + Depth;
+            Row = (Row < CHUNK_SIZE) ? Row : CHUNK_SIZE - 1;
+            if (Row != SlopeRow) {
+              RunSlope = SlopeAt(Corners, IdxX, Row, IdxZ);
+              SlopeRow = Row;
+            }
+            Slope = RunSlope;
+          }
+          bool Steep = Slope > GetBiomeParams()->SteepSlope;
+          int Rule = SURFACE_RULE_DEFAULT;
+          if (Depth >= 0 && GlobalY + Depth <= WaterLevel + 1) {
+            Rule = SurfaceRuleWetBlock(Biome, Slope);
+          } else if (Depth >= 0) {
+            if (!HaveSurface) {
+              Surface = ColumnEntrySurface(Column, IdxX, IdxZ);
+              HaveSurface = true;
+            }
+            Rule = SurfaceRuleBlock(Biome, &Surface, Depth, GlobalY, WaterLevel,
+                                    Slope);
+          }
+          if (Rule == SURFACE_RULE_ROCK) {
+            if (Biome->SteepBlockId >= 0) {
+              BlockId = (BlockID)Biome->SteepBlockId;
+            } else {
+              if (!HaveFiller) {
+                FillerCubeInit(&Filler, ChunkVal->ChunkX, ChunkVal->ChunkY,
+                               ChunkVal->ChunkZ, SeedVal);
+                HaveFiller = true;
+              }
+              if (!HaveSlowRows) {
+                SlowRows = FillerColumnSlowRows(&Filler, GlobalX, GlobalZ);
+                HaveSlowRows = true;
+              }
+              BlockId =
+                  (((SlowRows >> (unsigned)IdxY) & 1U) != 0U)
+                      ? ExposedRockBlock(&Filler, GlobalX, GlobalY, GlobalZ)
+                      : Filler.RowBlock[IdxY];
+            }
+            break;
+          }
+          if (Rule != SURFACE_RULE_DEFAULT) {
+            BlockId = (BlockID)Rule;
+            break;
+          }
           BlockId = DeterminePaletteBlock(
               Biome, Depth, GlobalY, Column->Surface[IdxX][IdxZ], WaterLevel,
-              Slice.Flooded[IdxY][IdxZ], Steep,
+              Slice.Flooded[IdxY][IdxZ], Steep && Biome->SteepBlockId >= 0,
               Column->CellBed[IdxX / SHAPE_LATTICE_STEP]
                              [IdxZ / SHAPE_LATTICE_STEP]);
           break;

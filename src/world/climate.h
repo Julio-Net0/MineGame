@@ -50,6 +50,10 @@ ClimateSample ClimateAtUnshadowed(int X, int Z, float Height, float Coast,
 // share of humidity the high ground upwind takes away.
 float ClimateRainShadow(int X, int Z, uint64_t Seed);
 
+// How much the lapse rate lowers temperature at Height (blocks) relative to
+// the lowland: Lapse * max(0, Height - LapseStart).
+float ClimateLapseDrop(float Height);
+
 // Whether the rain shadow is enabled (biome_params.json climate.rainShadow).
 bool ClimateRainShadowOn(void);
 

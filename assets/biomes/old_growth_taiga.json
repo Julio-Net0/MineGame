@@ -10,6 +10,10 @@
   "subsurfaceBlock": "coarse_dirt",
   "underwaterBlock": "gravel",
   "subsurfaceDepth": 3,
+  "surfacePatches": [
+    {"block": "coarse_dirt", "coverage": 0.08},
+    {"block": "moss_block", "coverage": 0.08}
+  ],
   "steepBlock": "Stone",
   "grassTint": [104, 156, 98],
   "foliageTint": [74, 118, 80],

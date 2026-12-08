@@ -1,6 +1,7 @@
 #include "automation/script.h"
 #include "automation/skylight_map.h"
 #include "automation/worldgen_preview.h"
+#include "automation/worldgen_surface.h"
 
 #include "core/fileio.h"
 #include "core/image.h"
@@ -124,6 +125,7 @@ typedef enum {
   SCRIPT_OP_WORLDGEN_PREVIEW,
   SCRIPT_OP_WORLDGEN_BIOME_MAP,
   SCRIPT_OP_WORLDGEN_ATLAS,
+  SCRIPT_OP_WORLDGEN_SURFACE,
   SCRIPT_OP_SKYLIGHT_MAP,
   SCRIPT_OP_QUIT
 } ScriptOpKind;
@@ -585,6 +587,44 @@ static bool ParseWorldgenAtlas(char **Tokens, int TokenCount, int LineNumber,
                          Tokens[1], LineText);
 }
 
+// "worldgen_surface <name> <centerX|spawn> <centerZ|spawn> <tiles>".
+static bool ParseWorldgenSurface(char **Tokens, int TokenCount, int LineNumber,
+                                 const char *LineText) {
+  if (TokenCount != WORLDGEN_PREVIEW_TOKENS) {
+    ParseError(LineNumber, "expected \"worldgen_surface <name> <centerX> "
+                           "<centerZ> <tiles>\" (center may be \"spawn spawn\")");
+    return false;
+  }
+  if (!IsSafeOutputName(Tokens[1])) {
+    ParseError(LineNumber, "worldgen_surface name must be 1-63 characters of "
+                           "[A-Za-z0-9_-]");
+    return false;
+  }
+  int CenterX = 0;
+  int CenterZ = 0;
+  int Tiles = 0;
+  bool AtSpawn = CompareString(Tokens[2], "spawn") == 0 &&
+                 CompareString(Tokens[3], "spawn") == 0;
+  if ((!AtSpawn && (!ParseSignedInt(Tokens[2], &CenterX) ||
+                    !ParseSignedInt(Tokens[3], &CenterZ))) ||
+      !ParseSignedInt(Tokens[4], &Tiles)) {
+    ParseError(LineNumber, "worldgen_surface center must be two integers or "
+                           "\"spawn spawn\", and tiles an integer");
+    return false;
+  }
+  if (Tiles < WORLDGEN_SURFACE_MIN_TILES || Tiles > WORLDGEN_SURFACE_MAX_TILES) {
+    ParseError(LineNumber, "worldgen_surface tiles must be within 1..64");
+    return false;
+  }
+  return AppendStatement((ScriptStatement){.Kind = SCRIPT_OP_WORLDGEN_SURFACE,
+                                           .Line = LineNumber,
+                                           .Count = Tiles,
+                                           .PreviewX = CenterX,
+                                           .PreviewZ = CenterZ,
+                                           .PreviewAtSpawn = AtSpawn},
+                         Tokens[1], LineText);
+}
+
 // "inventory <action> [argument]". Arguments are validated here; whether the
 // action can apply (the screen open, the entry present) is only known when the
 // statement runs.
@@ -908,6 +948,10 @@ static bool ParseStatement(char *Statement, int LineNumber) {
 
   if (CompareString(Tokens[0], "worldgen_atlas") == 0) {
     return ParseWorldgenAtlas(Tokens, TokenCount, LineNumber, LineText);
+  }
+
+  if (CompareString(Tokens[0], "worldgen_surface") == 0) {
+    return ParseWorldgenSurface(Tokens, TokenCount, LineNumber, LineText);
   }
 
   // "skylight_map <name> [radius]": sky light heatmaps around the player.
@@ -2282,6 +2326,25 @@ void ScriptStep(ChatState *Chat, GameCamera *Camera, Player *PlayerVal,
       }
       ScriptLog("      | wrote %s_atlas.json and its layers in %.2f s",
                 Step->Name, PlatformGetTime() - Start);
+      break;
+    }
+    case SCRIPT_OP_WORLDGEN_SURFACE: {
+      char Reason[WORLDGEN_SURFACE_ERROR_CHARS];
+      int CenterX = Step->PreviewX;
+      int CenterZ = Step->PreviewZ;
+      if (Step->PreviewAtSpawn) {
+        SpawnPoint Spawn = FindSpawnColumn(GetWorldSeed());
+        CenterX = Spawn.X;
+        CenterZ = Spawn.Z;
+      }
+      double Start = PlatformGetTime();
+      if (!WorldgenSurfaceWrite(State->OutDir, Step->Name, CenterX, CenterZ,
+                                Step->Count, Reason, (int)sizeof(Reason))) {
+        ScriptFail(Step->Line, Reason);
+        return;
+      }
+      ScriptLog("      | wrote %s_surface.json in %.2f s", Step->Name,
+                PlatformGetTime() - Start);
       break;
     }
     case SCRIPT_OP_SKYLIGHT_MAP: {

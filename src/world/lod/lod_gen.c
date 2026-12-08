@@ -7,6 +7,7 @@
 #include "world/lod/lod_downsample.h"
 #include "world/lod/lod_store.h"
 #include "world/stone_filler.h"
+#include "world/surface_rules.h"
 #include "world/terrain_density.h"
 #include "world/terrain_shape.h"
 #include "world/worldgen_strata.h"
@@ -60,6 +61,8 @@ enum {
 typedef struct {
   // Terrain top (block Y) of the column, the highest of its four corners.
   int Top;
+  // Mean of the four corners' tops (Top when a corner has none).
+  int Mean;
   // Voxel index (absolute, level units) of the top.
   int TopVoxel;
   // Water level (block Y) of the column, the highest of the same corners.
@@ -74,6 +77,8 @@ typedef struct {
 
 typedef struct {
   const BiomeType *Surface;
+  // The surface rule inputs at the column's centre block column.
+  SurfaceColumn Ground;
   // Synthetic canopy: bit N stands for voxel TopVoxel + 1 + N.
   uint64_t CanopyMask;
   int SurfaceBiome;
@@ -84,8 +89,9 @@ typedef struct {
   int HighVoxel;
   // The leaf voxel of the canopy bits, or of the top voxel when CanopyTop.
   LodVoxel CanopyLeaf;
+  // Slope from the neighbouring columns' tops, horizontal over vertical.
+  float Slope;
   bool Frozen;
-  bool Steep;
   bool CanopyTop;
 } ColumnInfo;
 
@@ -129,11 +135,23 @@ static void SetColumn(LodGenScratch *S, int A, int B, int Level, int CornerA,
                           S->CornerTops[CornerA][CornerB + 1]),
                    MaxInt(S->CornerTops[CornerA + 1][CornerB],
                           S->CornerTops[CornerA + 1][CornerB + 1]));
+  int Mean = Top;
+  if (S->CornerTops[CornerA][CornerB] != NO_TOP &&
+      S->CornerTops[CornerA][CornerB + 1] != NO_TOP &&
+      S->CornerTops[CornerA + 1][CornerB] != NO_TOP &&
+      S->CornerTops[CornerA + 1][CornerB + 1] != NO_TOP) {
+    Mean =
+        (S->CornerTops[CornerA][CornerB] + S->CornerTops[CornerA][CornerB + 1] +
+         S->CornerTops[CornerA + 1][CornerB] +
+         S->CornerTops[CornerA + 1][CornerB + 1]) /
+        4;
+  }
   int Water = MaxInt(MaxInt(S->CornerWater[CornerA][CornerB],
                             S->CornerWater[CornerA][CornerB + 1]),
                      MaxInt(S->CornerWater[CornerA + 1][CornerB],
                             S->CornerWater[CornerA + 1][CornerB + 1]));
   S->Columns[A][B] = (ColumnTop){.Top = Top,
+                                 .Mean = Mean,
                                  .TopVoxel = LodFloorShift(Top, Level),
                                  .Water = Water,
                                  .WaterVoxel = LodFloorShift(Water, Level)};
@@ -176,14 +194,39 @@ static void SampleColumnTops(LodGenScratch *S, int Level, int OriginX,
   }
 }
 
-// Slope from the neighbouring columns' tops, against the biome threshold the
-// generator applies to the density gradient (for a height field the two are
-// the same ratio).
-static bool ColumnSteep(const LodGenScratch *S, int A, int B, int Step) {
+// Slope from the neighbouring columns' tops, the ratio the generator takes
+// from the density gradient (for a height field the two are the same).
+static float ColumnSlope(const LodGenScratch *S, int A, int B, int Step) {
   float Run = (float)(2 * Step);
   float Gx = (float)(S->Columns[A + 1][B].Top - S->Columns[A - 1][B].Top) / Run;
   float Gz = (float)(S->Columns[A][B + 1].Top - S->Columns[A][B - 1].Top) / Run;
-  return hypotf(Gx, Gz) > GetBiomeParams()->SteepSlope;
+  return sqrtf((Gx * Gx) + (Gz * Gz));
+}
+
+// The block column of voxel column (I, K) the surface rules are read on, as
+// offsets into its footprint: up to OWN_CORNER_MAX_LEVEL the highest of its
+// own corners, the column Top was measured on, so the hollow (Base minus Top)
+// and the dithers are that block column's own, as the chunks take them.
+// Beyond, the corners are shared and the rules read the centre.
+static void SurfacePoint(const LodGenScratch *S, int Level, int I, int K,
+                         int *OutX, int *OutZ) {
+  int Step = 1 << Level;
+  *OutX = Step / 2;
+  *OutZ = Step / 2;
+  if (Level > OWN_CORNER_MAX_LEVEL) {
+    return;
+  }
+  int Best = INT_MIN;
+  for (int Corner = 0; Corner < 4; Corner++) {
+    int Far = Corner & 1;
+    int Right = Corner >> 1;
+    int Top = S->CornerTops[(2 * (I + 1)) + Far][(2 * (K + 1)) + Right];
+    if (Top > Best) {
+      Best = Top;
+      *OutX = (Far != 0) ? Step - 1 : 0;
+      *OutZ = (Right != 0) ? Step - 1 : 0;
+    }
+  }
 }
 
 static void ResolveColumns(LodGenScratch *S, int Level, int OriginX,
@@ -195,7 +238,11 @@ static void ResolveColumns(LodGenScratch *S, int Level, int OriginX,
       const ColumnTop *Column = &S->Columns[I + 1][K + 1];
       int CentreX = OriginX + (I * Step) + Half;
       int CentreZ = OriginZ + (K * Step) + Half;
-      int Biome = SampleBiomeAt(CentreX, Column->Top, CentreZ, Seed, NULL);
+      int RuleX = 0;
+      int RuleZ = 0;
+      SurfacePoint(S, Level, I, K, &RuleX, &RuleZ);
+      BiomeClimate Climate;
+      int Biome = SampleBiomeAt(CentreX, Column->Top, CentreZ, Seed, &Climate);
       int SeaBiome = Biome;
       Out->BiomeSamples++;
       if (Column->TopVoxel < Column->WaterVoxel) {
@@ -206,11 +253,22 @@ static void ResolveColumns(LodGenScratch *S, int Level, int OriginX,
                                  S->Columns[I + 2][K + 1].TopVoxel),
                           MinInt(S->Columns[I + 1][K].TopVoxel,
                                  S->Columns[I + 1][K + 2].TopVoxel));
+      SurfaceColumn Ground =
+          SurfaceColumnSample(OriginX + (I * Step) + RuleX,
+                              OriginZ + (K * Step) + RuleZ, Seed, &Climate);
+      // The rules take the hollow as Base minus the surface row, Top here.
+      // Beyond its own corners a column's Top stands far above the centre's
+      // Base on every slope, which would read as a ridge and melt the snow:
+      // shifting Base by Top - Mean measures it against the corners' mean.
+      if (Level > OWN_CORNER_MAX_LEVEL) {
+        Ground.Base += (float)(Column->Top - Column->Mean);
+      }
       S->Info[I][K] = (ColumnInfo){.Surface = GetBiomeDef(Biome),
+                                   .Ground = Ground,
                                    .SurfaceBiome = Biome,
                                    .SeaBiome = SeaBiome,
                                    .Frozen = GetBiomeDef(SeaBiome)->FrozenWater,
-                                   .Steep = ColumnSteep(S, I + 1, K + 1, Step),
+                                   .Slope = ColumnSlope(S, I + 1, K + 1, Step),
                                    .SideExposedAbove = Lowest};
     }
   }
@@ -622,7 +680,22 @@ static LodVoxel SolidVoxel(const LodGenScratch *S, const ColumnInfo *Info,
   int Y = (Column->TopVoxel == Voxel) ? Column->Top : (Voxel * Step) + Step - 1;
   int Depth = Column->Top - Y;
   if (Depth < Biome->SubsurfaceDepth) {
-    Id = TerrainPaletteBlock(Biome, Depth, Y, Column->Water, Info->Steep);
+    int Rule = SurfaceRuleBlock(Biome, &Info->Ground, Depth, Y, Column->Water,
+                                Info->Slope);
+    if (Rule == SURFACE_RULE_ROCK) {
+      // The section row's filler, never an ore, as the chunks expose it.
+      if (Biome->SteepBlockId >= 0) {
+        Id = (BlockID)Biome->SteepBlockId;
+      } else if (FillerOreKindOf(Id) >= 0) {
+        Id = TerrainStoneBlockId();
+      }
+    } else if (Rule != SURFACE_RULE_DEFAULT) {
+      Id = (BlockID)Rule;
+    } else {
+      Id = TerrainPaletteBlock(Biome, Depth, Y, Column->Water,
+                               Info->Slope > GetBiomeParams()->SteepSlope,
+                               Info->Ground.Bed);
+    }
   }
   return LodCanonicalVoxel(Id, (unsigned)Info->SurfaceBiome);
 }

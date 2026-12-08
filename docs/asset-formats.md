@@ -68,7 +68,7 @@ One file per biome. Unknown fields are ignored; a malformed file is reported and
 | `temperature`, `humidity`, `variant`, `elevation`, `coast`, `mountain`, `water` | no | `[min, max]` on that climate axis, inclusive. Omitted means unconstrained. |
 | `depth` | no | `[min, max]` in blocks below the surface. Omitted means unconstrained. |
 | `frozenWater` | no | `true` freezes this biome's sea-level water and river and lake surfaces. |
-| `steepBlock` | no | Replaces the surface blocks where the terrain is steeper than `steepSlope`. |
+| `steepBlock` | no | The biome's rock: replaces the surface blocks where the terrain is steeper than `steepSlope`, and where the surface rules strip the soil. Without it the stone filler shows (see `assets/worldgen/surface.json`). |
 | `waterTint`, `previewColor` | no | `[R, G, B]` water colour, and the colour on preview and atlas biome maps. |
 | `surfaceBlock` | **yes** | Block **name**, resolved to an id at load. Placed at the terrain surface. |
 | `subsurfaceBlock` | **yes** | Placed for `subsurfaceDepth` blocks below the surface. |
@@ -80,12 +80,14 @@ One file per biome. Unknown fields are ignored; a malformed file is reported and
 | `flora` | no | Weighted set of flora block **names** scattered on the surface (see below). Omitted or empty means no flora. |
 | `structureDensity` | no | Fraction `[0, 1]` of candidate columns that receive a prefab structure. Default `0` (bare). |
 | `structures` | no | Weighted set of prefab **names** stamped on the surface (see below). Omitted or empty means no structures. |
+| `snowMountain` | no | Floor in `[0, 1]` of the snow rule's mountain context `M` on this biome's ground (see `assets/worldgen/surface.json`). `1` gives the biome the mountain snow line, gullies and hollows wherever it lies, so a cold highland biome keeps its snow off the massifs; the soil rule is not affected. Default `0`. |
+| `surfacePatches` | no | Up to 3 `{ "block": <name>, "coverage": <share> }` entries: patches of `block` replace `surfaceBlock` on an area share `coverage` in `(0, 1)` of the biome's dry surface (see `assets/worldgen/surface.json`). |
 
 #### Flora
 
 `flora` is an array of `{ "block": <name>, "weight": <int> }` entries, up to 8. Each names a block (resolved to an id at load; an unresolved name is warned and skipped) and a relative selection weight. The feature pass runs on freshly generated chunks only and, for each eligible column, rolls `floraDensity` for existence and then draws one entry in proportion to its weight, placing that block one voxel above the surface.
 
-A column is eligible only when its surface is **above sea level** and its surface block is the biome's own `surfaceBlock` — flora never grows on exposed stone, sand margins, or underwater. Placement is a pure function of `(worldX, worldZ, seed)`: like trees it is **procedural and not saved**, so a never-edited region regrows identical flora, while flora the player removes in a saved chunk stays removed. Flora blocks are normally `render: "cross"` (see below).
+A column is eligible only when its surface is **above sea level** and its surface block is the biome's own `surfaceBlock` or one of its `surfacePatches` blocks — flora never grows on exposed stone, snow, sand margins, or underwater. Placement is a pure function of `(worldX, worldZ, seed)`: like trees it is **procedural and not saved**, so a never-edited region regrows identical flora, while flora the player removes in a saved chunk stays removed. Flora blocks are normally `render: "cross"` (see below).
 
 #### Structures
 
@@ -131,7 +133,7 @@ The climate fields and selection weights. A missing or malformed file leaves the
 | `climate.continentality` | Humidity is multiplied by `1 - dry * smoothstep(near, far, coast)`: inland is drier. |
 | `climate.rainShadow` | `enabled`, `wind` `[x, z]` (the direction the wind blows towards), up to 8 upwind `distances`, `low`, `high`, `strength`, `gridStep`. On land, humidity is multiplied by `1 - strength * smoothstep(low, high, rise)`, where `rise` is the highest pre-river terrain upwind above the column's own; evaluated on a `gridStep` grid and blended bilinearly. |
 | `axisWeights` | Weight per climate axis in the selection distance. |
-| `steepSlope` | Slope above which a biome's `steepBlock` replaces its surface. |
+| `steepSlope` | Slope above which dry and submerged palette blocks of every surface biome are rock (its `steepBlock`, or the stone filler). |
 
 ### Resolution
 
@@ -289,6 +291,25 @@ Coast features, all in blocks of S, with their noise fields (`coastDetail`, `coa
 | `hotspots` | One chance (`chance`) per `cell` grid cell of a chain of `minCount`..`maxCount` islands `spacing` apart, shore radius shrinking from `maxRadius` to `minRadius`, profile `peakFraction * r * ((1 - d)^2 - 0.25) / 0.75` with `d` = distance / 2r, shores moved by up to `wobble` of the radius, `flank` outside the shore, gated like the noise islands. A chain must fit within one cell. |
 
 S becomes the highest of the continent's (with detail and fjords) and the islands' values, so islands get beaches, flanks and land biomes like any coast.
+
+### `assets/worldgen/surface.json`
+
+Surface rules for the palette blocks of every biome outside the `underground` family, from the lattice (slope of the bilinear Base, eroder ridge sign, mountainness), the biome cell's climate and the block's own slope and height. The chunks, the far LOD and the tools apply the same rules. A missing or rejected file keeps the per-biome palette. In order, for a palette block `depth` blocks under a surface at height `y`:
+
+1. Steeper than `steepSlope`: rock, unless snow holds there as in a couloir (below).
+2. Surface at or below the water level + 1: the biome's underwater block or river bed, as before.
+3. Soil depth `D = floor(subsurfaceDepth + 1 - jitter * u - mountain * m - slope * s^2 * max(0, 1 + ridge * r))`, clamped to `[0, subsurfaceDepth]`, with `u` a column dither, `m` the mountainness, `s` the steeper of the lattice and block slopes and `r` the ridge sign. Where the biome has a subsurface, `D` stays at least 1 while `s` is below the soil floor slope `floorLowland + (floorSlope - floorLowland) * M`, with `M` the mountain context (below). Blocks at `depth >= D` are rock.
+4. At the surface: snow, then the shore, then bare rock where `D = 0`, then a patch block, then `surfaceBlock`.
+
+| Key | Meaning |
+|---|---|
+| `snowBlock`, `shoreSlopeBlock`, `bankBlock` | The snow block, the shore block on slopes, and the bank block of rivers and lakes without a bed. |
+| `soil` | `jitter`, `mountain`, `slope`, `ridge`: the soil depth terms above. `floorSlope`, `floorLowland`: the slope below which the ground keeps one block of soil, on the mountains and off them, so lowland hills stay covered up to `floorLowland` and only alpine ground shows bare rock from `floorSlope`. |
+| `mountain` | The mountain context `M = smoothstep(start, full, m)` of the mountainness `m`: 0 off the mountains, 1 on them. In the snow rule a biome's `snowMountain` is its floor: `M = max(M, snowMountain)`. |
+| `snow` | Snow where `margin + M * relief - fade * warmth > 0` and `s < maxSlope`, with `margin = line + mountainLine * M - T`, `relief = hollow * h + gully * max(0, -r) + dither * (2u - 1)`, `warmth = ridge * max(0, r) + slope * max(0, s - slopeStart)` and `fade = 1 - (1 - coreKeep) * smoothstep(0, core, margin)`. Off the mountains the snow follows the temperature alone; on them the line rises by `mountainLine`, gullies, hollows and the dither move it, and ridges and slopes bare the ground in full at the line and by `coreKeep` of that from `core` inside it. `T` is the biome cell's temperature moved by the lapse from the cell's elevation to `y`, `h` the depth of the surface below the lattice Base (clamped to `hollowMax`). On steep ground snow holds below slope `couloirSlope` in hollows at least `steepHollow` deep. |
+| `shore` | Sea shores: within `coast` blocks of the coast and `low`..`high` (dithered) blocks above the sea, the biome's underwater block, or `shoreSlopeBlock` from slope `slope`. River and lake banks: up to `bankLow`..`bankHigh` above their water, gentler than `slope`, the river bed or `bankBlock`. |
+| `patchNoise` | Noise field of the patches, any kind (two decorrelated samples, A and B; `opensimplex2` costs half of `gradient` per lattice corner). A biome's first patch takes the high tail of A, the second the low tail of A, the third the high tail of B; each threshold comes from the field's measured distribution, so `coverage` is the area share. |
+| `patchDither` | Per-column dither of the patch edges, in noise units. |
 
 ## Block ids and texture limits
 

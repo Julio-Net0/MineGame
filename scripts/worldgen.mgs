@@ -11,9 +11,13 @@
 # world_biomes.png / world_biomes.json: 65536 x 65536 blocks of surface biomes at
 # one sample per 64 blocks (the window the biome gates are written for), with
 # the coverage the runner asserts.
+# surface_surface.json: surface statistics of 8 x 8 tiles of 128 x 128 blocks
+# over the same window (rock, soil and snow per slope band, patches, cover),
+# from the real generator, for the surface gates.
 
 wait loaded
 worldgen_preview spawn spawn spawn 256
 worldgen_biome_map world spawn spawn 65536 64
+worldgen_surface surface spawn spawn 8
 state worldgen
 quit

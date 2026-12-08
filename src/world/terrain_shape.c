@@ -959,6 +959,7 @@ static ColumnShape SplineShape(int LatticeX, int LatticeZ, uint64_t Seed,
   Shape.ClimateBase = Shape.Base;
   Shape.Coast = Coords.Values[SHAPE_COORD_COAST];
   Shape.Mountain = Coords.Values[SHAPE_COORD_MOUNTAIN];
+  Shape.Ridge = Coords.Values[SHAPE_COORD_RIDGE];
   Shape.WaterKind = COLUMN_WATER_NONE;
   return Shape;
 }

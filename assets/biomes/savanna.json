@@ -11,6 +11,9 @@
   "subsurfaceBlock": "coarse_dirt",
   "underwaterBlock": "Sand",
   "subsurfaceDepth": 3,
+  "surfacePatches": [
+    {"block": "coarse_dirt", "coverage": 0.12}
+  ],
   "grassTint": [191, 183, 85],
   "foliageTint": [174, 164, 42],
   "previewColor": [190, 180, 90],

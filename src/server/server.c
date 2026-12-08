@@ -13,6 +13,7 @@
 #include "world/cave_fields.h"
 #include "world/shape_modifiers.h"
 #include "world/stone_filler.h"
+#include "world/surface_rules.h"
 #include "world/coast_features.h"
 #include "world/relief.h"
 #include "world/rivers.h"
@@ -282,6 +283,8 @@ bool ServerInit(ServerState *Server, const ServerConfig *Config) {
   LoadCaveParams("assets/worldgen/caves.json");
   InitStoneFiller();
   LoadStoneFiller("assets/worldgen/filler.json");
+  InitSurfaceRules();
+  LoadSurfaceRules("assets/worldgen/surface.json");
 
   InitTerrainGeneration();
   SkyLightInit();

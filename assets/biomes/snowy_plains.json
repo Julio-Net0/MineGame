@@ -10,6 +10,9 @@
   "subsurfaceBlock": "Dirt",
   "underwaterBlock": "gravel",
   "subsurfaceDepth": 3,
+  "surfacePatches": [
+    {"block": "packed_ice", "coverage": 0.03}
+  ],
   "frozenWater": true,
   "grassTint": [128, 180, 151],
   "foliageTint": [96, 161, 123],

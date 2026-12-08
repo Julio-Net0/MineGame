@@ -3,6 +3,7 @@
 
 #include "world/chunk.h"
 #include "world/chunk_worker.h"
+#include "world/surface_rules.h"
 #include "world/terrain_shape.h"
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -50,6 +51,8 @@ typedef struct ColumnEntry {
   float CornerBase[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
   float CornerVariation[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
   float CornerShell[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
+  // What the same corners give the surface rules.
+  SurfaceCorner SurfaceCorners[COLUMN_SHAPE_CORNERS][COLUMN_SHAPE_CORNERS];
   // Bounds of Base +- TERRAIN_NOISE_BOUND * Variation over those corners: no
   // overworld block of the column can be solid above BoundHigh or non-solid
   // below BoundLow.
@@ -82,6 +85,11 @@ static inline int ColumnEntryWaterLevel(const ColumnEntry *Entry, int LocalX,
   return Entry->CellWater[LocalX / SHAPE_LATTICE_STEP]
                          [LocalZ / SHAPE_LATTICE_STEP];
 }
+
+// The surface rule inputs of block column (LocalX, LocalZ), equal to
+// SurfaceColumnSample there.
+SurfaceColumn ColumnEntrySurface(const ColumnEntry *Entry, int LocalX,
+                                 int LocalZ);
 
 typedef struct ColumnCache {
   ColumnEntry Entries[COLUMN_CACHE_ENTRIES];

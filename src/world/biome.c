@@ -138,6 +138,7 @@ void InitBiomeRegistry(void) {
     Registry[Idx].UnderwaterBlockId = 0;
     Registry[Idx].SubsurfaceDepth = DEFAULT_SUBSURFACE_DEPTH;
     Registry[Idx].SteepBlockId = -1;
+    Registry[Idx].SnowMountain = 0.0F;
     Registry[Idx].FrozenWater = false;
     Registry[Idx].FloraCount = 0;
     Registry[Idx].FloraTotalWeight = 0;
@@ -883,6 +884,39 @@ static void ParseFlora(const cJSON *Json, const char *FilePath,
   }
 }
 
+// Optional surface patches: "surfacePatches": [{ "block": "coarse_dirt",
+// "coverage": 0.15 }], at most MAX_BIOME_SURFACE_PATCHES, coverage in (0, 1).
+// Unresolved block names and empty coverages are skipped.
+static void ParseSurfacePatches(const cJSON *Json, const char *FilePath,
+                                BiomeType *Biome) {
+  Biome->PatchCount = 0;
+  cJSON *PatchItem = cJSON_GetObjectItemCaseSensitive(Json, "surfacePatches");
+  if (cJSON_IsArray(PatchItem) == 0) {
+    return;
+  }
+  int Count = cJSON_GetArraySize(PatchItem);
+  for (int Idx = 0; Idx < Count && Biome->PatchCount < MAX_BIOME_SURFACE_PATCHES;
+       Idx++) {
+    cJSON *Entry = cJSON_GetArrayItem(PatchItem, Idx);
+    cJSON *BlockItem = cJSON_GetObjectItemCaseSensitive(Entry, "block");
+    cJSON *CoverageItem = cJSON_GetObjectItemCaseSensitive(Entry, "coverage");
+    if (cJSON_IsString(BlockItem) == 0 || cJSON_IsNumber(CoverageItem) == 0) {
+      continue;
+    }
+    int BlockId = GetBlockIdByName(BlockItem->valuestring);
+    float Coverage = (float)CoverageItem->valuedouble;
+    if (BlockId < 0 || !(Coverage > UNIT_MIN) || !(Coverage < UNIT_MAX)) {
+      LogWarn("BIOME: %s surface patch '%s' is not a loaded block or has no "
+              "coverage in (0, 1), skipping",
+              FilePath, BlockItem->valuestring);
+      continue;
+    }
+    Biome->Patches[Biome->PatchCount].BlockId = BlockId;
+    Biome->Patches[Biome->PatchCount].Coverage = Coverage;
+    Biome->PatchCount++;
+  }
+}
+
 // Optional weighted structure set: "structures": [{ "prefab": "oak_small",
 // "weight": N }] plus "structureDensity" in [0, 1]. Prefab names resolve to
 // registry indices at load; unknown names and non-positive weights are skipped;
@@ -1103,8 +1137,20 @@ static void ParseBiomeFile(const char *FilePath) {
   }
   Biome->FrozenWater =
       cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(Json, "frozenWater")) != 0;
+  cJSON *SnowMountainItem =
+      cJSON_GetObjectItemCaseSensitive(Json, "snowMountain");
+  Biome->SnowMountain = 0.0F;
+  if (cJSON_IsNumber(SnowMountainItem) != 0) {
+    float Floor = (float)SnowMountainItem->valuedouble;
+    Biome->SnowMountain = fminf(fmaxf(Floor, 0.0F), 1.0F);
+    if (Biome->SnowMountain != Floor) {
+      LogWarn("BIOME: %s snowMountain %g is outside 0..1, using %g", FilePath,
+              (double)Floor, (double)Biome->SnowMountain);
+    }
+  }
 
   ParseFlora(Json, FilePath, Biome);
+  ParseSurfacePatches(Json, FilePath, Biome);
   ParseStructures(Json, FilePath, Biome);
   ParseParents(Json, FilePath, ParsedId);
 

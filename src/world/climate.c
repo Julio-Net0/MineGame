@@ -393,6 +393,11 @@ float ClimateRainShadow(int X, int Z, uint64_t Seed) {
 
 bool ClimateRainShadowOn(void) { return GetClimateState()->Rain.On; }
 
+float ClimateLapseDrop(float Height) {
+  const ClimateState *State = GetClimateState();
+  return State->Lapse * fmaxf(0.0F, Height - State->LapseStart);
+}
+
 float ClimateRainShadowMax(void) {
   const ClimateState *State = GetClimateState();
   return State->Rain.On ? State->Rain.Strength : 0.0F;

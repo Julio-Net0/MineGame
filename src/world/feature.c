@@ -3,6 +3,7 @@
 #include "core/utils.h"
 #include "world/chunk.h"
 #include "world/surface.h"
+#include "world/surface_rules.h"
 #include "world/terrain_density.h"
 #include "world/worldgen_column_cache.h"
 #include "world/biome.h"
@@ -745,9 +746,9 @@ void PlaceChunkFlora(Chunk *ChunkVal, const ColumnEntry *Column) {
 
   for (int Lx = 0; Lx < CHUNK_SIZE; Lx++) {
     for (int Lz = 0; Lz < CHUNK_SIZE; Lz++) {
-      // The highest block of the biome's surface block with air above it, both
-      // inside this cube; the flora voxel above the top row would belong to
-      // the cube above, which this pass cannot write.
+      // The highest block of the biome's surface or patch block with air above
+      // it, both inside this cube; the flora voxel above the top row would
+      // belong to the cube above, which this pass cannot write.
       int WaterLevel = ColumnEntryWaterLevel(Column, Lx, Lz);
       for (int Ly = CHUNK_SIZE - 2; Ly >= 0; Ly--) {
         if (BaseY + Ly <= WaterLevel) {
@@ -759,7 +760,8 @@ void PlaceChunkFlora(Chunk *ChunkVal, const ColumnEntry *Column) {
         }
         const BiomeType *Biome =
             GetBiomeDef(GetChunkBiomeAtLocal(ChunkVal, Lx, Ly, Lz));
-        if (Ground != (BlockID)Biome->SurfaceBlockId ||
+        if ((Ground != (BlockID)Biome->SurfaceBlockId &&
+             !SurfaceIsPatchBlock(Biome, Ground)) ||
             strcmp(Biome->Family, "underground") == 0) {
           continue;
         }

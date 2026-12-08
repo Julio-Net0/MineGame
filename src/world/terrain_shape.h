@@ -80,6 +80,9 @@ typedef struct {
   float ClimateBase;
   float Coast;
   float Mountain;
+  // The relief eroder's ridge/gully sign, [-1, 1] (> 0 on ridges, 0 where the
+  // eroder is skipped); the surface rules read it.
+  float Ridge;
   int WaterKind;
 } ColumnShape;
 

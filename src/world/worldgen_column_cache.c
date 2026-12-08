@@ -174,6 +174,9 @@ void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
       Entry->CornerBase[CornerX][CornerZ] = Shape.Base;
       Entry->CornerVariation[CornerX][CornerZ] = Shape.Variation;
       Entry->CornerShell[CornerX][CornerZ] = Shape.ShellDepth;
+      Entry->SurfaceCorners[CornerX][CornerZ] = SurfaceCornerAt(
+          &Shape, OriginX + (CornerX * SHAPE_LATTICE_STEP),
+          OriginZ + (CornerZ * SHAPE_LATTICE_STEP), Seed);
       Water[CornerX][CornerZ] = Shape.WaterLevel;
       AccumulateShapeBounds(&Shape, CornerX == 0 && CornerZ == 0, &BoundHigh,
                             &BoundLow);
@@ -188,15 +191,16 @@ void ColumnEntryFill(ColumnEntry *Entry, int ColumnX, int ColumnZ,
   Entry->MaxWater = (int16_t)MaxWater;
   for (int CellX = 0; CellX < COLUMN_WATER_CELLS; CellX++) {
     for (int CellZ = 0; CellZ < COLUMN_WATER_CELLS; CellZ++) {
-      int CellBed = 0;
-      for (int Corner = 0; Corner < 4 && CellBed == 0; Corner++) {
+      float CellWater[4];
+      int CellBeds[4];
+      for (int Corner = 0; Corner < 4; Corner++) {
         int Cx = CellX + (Corner & 1);
         int Cz = CellZ + (Corner >> 1);
-        if ((int)floorf(Water[Cx][Cz]) == Entry->CellWater[CellX][CellZ]) {
-          CellBed = Bed[Cx][Cz];
-        }
+        CellWater[Corner] = Water[Cx][Cz];
+        CellBeds[Corner] = Bed[Cx][Cz];
       }
-      Entry->CellBed[CellX][CellZ] = (uint8_t)CellBed;
+      Entry->CellBed[CellX][CellZ] = (uint8_t)SurfaceCellBed(
+          CellWater, CellBeds, Entry->CellWater[CellX][CellZ]);
     }
   }
 
@@ -474,4 +478,21 @@ uint64_t ColumnCacheGetFallbacks(void) {
                                       memory_order_relaxed);
   }
   return Fallbacks;
+}
+
+SurfaceColumn ColumnEntrySurface(const ColumnEntry *Entry, int LocalX,
+                                 int LocalZ) {
+  int CornerX = LocalX / SHAPE_LATTICE_STEP;
+  int CornerZ = LocalZ / SHAPE_LATTICE_STEP;
+  SurfaceCorner Corners[4] = {Entry->SurfaceCorners[CornerX][CornerZ],
+                              Entry->SurfaceCorners[CornerX + 1][CornerZ],
+                              Entry->SurfaceCorners[CornerX][CornerZ + 1],
+                              Entry->SurfaceCorners[CornerX + 1][CornerZ + 1]};
+  float Fx = (float)(LocalX % SHAPE_LATTICE_STEP) / (float)SHAPE_LATTICE_STEP;
+  float Fz = (float)(LocalZ % SHAPE_LATTICE_STEP) / (float)SHAPE_LATTICE_STEP;
+  return SurfaceColumnFromCorners(
+      Corners, Fx, Fz,
+      &Entry->Climate[LocalX / BIOME_CELL_SIZE][LocalZ / BIOME_CELL_SIZE],
+      Entry->CellBed[CornerX][CornerZ], (Entry->ColumnX * CHUNK_SIZE) + LocalX,
+      (Entry->ColumnZ * CHUNK_SIZE) + LocalZ, Entry->Seed);
 }

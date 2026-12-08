@@ -12,6 +12,9 @@
   "subsurfaceBlock": "orange_terracotta",
   "underwaterBlock": "red_sand",
   "subsurfaceDepth": 5,
+  "surfacePatches": [
+    {"block": "terracotta", "coverage": 0.12}
+  ],
   "steepBlock": "terracotta",
   "grassTint": [144, 129, 77],
   "foliageTint": [158, 129, 77],

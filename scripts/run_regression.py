@@ -636,7 +636,8 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # taiga and the snow and forest borders move.
     # Version 16 (sub-biomes, 5 x 5 tint blend): no sub-biome reached the
     # regression poses, so every count equalled version 15.
-    16: {
+    # Version 17 (surface rules): the relief and trees are version 16's.
+    17: {
         8: {
             "spawn": 199,
             "far": 134,
@@ -1100,7 +1101,42 @@ FOREST_BIOMES = (
 # on 0.349 of the land, ocean match 1.0, peak match 1.0, modifier agreement
 # >= 0.997 (Stony Peaks). The 64k atlas of seeds s1-s3 shows all 43 surface
 # biomes, snow on 13-15% and forest on 30-35% of the land.
+# Version 17 (surface rules: soil depth, rock on every steep slope, a snow
+# line with gullies and hollows, shores, patches): the biome map is version
+# 16's. The worldgen_surface statement (8 x 8 tiles over the 64k window of the
+# regression seed) adds the surface gates: rock on at least surfaceSteepRockMin
+# of the non-snow ground steeper than 1.4 and soil on at most
+# surfaceSteepSoilMax of it, rock on at most surfaceFlatRockMax of the ground
+# flatter than 0.5 and stone on at most surfacePavementMax of it outside the
+# biomes whose own surface is stone, snow blocks on
+# surfaceSnowMin..surfaceSnowMax of the land, on at most surfaceLowlandSnowMax
+# of the land off the mountains (mountainness below 0.1) that is warmer than
+# 0.125, the ground of biomes with a snowMountain floor left out, on at least
+# surfacePeakSnowMin of the ground no steeper than 1.0 of the cold mountain
+# biomes and on at least surfaceLiftedSnowMin of that ground of every biome
+# with a snowMountain floor, and patch blocks on some ground of every biome
+# that declares patches.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    17: {
+        "biomeMinDistinct": 40,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        "modifierMinAgreement": 0.95,
+        "riverRidgeShareReported": 0.19,
+        "snowLandShareMax": 0.18,
+        "forestLandShareMin": 0.2,
+        "surfaceSteepRockMin": 0.8,
+        "surfaceSteepSoilMax": 0.15,
+        "surfaceFlatRockMax": 0.03,
+        "surfacePavementMax": 0.006,
+        "surfaceSnowMin": 0.05,
+        "surfaceSnowMax": 0.25,
+        "surfaceLowlandSnowMax": 0.005,
+        "surfacePeakSnowMin": 0.65,
+        "surfaceLiftedSnowMin": 0.85,
+        "surfacePatchBiomes": ("Taiga", "Savanna"),
+    },
     16: {
         "biomeMinDistinct": 40,
         "biomeMaxLandShare": 0.25,
@@ -1211,6 +1247,121 @@ WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
 # least this many kinds.
 ORE_MIN_KINDS = 4
 
+# Ground block classes of the surface gates (worldgen_surface ground blocks).
+SURFACE_SNOW_BLOCKS = frozenset(("snow_block", "packed_ice", "ice", "powder_snow", "blue_ice"))
+SURFACE_ROCK_BLOCKS = frozenset(
+    (
+        "Stone", "andesite", "diorite", "granite", "tuff", "deepslate", "calcite",
+        "sandstone", "gravel", "cobblestone", "smooth_basalt", "basalt", "dripstone_block",
+    )
+)
+SURFACE_STEEP_SLOPE = 1.4
+SURFACE_FLAT_SLOPE = 0.5
+# Biomes whose own surface is stone or ice, left out of the pavement gate, and
+# the cold mountain biomes of the snow cap gate.
+SURFACE_STONE_BIOMES = frozenset(
+    ("Stony Peaks", "Stony Shore", "Cave", "Snowy Slopes", "Jagged Peaks", "Frozen Peaks")
+)
+SURFACE_PEAK_BIOMES = frozenset(("Snowy Slopes", "Grove", "Jagged Peaks", "Frozen Peaks"))
+# The tool's lowland: mountainness below 0.1 and lapse-corrected temperature
+# from this value, where the ground must hold no snow.
+SURFACE_LOWLAND_TEMPERATURE = 0.125
+
+
+def surface_class(block: str) -> str:
+    if block in SURFACE_SNOW_BLOCKS:
+        return "snow"
+    if block in SURFACE_ROCK_BLOCKS or "terracotta" in block:
+        return "rock"
+    return "soil"
+
+
+def verify_surface(out_dir: Path, limits: dict[str, Any]) -> None:
+    report = load_json(out_dir / "surface_surface.json")
+    land = report["landColumns"]
+    require(land > 0, "worldgen: the surface statistics hold no land column")
+    steep = {"soil": 0, "rock": 0, "snow": 0}
+    flat = {"soil": 0, "rock": 0, "snow": 0}
+    snow_blocks = 0
+    for band in report["slope"]:
+        for block, count in band["blocks"].items():
+            kind = surface_class(block)
+            if band["lo"] >= SURFACE_STEEP_SLOPE - 1e-6:
+                steep[kind] += count
+            if band["lo"] < SURFACE_FLAT_SLOPE:
+                flat[kind] += count
+            if block == "snow_block":
+                snow_blocks += count
+    steep_bare = steep["rock"] + steep["soil"]
+    require(steep_bare > 0 and sum(flat.values()) > 0, "worldgen: no steep or flat ground in the surface statistics")
+    rock = steep["rock"] / steep_bare
+    require(
+        rock >= limits["surfaceSteepRockMin"],
+        f"worldgen: rock on {rock:.3f} of the non-snow ground steeper than {SURFACE_STEEP_SLOPE}, "
+        f"below {limits['surfaceSteepRockMin']}",
+    )
+    soil = steep["soil"] / sum(steep.values())
+    require(
+        soil <= limits["surfaceSteepSoilMax"],
+        f"worldgen: soil on {soil:.3f} of the ground steeper than {SURFACE_STEEP_SLOPE}, "
+        f"above {limits['surfaceSteepSoilMax']}",
+    )
+    flat_rock = flat["rock"] / sum(flat.values())
+    require(
+        flat_rock <= limits["surfaceFlatRockMax"],
+        f"worldgen: rock on {flat_rock:.3f} of the ground flatter than {SURFACE_FLAT_SLOPE}, "
+        f"above {limits['surfaceFlatRockMax']}",
+    )
+    snow = snow_blocks / land
+    require(
+        limits["surfaceSnowMin"] <= snow <= limits["surfaceSnowMax"],
+        f"worldgen: snow blocks on {snow:.3f} of the land, outside "
+        f"{limits['surfaceSnowMin']}..{limits['surfaceSnowMax']}",
+    )
+    biomes = {biome["name"]: biome for biome in report["biomes"]}
+    unlifted = [biome for biome in biomes.values() if biome["snowMountain"] <= 0]
+    lowland = sum(biome["lowland"] for biome in unlifted)
+    lowland_snow = sum(biome["lowlandSnow"] for biome in unlifted)
+    require(lowland > 0, "worldgen: no warm lowland in the surface statistics")
+    require(
+        lowland_snow <= limits["surfaceLowlandSnowMax"] * lowland,
+        f"worldgen: snow on {lowland_snow / lowland:.4f} of the lowland warmer than "
+        f"{SURFACE_LOWLAND_TEMPERATURE}, above {limits['surfaceLowlandSnowMax']}",
+    )
+    flat_ground = sum(biome["flat"] for biome in biomes.values())
+    pavement = sum(
+        biome["flatStone"] for name, biome in biomes.items() if name not in SURFACE_STONE_BIOMES
+    )
+    require(
+        pavement <= limits["surfacePavementMax"] * flat_ground,
+        f"worldgen: stone on {pavement / flat_ground:.4f} of the ground flatter than "
+        f"{SURFACE_FLAT_SLOPE} outside the stone biomes, above {limits['surfacePavementMax']}",
+    )
+    peaks = [biomes[name] for name in SURFACE_PEAK_BIOMES if name in biomes]
+    gentle = sum(biome["land"] - biome["steep"] for biome in peaks)
+    gentle_snow = sum(biome["gentleSnow"] for biome in peaks)
+    require(gentle > 0, "worldgen: no cold mountain biome in the surface statistics")
+    require(
+        gentle_snow >= limits["surfacePeakSnowMin"] * gentle,
+        f"worldgen: snow on {gentle_snow / gentle:.3f} of the gentle ground of the cold mountain "
+        f"biomes, below {limits['surfacePeakSnowMin']}",
+    )
+    for name, biome in biomes.items():
+        ground = biome["land"] - biome["steep"]
+        require(
+            biome["snowMountain"] <= 0
+            or ground == 0
+            or biome["gentleSnow"] >= limits["surfaceLiftedSnowMin"] * ground,
+            f"worldgen: snow on {biome['gentleSnow'] / max(ground, 1):.3f} of the gentle ground of {name}, "
+            f"below {limits['surfaceLiftedSnowMin']}",
+        )
+    for name in limits["surfacePatchBiomes"]:
+        biome = biomes.get(name)
+        require(
+            biome is None or biome["patch"] > 0,
+            f"worldgen: {name} shows no patch block on {biome['land'] if biome else 0} land columns",
+        )
+
 
 def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
     for suffix in ("height", "biome"):
@@ -1294,6 +1445,9 @@ def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
             f"worldgen: only {modifier['biomeAgreement']:.3f} of full-weight {biome} landform cells are {biome}",
         )
 
+    if "surfaceSteepRockMin" in limits:
+        verify_surface(out_dir, limits)
+
     state = load_json(out_dir / "worldgen.json")
     classes = state["worldgen"]["cubeClasses"]
     for cube_class in ("air", "solid", "mixed"):
@@ -1324,7 +1478,8 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
     # Version 15 (climate share tuning) measures the same counts.
     # Version 16 blends water tints over 5 x 5 biome cells, which moves where
     # the shelf's translucent quads split: 2900 / 7376 / 38920.
-    16: {
+    # Version 17 (surface rules) leaves the open-ocean shelf as version 16.
+    17: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer

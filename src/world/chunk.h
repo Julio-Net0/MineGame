@@ -29,7 +29,7 @@ enum {
   // Incremented by every change that alters generated terrain. Saved in
   // level.bin so a world from another generator is moved aside instead of
   // regenerating seams next to its saved chunks.
-  WORLDGEN_VERSION = 16
+  WORLDGEN_VERSION = 17
 };
 
 typedef BlockID DenseBlockBuffer[CHUNK_SIZE][CHUNK_SIZE][CHUNK_SIZE];
@@ -161,11 +161,16 @@ BlockID TerrainStoneBlockId(void);
 // The sea-surface ice of frozen biomes, resolved by InitTerrainGeneration.
 BlockID TerrainIceBlockId(void);
 
+// The surface block of a river bed (RiverBed in world/rivers.h, not
+// RIVER_BED_NONE), resolved by InitTerrainGeneration.
+BlockID TerrainRiverBedBlock(int Bed);
+
 // The biome palette block terrain generation gives a solid block Depth blocks
-// below the column's top (0 <= Depth < SubsurfaceDepth); WaterLevel is the
-// column's water level and Steep the slope test's answer there.
+// below the column's top (0 <= Depth < SubsurfaceDepth), before the surface
+// rules (world/surface_rules.h); WaterLevel is the column's water level, Steep
+// the slope test's answer there and Bed the river bed under it.
 BlockID TerrainPaletteBlock(const BiomeType *Biome, int Depth, int GlobalY,
-                            int WaterLevel, bool Steep);
+                            int WaterLevel, bool Steep, int Bed);
 
 struct ColumnEntry;
 struct CornerRowRing;

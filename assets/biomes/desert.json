@@ -12,6 +12,9 @@
   "subsurfaceBlock": "sandstone",
   "underwaterBlock": "Sand",
   "subsurfaceDepth": 4,
+  "surfacePatches": [
+    {"block": "red_sand", "coverage": 0.06}
+  ],
   "steepBlock": "sandstone",
   "grassTint": [191, 183, 85],
   "foliageTint": [174, 164, 42],
