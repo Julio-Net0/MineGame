@@ -28,6 +28,7 @@ enum {
 
 #define UNIT_MIN 0.0F
 #define UNIT_MAX 1.0F
+#define DEFAULT_TREE_MAX_SLOPE 1.2F
 
 // Sentinel band for a range the definition leaves out: wide enough to contain
 // any climate value, so an omitted axis simply does not constrain the biome.
@@ -146,6 +147,12 @@ void InitBiomeRegistry(void) {
     Registry[Idx].StructureCount = 0;
     Registry[Idx].StructureTotalWeight = 0;
     Registry[Idx].StructureDensity = 0.0F;
+    Registry[Idx].TreeWeight = 0;
+    Registry[Idx].HasForest = false;
+    Registry[Idx].ForestShare = 0.0F;
+    Registry[Idx].ForestDensity = 0.0F;
+    Registry[Idx].ClearingDensity = 0.0F;
+    Registry[Idx].TreeMaxSlope = DEFAULT_TREE_MAX_SLOPE;
     Registry[Idx].ParentCount = 0;
     GetPendingParents()[Idx].Count = 0;
   }
@@ -926,6 +933,7 @@ static void ParseStructures(const cJSON *Json, const char *FilePath,
   Biome->StructureCount = 0;
   Biome->StructureTotalWeight = 0;
   Biome->StructureDensity = 0.0F;
+  Biome->TreeWeight = 0;
 
   cJSON *DensityItem =
       cJSON_GetObjectItemCaseSensitive(Json, "structureDensity");
@@ -967,10 +975,51 @@ static void ParseStructures(const cJSON *Json, const char *FilePath,
       continue;
     }
 
+    const Prefab *PrefabVal = GetPrefabByIndex(PrefabIndex);
+    bool Tree = PrefabVal != NULL && PrefabVal->Canopy.HasCanopy;
     Biome->Structures[Biome->StructureCount].PrefabIndex = PrefabIndex;
     Biome->Structures[Biome->StructureCount].Weight = Weight;
+    Biome->Structures[Biome->StructureCount].Tree = Tree;
     Biome->StructureCount++;
     Biome->StructureTotalWeight += Weight;
+    Biome->TreeWeight += Tree ? Weight : 0;
+  }
+}
+
+// A number key of the biome clamped to [0, 1], Fallback when absent.
+static float ReadUnit(const cJSON *Json, const char *Key, float Fallback,
+                      const char *FilePath) {
+  cJSON *Item = cJSON_GetObjectItemCaseSensitive(Json, Key);
+  if (cJSON_IsNumber(Item) == 0) {
+    return Fallback;
+  }
+  float Value = (float)Item->valuedouble;
+  float Unit = fminf(fmaxf(Value, UNIT_MIN), UNIT_MAX);
+  if (Unit != Value) {
+    LogWarn("BIOME: %s %s %g is outside 0..1, using %g", FilePath, Key,
+            (double)Value, (double)Unit);
+  }
+  return Unit;
+}
+
+// Optional forest keys: "forestShare" (which turns them on), "forestDensity",
+// "clearingDensity" in [0, 1] and "treeMaxSlope".
+static void ParseForest(const cJSON *Json, const char *FilePath,
+                        BiomeType *Biome) {
+  cJSON *ShareItem = cJSON_GetObjectItemCaseSensitive(Json, "forestShare");
+  Biome->HasForest = cJSON_IsNumber(ShareItem) != 0;
+  Biome->ForestShare = ReadUnit(Json, "forestShare", 0.0F, FilePath);
+  Biome->ForestDensity = ReadUnit(Json, "forestDensity", UNIT_MAX, FilePath);
+  Biome->ClearingDensity = ReadUnit(Json, "clearingDensity", 0.0F, FilePath);
+  if (Biome->HasForest && Biome->TreeWeight == 0) {
+    LogWarn("BIOME: %s has forestShare but no tree in its structures",
+            FilePath);
+    Biome->HasForest = false;
+  }
+  cJSON *SlopeItem = cJSON_GetObjectItemCaseSensitive(Json, "treeMaxSlope");
+  Biome->TreeMaxSlope = DEFAULT_TREE_MAX_SLOPE;
+  if (cJSON_IsNumber(SlopeItem) != 0 && SlopeItem->valuedouble >= 0.0) {
+    Biome->TreeMaxSlope = (float)SlopeItem->valuedouble;
   }
 }
 
@@ -1152,6 +1201,7 @@ static void ParseBiomeFile(const char *FilePath) {
   ParseFlora(Json, FilePath, Biome);
   ParseSurfacePatches(Json, FilePath, Biome);
   ParseStructures(Json, FilePath, Biome);
+  ParseForest(Json, FilePath, Biome);
   ParseParents(Json, FilePath, ParsedId);
 
   if (IsNewEntry) {

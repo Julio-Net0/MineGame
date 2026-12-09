@@ -173,12 +173,15 @@ CaveFluid SampleTerrainFluid(int X, int Y, int Z, uint64_t Seed) {
 
 int GetTerrainTop(int X, int Z, uint64_t Seed) {
   int Unused = 0;
-  return GetTerrainTopWithDepth(X, Z, Seed, 0, &Unused);
+  return GetTerrainTopWithDepth(X, Z, Seed, 0, &Unused, NULL);
 }
 
 int GetTerrainTopWithDepth(int X, int Z, uint64_t Seed, int MaxBelow,
-                           int *OutSolidBelow) {
+                           int *OutSolidBelow, float *OutSlope) {
   *OutSolidBelow = 0;
+  if (OutSlope != NULL) {
+    *OutSlope = 0.0F;
+  }
   int Top = INT_MIN;
   int Floor = INT_MIN;
   int Unused = 0;
@@ -232,6 +235,9 @@ int GetTerrainTopWithDepth(int X, int Z, uint64_t Seed, int MaxBelow,
       if (Top == INT_MIN) {
         if (Density > 0.0F) {
           Top = Block;
+          if (OutSlope != NULL) {
+            *OutSlope = TrilinearSlope(Corners, Fx, Fy, Fz);
+          }
           if (MaxBelow == 0) {
             return Top;
           }

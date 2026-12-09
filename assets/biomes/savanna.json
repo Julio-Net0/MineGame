@@ -32,6 +32,9 @@
       "weight": 3
     }
   ],
+  "forestShare": 0.3,
+  "forestDensity": 0.3,
+  "clearingDensity": 0.04,
   "structureDensity": 0.12,
   "structures": [
     {

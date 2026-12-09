@@ -20,15 +20,22 @@
       "weight": 3
     }
   ],
+  "forestShare": 0.9,
+  "forestDensity": 0.95,
+  "clearingDensity": 0.05,
   "structureDensity": 0.5,
   "structures": [
     {
       "prefab": "spruce_small",
-      "weight": 3
+      "weight": 1
     },
     {
       "prefab": "spruce_tall",
-      "weight": 2
+      "weight": 4
+    },
+    {
+      "prefab": "spruce_large",
+      "weight": 3
     }
   ]
 }

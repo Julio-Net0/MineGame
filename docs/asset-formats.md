@@ -78,8 +78,12 @@ One file per biome. Unknown fields are ignored; a malformed file is reported and
 | `foliageTint` | no | `[R, G, B]` for blocks declaring `"tint": "foliage"`. Default white. |
 | `floraDensity` | no | Fraction `[0, 1]` of eligible surface columns that grow flora. Default `0` (bare). |
 | `flora` | no | Weighted set of flora block **names** scattered on the surface (see below). Omitted or empty means no flora. |
-| `structureDensity` | no | Fraction `[0, 1]` of candidate columns that receive a prefab structure. Default `0` (bare). |
+| `structureDensity` | no | Fraction `[0, 1]` of candidate columns that receive a prefab structure, shared among the entries by weight. With `forestShare` it sets the biome's structures other than trees only. Default `0` (bare). |
 | `structures` | no | Weighted set of prefab **names** stamped on the surface (see below). Omitted or empty means no structures. |
+| `forestShare` | no | Turns the forest keys on: the share `[0, 1]` of the biome's area inside forest patches, drawn by the foliage field (see `assets/worldgen/surface.json`). The biome's trees (the `structures` entries whose prefab has leaves) are then rolled by `forestDensity` and `clearingDensity` instead of `structureDensity`. A biome too small for patches (Mangrove Swamp) leaves the forest keys out and grows its trees evenly at `structureDensity`. |
+| `forestDensity` | no | Chance `[0, 1]` that a candidate column inside a forest patch grows a tree. Default `1`. |
+| `clearingDensity` | no | The same chance outside the forest patches: the clearings and the open land of a biome with woodlots. Default `0`. |
+| `treeMaxSlope` | no | Steepest lattice slope (horizontal over vertical) a tree stands on; trees thin out towards it. Default `1.2`. |
 | `snowMountain` | no | Floor in `[0, 1]` of the snow rule's mountain context `M` on this biome's ground (see `assets/worldgen/surface.json`). `1` gives the biome the mountain snow line, gullies and hollows wherever it lies, so a cold highland biome keeps its snow off the massifs; the soil rule is not affected. Default `0`. |
 | `surfacePatches` | no | Up to 3 `{ "block": <name>, "coverage": <share> }` entries: patches of `block` replace `surfaceBlock` on an area share `coverage` in `(0, 1)` of the biome's dry surface (see `assets/worldgen/surface.json`). |
 
@@ -91,7 +95,7 @@ A column is eligible only when its surface is **above sea level** and its surfac
 
 #### Structures
 
-`structures` is an array of `{ "prefab": <name>, "weight": <int> }` entries, up to 8. Each names a prefab (resolved to a registry index at load; an unresolved name is warned and skipped) and a relative selection weight. The same feature pass that stamps trees tiles world space into a grid, takes at most one candidate column per cell, and — for a candidate whose surface biome declares a set — rolls `structureDensity` for existence and then draws one prefab in proportion to its weight, stamping it one voxel above the surface. A biome that omits the set places nothing, replacing the old hardcoded `oak_small` behaviour.
+`structures` is an array of `{ "prefab": <name>, "weight": <int> }` entries, up to 8. Each names a prefab (resolved to a registry index at load; an unresolved name is warned and skipped) and a relative selection weight. The same feature pass that stamps trees tiles world space into a grid, takes at most one candidate column per cell, and — for a candidate whose surface biome declares a set — makes one density roll: a tree below the tree density of the place (the trees' weight share of `structureDensity`, or the forest keys), one of the other structures on the next stretch (their weight share of `structureDensity`), nothing beyond; the prefab is then drawn among the trees or among the others in proportion to its weight and stamped one voxel above the surface. A tree also needs ground that takes it: no steeper than `treeMaxSlope`, not a steep block, not bare rock and, on the mountains, not snow (the `foliage` and `treeline` rows of `assets/worldgen/surface.json`). A biome that omits the set places nothing, replacing the old hardcoded `oak_small` behaviour.
 
 Candidates below sea level are skipped. The prefab is chosen from the biome resolved at the candidate's **own** surface column through the pure biome sampler, so a structure overhanging into a neighbouring chunk resolves to the same prefab no matter which chunk stamps it. Like trees and flora, structures are **procedural and not saved**. The overlap scan widens each chunk's column range by the largest loaded prefab's footprint, so an oversized structure rooted just outside a chunk still stamps its overhang.
 
@@ -310,6 +314,8 @@ Surface rules for the palette blocks of every biome outside the `underground` fa
 | `shore` | Sea shores: within `coast` blocks of the coast and `low`..`high` (dithered) blocks above the sea, the biome's underwater block, or `shoreSlopeBlock` from slope `slope`. River and lake banks: up to `bankLow`..`bankHigh` above their water, gentler than `slope`, the river bed or `bankBlock`. |
 | `patchNoise` | Noise field of the patches, any kind (two decorrelated samples, A and B; `opensimplex2` costs half of `gradient` per lattice corner). A biome's first patch takes the high tail of A, the second the low tail of A, the third the high tail of B; each threshold comes from the field's measured distribution, so `coverage` is the area share. |
 | `patchDither` | Per-column dither of the patch edges, in noise units. |
+| `foliage` | Forest patches. `noise` is the foliage field, remapped through its measured value distribution to a uniform `F` in `[0, 1]`, so a biome's `forestShare` is an area share. A candidate column is forest where `F - mountain * m` (`m` the mountainness) lies above `1 - forestShare`, blended over `ramp`: its tree density runs from the biome's `clearingDensity` to its `forestDensity` across that edge. Trees thin out from `slopeFade` times the biome's `treeMaxSlope` to none at that slope, on the steeper of the lattice and the block slope. |
+| `treeline` | The treeline's own mountain context, `smoothstep(start, full, m)`: there no tree stands on snow, and below the mountain snow line the trees thin out over `margin` of temperature. Off the mountains a snowy forest keeps its trees. |
 
 ## Block ids and texture limits
 

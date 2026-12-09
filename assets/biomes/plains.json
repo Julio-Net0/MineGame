@@ -33,10 +33,21 @@
       "weight": 1
     }
   ],
+  "forestShare": 0.12,
+  "forestDensity": 0.85,
+  "clearingDensity": 0.03,
   "structureDensity": 0.35,
   "structures": [
     {
       "prefab": "oak_small",
+      "weight": 2
+    },
+    {
+      "prefab": "oak_medium",
+      "weight": 3
+    },
+    {
+      "prefab": "oak_large",
       "weight": 1
     }
   ]

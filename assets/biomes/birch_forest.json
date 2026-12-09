@@ -30,11 +30,22 @@
       "weight": 1
     }
   ],
+  "forestShare": 0.85,
+  "forestDensity": 0.95,
+  "clearingDensity": 0.04,
   "structureDensity": 0.55,
   "structures": [
     {
       "prefab": "birch",
       "weight": 1
+    },
+    {
+      "prefab": "birch_tall",
+      "weight": 4
+    },
+    {
+      "prefab": "birch_large",
+      "weight": 3
     }
   ]
 }

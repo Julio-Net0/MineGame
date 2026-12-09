@@ -42,7 +42,16 @@ enum {
   // Lapse-corrected temperature bins of the curvature tally.
   SURFACE_TEMPERATURE_BINS = 20,
   // Mountainness bins of the snow tally, over [0, 1].
-  SURFACE_MOUNTAIN_BINS = 10
+  SURFACE_MOUNTAIN_BINS = 10,
+  // Clearings: the tile's tallied columns in cells of CLEARING_CELL blocks, a
+  // cell open when at most one column in CLEARING_COVER_DIVISOR of its land
+  // lies under a canopy; a clearing is a group of at least CLEARING_MIN_CELLS
+  // open cells joined by their sides (the area of a disc 32 blocks across).
+  CLEARING_CELL = 8,
+  CLEARING_CELLS = (SURFACE_TILE / CLEARING_CELL) - 2,
+  CLEARING_COVER_DIVISOR = 4,
+  CLEARING_MIN_LAND = 48,
+  CLEARING_MIN_CELLS = 13
 };
 
 // First temperature bin's lower edge and the bin width.
@@ -63,8 +72,11 @@ static const float MOUNTAIN_GROUND = 0.2F;
 // and lapse-corrected temperature from LOWLAND_TEMPERATURE.
 static const float LOWLAND_MOUNTAIN = 0.1F;
 static const float LOWLAND_TEMPERATURE = 0.125F;
-// Slope up to which a column counts as gentle enough to hold snow.
+// Slope up to which a column counts as gentle enough to hold snow, and above
+// which it is a cliff in the canopy and anchor tallies.
 static const float SNOW_HOLDING_SLOPE = 1.4F;
+// Mountainness from which a tree anchor counts as standing on a mountain.
+static const float ANCHOR_MOUNTAIN = 0.3F;
 // Samples of the curvature's mean height, and the open lower edge of the
 // first height band in the report.
 static const float CURVATURE_SAMPLES = 4.0F;
@@ -131,12 +143,29 @@ typedef struct {
   // of it under the snow block.
   long long Lowland;
   long long LowlandSnow;
+  // Ground steeper than SNOW_HOLDING_SLOPE, and the part of it under a canopy.
+  long long Cliff;
+  long long CliffCovered;
+  // Land columns inside clearings.
+  long long Clearing;
+  // Tree anchors (structures with a canopy) by the candidate's biome: all, on
+  // the snow block, on mountain ground (ANCHOR_MOUNTAIN), on both, on bare
+  // stone, on a cliff, and above the biome's tree slope limit on the lattice.
+  long long Anchors;
+  long long AnchorSnow;
+  long long AnchorMountain;
+  long long AnchorMountainSnow;
+  long long AnchorRock;
+  long long AnchorCliff;
+  long long AnchorSteep;
+  float AnchorMaxSlope;
   double MountainSum;
 } BiomeTally;
 
 typedef struct {
   BiomeTally Biomes[BIOME_REGISTRY_SIZE];
   long long Slope[SURFACE_SLOPE_BINS][BLOCK_REGISTRY_SIZE];
+  long long SlopeCovered[SURFACE_SLOPE_BINS];
   long long Curvature[SURFACE_CLASSES][SURFACE_BANDS][BLOCK_REGISTRY_SIZE];
   long long GentleCurvature[SURFACE_CLASSES][SURFACE_BANDS]
                            [BLOCK_REGISTRY_SIZE];
@@ -350,17 +379,23 @@ static void TallyClimate(SurfaceWork *Work, int X, int Z,
   Cell->Snow += Snow ? 1 : 0;
 }
 
-static void TallyColumn(SurfaceWork *Work, int X, int Z) {
-  const SurfaceTile *T = &Work->Tile;
-  SurfaceTotals *Tot = &Work->Totals;
-  int Ground = T->Ground[X][Z];
+// Slope of the ground at a tile column, from the heights SURFACE_SLOPE_RUN
+// blocks away.
+static float GroundSlope(const SurfaceTile *T, int X, int Z) {
   const int RUN = SURFACE_SLOPE_RUN;
-  const int FAR = SURFACE_CURVATURE_RUN;
   float Gx =
       (float)(T->Ground[X + RUN][Z] - T->Ground[X - RUN][Z]) / (float)(2 * RUN);
   float Gz =
       (float)(T->Ground[X][Z + RUN] - T->Ground[X][Z - RUN]) / (float)(2 * RUN);
-  float Slope = hypotf(Gx, Gz);
+  return hypotf(Gx, Gz);
+}
+
+static void TallyColumn(SurfaceWork *Work, int X, int Z) {
+  const SurfaceTile *T = &Work->Tile;
+  SurfaceTotals *Tot = &Work->Totals;
+  int Ground = T->Ground[X][Z];
+  const int FAR = SURFACE_CURVATURE_RUN;
+  float Slope = GroundSlope(T, X, Z);
   int Bin = 0;
   while (Bin < SURFACE_SLOPE_BINS - 1 && Slope >= SLOPE_EDGES[Bin + 1]) {
     Bin++;
@@ -389,6 +424,10 @@ static void TallyColumn(SurfaceWork *Work, int X, int Z) {
     Biome->Flat++;
     Biome->FlatStone += (Block == TerrainStoneBlockId()) ? 1 : 0;
   }
+  if (Slope > SNOW_HOLDING_SLOPE) {
+    Biome->Cliff++;
+    Biome->CliffCovered += Covered ? 1 : 0;
+  }
   if (Slope > STEEP_SHORE) {
     Biome->Steep++;
     Biome->SteepCovered += Covered ? 1 : 0;
@@ -406,6 +445,7 @@ static void TallyColumn(SurfaceWork *Work, int X, int Z) {
     }
   }
   Tot->Slope[Bin][Block]++;
+  Tot->SlopeCovered[Bin] += Covered ? 1 : 0;
   Tot->Curvature[CurvatureClass][Band][Block]++;
   if (Slope <= SNOW_HOLDING_SLOPE) {
     Tot->GentleCurvature[CurvatureClass][Band][Block]++;
@@ -414,19 +454,163 @@ static void TallyColumn(SurfaceWork *Work, int X, int Z) {
   Tot->RidgeSign[RidgeClass][Band][Block]++;
 }
 
-static void TallyTile(SurfaceWork *Work) {
-  const SurfaceTile *T = &Work->Tile;
+static bool TalliedColumn(const SurfaceTile *T, int X, int Z) {
   const int BORDER = SURFACE_CURVATURE_RUN;
-  for (int X = BORDER; X < SURFACE_TILE - BORDER; X++) {
-    for (int Z = BORDER; Z < SURFACE_TILE - BORDER; Z++) {
-      int Ground = T->Ground[X][Z];
-      if (Ground == INT_MIN || Ground <= T->Water[X][Z] ||
-          !NeighboursKnown(T, X, Z)) {
+  if (X < BORDER || X >= SURFACE_TILE - BORDER || Z < BORDER ||
+      Z >= SURFACE_TILE - BORDER) {
+    return false;
+  }
+  int Ground = T->Ground[X][Z];
+  return Ground != INT_MIN && Ground > T->Water[X][Z] &&
+         NeighboursKnown(T, X, Z);
+}
+
+// The tree the structure pass anchors at a tile column, through its pure
+// path.
+static void TallyAnchor(SurfaceWork *Work, int X, int Z, int BiomeId,
+                        float LatticeSlope) {
+  const SurfaceTile *T = &Work->Tile;
+  const BiomeType *Def = GetBiomeDef(BiomeId);
+  BiomeTally *Biome = &Work->Totals.Biomes[BiomeId];
+  BlockID Block = T->GroundBlock[X][Z];
+  bool Snow = Block == (BlockID)SurfaceSnowBlockId();
+  bool Mountain = T->Mountain[X / SHAPE_LATTICE_STEP][Z / SHAPE_LATTICE_STEP] >=
+                  ANCHOR_MOUNTAIN;
+  Biome->Anchors++;
+  Biome->AnchorSnow += Snow ? 1 : 0;
+  Biome->AnchorMountain += Mountain ? 1 : 0;
+  Biome->AnchorMountainSnow += (Snow && Mountain) ? 1 : 0;
+  Biome->AnchorRock += (Block == TerrainStoneBlockId() ||
+                        (int)Block == Def->SteepBlockId)
+                           ? 1
+                           : 0;
+  Biome->AnchorCliff += (GroundSlope(T, X, Z) > SNOW_HOLDING_SLOPE) ? 1 : 0;
+  Biome->AnchorSteep += (LatticeSlope > Def->TreeMaxSlope) ? 1 : 0;
+  Biome->AnchorMaxSlope = fmaxf(Biome->AnchorMaxSlope, LatticeSlope);
+}
+
+static void TallyAnchors(SurfaceWork *Work, int TileX, int TileZ,
+                         uint64_t Seed) {
+  const SurfaceTile *T = &Work->Tile;
+  int CellMinX = FloorDiv(TileX, FEATURE_GRID_CELL_SIZE);
+  int CellMaxX = FloorDiv(TileX + SURFACE_TILE - 1, FEATURE_GRID_CELL_SIZE);
+  int CellMinZ = FloorDiv(TileZ, FEATURE_GRID_CELL_SIZE);
+  int CellMaxZ = FloorDiv(TileZ + SURFACE_TILE - 1, FEATURE_GRID_CELL_SIZE);
+  BiomeClimate NoClimate = {0};
+  for (int CellX = CellMinX; CellX <= CellMaxX; CellX++) {
+    for (int CellZ = CellMinZ; CellZ <= CellMaxZ; CellZ++) {
+      int WorldX = 0;
+      int WorldZ = 0;
+      FeatureCellCandidate(CellX, CellZ, Seed, &WorldX, &WorldZ);
+      int BiomeId = 0;
+      const char *Name = NULL;
+      if (!TalliedColumn(T, WorldX - TileX, WorldZ - TileZ) ||
+          !ResolveStructureAt(WorldX, WorldZ, Seed, &BiomeId, &Name)) {
         continue;
       }
-      TallyColumn(Work, X, Z);
+      const Prefab *Tree = GetPrefab(Name);
+      if (Tree == NULL || !Tree->Canopy.HasCanopy) {
+        continue;
+      }
+      SurfaceColumn Column =
+          SurfaceColumnSample(WorldX, WorldZ, Seed, &NoClimate);
+      TallyAnchor(Work, WorldX - TileX, WorldZ - TileZ, BiomeId, Column.Slope);
     }
   }
+}
+
+// Marks the open cells joined by their sides to (Cx, Cz) with Group and
+// returns how many they are.
+static int FloodOpen(int Group[CLEARING_CELLS][CLEARING_CELLS], int Cx, int Cz,
+                     int Id) {
+  static const int OFFSETS[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+  int Stack[CLEARING_CELLS * CLEARING_CELLS];
+  int Depth = 0;
+  int Count = 0;
+  Group[Cx][Cz] = Id;
+  Stack[Depth++] = (Cx * CLEARING_CELLS) + Cz;
+  while (Depth > 0) {
+    int Cell = Stack[--Depth];
+    Count++;
+    for (int Idx = 0; Idx < 4; Idx++) {
+      int Nx = (Cell / CLEARING_CELLS) + OFFSETS[Idx][0];
+      int Nz = (Cell % CLEARING_CELLS) + OFFSETS[Idx][1];
+      if (Nx < 0 || Nx >= CLEARING_CELLS || Nz < 0 || Nz >= CLEARING_CELLS ||
+          Group[Nx][Nz] != 0) {
+        continue;
+      }
+      Group[Nx][Nz] = Id;
+      Stack[Depth++] = (Nx * CLEARING_CELLS) + Nz;
+    }
+  }
+  return Count;
+}
+
+// Land columns in clearings, per biome. Group holds 0 for an open cell not
+// yet visited, -1 for a closed one, else the id of its group.
+static void TallyClearings(SurfaceWork *Work) {
+  const SurfaceTile *T = &Work->Tile;
+  int Group[CLEARING_CELLS][CLEARING_CELLS];
+  int GroupCells[(CLEARING_CELLS * CLEARING_CELLS) + 1] = {0};
+  for (int Cx = 0; Cx < CLEARING_CELLS; Cx++) {
+    for (int Cz = 0; Cz < CLEARING_CELLS; Cz++) {
+      int Land = 0;
+      int Covered = 0;
+      for (int Dx = 0; Dx < CLEARING_CELL; Dx++) {
+        for (int Dz = 0; Dz < CLEARING_CELL; Dz++) {
+          int X = ((Cx + 1) * CLEARING_CELL) + Dx;
+          int Z = ((Cz + 1) * CLEARING_CELL) + Dz;
+          if (!TalliedColumn(T, X, Z)) {
+            continue;
+          }
+          Land++;
+          Covered += (T->LeafTop[X][Z] > T->Ground[X][Z]) ? 1 : 0;
+        }
+      }
+      bool Open = Land >= CLEARING_MIN_LAND &&
+                  Covered * CLEARING_COVER_DIVISOR <= Land;
+      Group[Cx][Cz] = Open ? 0 : -1;
+    }
+  }
+  int Groups = 0;
+  for (int Cx = 0; Cx < CLEARING_CELLS; Cx++) {
+    for (int Cz = 0; Cz < CLEARING_CELLS; Cz++) {
+      if (Group[Cx][Cz] == 0) {
+        Groups++;
+        GroupCells[Groups] = FloodOpen(Group, Cx, Cz, Groups);
+      }
+    }
+  }
+  for (int Cx = 0; Cx < CLEARING_CELLS; Cx++) {
+    for (int Cz = 0; Cz < CLEARING_CELLS; Cz++) {
+      if (Group[Cx][Cz] <= 0 ||
+          GroupCells[Group[Cx][Cz]] < CLEARING_MIN_CELLS) {
+        continue;
+      }
+      for (int Dx = 0; Dx < CLEARING_CELL; Dx++) {
+        for (int Dz = 0; Dz < CLEARING_CELL; Dz++) {
+          int X = ((Cx + 1) * CLEARING_CELL) + Dx;
+          int Z = ((Cz + 1) * CLEARING_CELL) + Dz;
+          if (TalliedColumn(T, X, Z)) {
+            Work->Totals.Biomes[T->Biome[X][Z]].Clearing++;
+          }
+        }
+      }
+    }
+  }
+}
+
+static void TallyTile(SurfaceWork *Work, int TileX, int TileZ, uint64_t Seed) {
+  const SurfaceTile *T = &Work->Tile;
+  for (int X = 0; X < SURFACE_TILE; X++) {
+    for (int Z = 0; Z < SURFACE_TILE; Z++) {
+      if (TalliedColumn(T, X, Z)) {
+        TallyColumn(Work, X, Z);
+      }
+    }
+  }
+  TallyAnchors(Work, TileX, TileZ, Seed);
+  TallyClearings(Work);
 }
 
 static void ResetTile(SurfaceTile *T, int TileX, int TileZ, uint64_t Seed) {
@@ -476,7 +660,7 @@ static bool RunTiles(SurfaceWork *Work, int CenterX, int CenterZ, int Tiles) {
                               (TileZ / CHUNK_SIZE) + Cz);
         }
       }
-      TallyTile(Work);
+      TallyTile(Work, TileX, TileZ, Seed);
     }
   }
   free(Scratch);
@@ -524,6 +708,18 @@ static cJSON *BiomeArray(const SurfaceTotals *Tot) {
     cJSON_AddNumberToObject(Entry, "lowlandSnow", (double)B->LowlandSnow);
     cJSON_AddNumberToObject(Entry, "snowMountain",
                             (double)GetBiomeDef(Id)->SnowMountain);
+    cJSON_AddNumberToObject(Entry, "cliff", (double)B->Cliff);
+    cJSON_AddNumberToObject(Entry, "cliffCovered", (double)B->CliffCovered);
+    cJSON_AddNumberToObject(Entry, "clearing", (double)B->Clearing);
+    cJSON_AddNumberToObject(Entry, "anchors", (double)B->Anchors);
+    cJSON_AddNumberToObject(Entry, "anchorSnow", (double)B->AnchorSnow);
+    cJSON_AddNumberToObject(Entry, "anchorMountain", (double)B->AnchorMountain);
+    cJSON_AddNumberToObject(Entry, "anchorMountainSnow",
+                            (double)B->AnchorMountainSnow);
+    cJSON_AddNumberToObject(Entry, "anchorRock", (double)B->AnchorRock);
+    cJSON_AddNumberToObject(Entry, "anchorCliff", (double)B->AnchorCliff);
+    cJSON_AddNumberToObject(Entry, "anchorSteep", (double)B->AnchorSteep);
+    cJSON_AddNumberToObject(Entry, "anchorMaxSlope", (double)B->AnchorMaxSlope);
     cJSON_AddNumberToObject(Entry, "mountain",
                             B->MountainSum / (double)B->Land);
     cJSON_AddItemToArray(Array, Entry);
@@ -617,6 +813,7 @@ static cJSON *BuildReport(const SurfaceTotals *Tot, int Tiles,
     cJSON *Entry = cJSON_CreateObject();
     cJSON_AddNumberToObject(Entry, "lo", SLOPE_EDGES[Bin]);
     cJSON_AddItemToObject(Entry, "blocks", BlockCounts(Tot->Slope[Bin]));
+    cJSON_AddNumberToObject(Entry, "covered", (double)Tot->SlopeCovered[Bin]);
     cJSON_AddItemToArray(Slopes, Entry);
   }
   cJSON_AddItemToObject(Root, "slope", Slopes);

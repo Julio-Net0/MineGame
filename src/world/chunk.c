@@ -361,28 +361,16 @@ static float SlopeAt(const CubeCorners *Corners, int LocalX, int LocalY,
   float Fy = (float)(LocalY % DENSITY_CELL_Y) / (float)DENSITY_CELL_Y;
   float Fz = (float)(LocalZ % DENSITY_CELL_XZ) / (float)DENSITY_CELL_XZ;
   const float (*V)[DENSITY_CORNERS_Y][DENSITY_CORNERS_XZ] = Corners->Values;
-  float C0 = V[Cx][Cy][Cz];
-  float C1 = V[Cx + 1][Cy][Cz];
-  float C2 = V[Cx][Cy + 1][Cz];
-  float C3 = V[Cx + 1][Cy + 1][Cz];
-  float C4 = V[Cx][Cy][Cz + 1];
-  float C5 = V[Cx + 1][Cy][Cz + 1];
-  float C6 = V[Cx][Cy + 1][Cz + 1];
-  float C7 = V[Cx + 1][Cy + 1][Cz + 1];
-  float Gx = (((1.0F - Fy) * (1.0F - Fz) * (C1 - C0)) +
-              (Fy * (1.0F - Fz) * (C3 - C2)) + ((1.0F - Fy) * Fz * (C5 - C4)) +
-              (Fy * Fz * (C7 - C6))) /
-             (float)DENSITY_CELL_XZ;
-  float Gy = (((1.0F - Fx) * (1.0F - Fz) * (C2 - C0)) +
-              (Fx * (1.0F - Fz) * (C3 - C1)) + ((1.0F - Fx) * Fz * (C6 - C4)) +
-              (Fx * Fz * (C7 - C5))) /
-             (float)DENSITY_CELL_Y;
-  float Gz = (((1.0F - Fx) * (1.0F - Fy) * (C4 - C0)) +
-              (Fx * (1.0F - Fy) * (C5 - C1)) + ((1.0F - Fx) * Fy * (C6 - C2)) +
-              (Fx * Fy * (C7 - C3))) /
-             (float)DENSITY_CELL_XZ;
-  float Vertical = fabsf(Gy);
-  return (Vertical > 0.0F) ? sqrtf((Gx * Gx) + (Gz * Gz)) / Vertical : FLT_MAX;
+  float Cell[DENSITY_CELL_CORNERS] = {
+      [CELL_X0Y0Z0] = V[Cx][Cy][Cz],
+      [CELL_X1Y0Z0] = V[Cx + 1][Cy][Cz],
+      [CELL_X0Y1Z0] = V[Cx][Cy + 1][Cz],
+      [CELL_X1Y1Z0] = V[Cx + 1][Cy + 1][Cz],
+      [CELL_X0Y0Z1] = V[Cx][Cy][Cz + 1],
+      [CELL_X1Y0Z1] = V[Cx + 1][Cy][Cz + 1],
+      [CELL_X0Y1Z1] = V[Cx][Cy + 1][Cz + 1],
+      [CELL_X1Y1Z1] = V[Cx + 1][Cy + 1][Cz + 1]};
+  return TrilinearSlope(Cell, Fx, Fy, Fz);
 }
 
 // Flood field at the 2 x 3 x 2 lattice points around a cube (its bottom, top,

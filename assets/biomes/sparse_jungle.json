@@ -27,18 +27,25 @@
       "weight": 3
     }
   ],
+  "forestShare": 0.52,
+  "forestDensity": 0.8,
+  "clearingDensity": 0.15,
   "structureDensity": 0.25,
   "structures": [
     {
-      "prefab": "jungle_bush",
-      "weight": 4
+      "prefab": "jungle_big",
+      "weight": 2
     },
     {
-      "prefab": "jungle_big",
-      "weight": 1
+      "prefab": "jungle_bush",
+      "weight": 3
     },
     {
       "prefab": "acacia",
+      "weight": 1
+    },
+    {
+      "prefab": "oak_medium",
       "weight": 1
     }
   ]

@@ -21,6 +21,10 @@
 //     underwater block (gravel on slopes); river and lake banks the river bed.
 //   - Patches: up to MAX_BIOME_SURFACE_PATCHES blocks replace the surface
 //     block on area shares a biome declares, drawn from two patch noises.
+//   - Trees: a foliage field, uniform in [0, 1] and lowered by the
+//     mountainness, draws forest patches on the area share a biome declares;
+//     a tree needs ground no steeper than the biome allows that the rules
+//     leave under soil, and thins out towards the mountain snow line.
 //
 // Every input is a pure function of (X, Z, Seed) and the lattice: the chunk
 // fill reads the corner values its column entry stores, the LOD and the tools
@@ -115,5 +119,24 @@ bool SurfaceIsPatchBlock(const BiomeType *Biome, int BlockId);
 
 // The snow block the rules place, for tools.
 int SurfaceSnowBlockId(void);
+
+// The chance that a feature candidate at block column (X, Z) of Biome grows a
+// tree: the biome's forestDensity inside its forest patches, clearingDensity
+// outside, blended over the patch edge; the trees' weight share of
+// structureDensity for a biome without forest keys.
+float SurfaceTreeDensity(const BiomeType *Biome, const SurfaceColumn *Column,
+                         int X, int Z, uint64_t Seed);
+
+// The share of trees the ground block at SurfaceY, whose terrain slope is
+// Slope, keeps: none above the biome's treeMaxSlope on the lattice, on a steep
+// block, on bare rock or, on the mountains, on snow; fewer towards that slope
+// limit and, below the mountain snow line, over the treeline margin.
+float SurfaceTreeKeep(const BiomeType *Biome, const SurfaceColumn *Column,
+                      int SurfaceY, int WaterLevel, float Slope);
+
+// Whether a tree stands there, Roll in [0, 1) deciding which of the thinned
+// trees stay.
+bool SurfaceTreeGround(const BiomeType *Biome, const SurfaceColumn *Column,
+                       int SurfaceY, int WaterLevel, float Slope, float Roll);
 
 #endif

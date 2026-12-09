@@ -100,6 +100,8 @@ typedef struct {
 typedef struct {
   int PrefabIndex;
   int Weight;
+  // The prefab has a canopy: the forest keys roll it, not StructureDensity.
+  bool Tree;
 } BiomeStructureEntry;
 
 // A biome definition with palette block names already resolved to registry ids
@@ -133,11 +135,23 @@ typedef struct {
   // Optional structure set: weighted prefabs stamped on this biome's surface by
   // the feature pass. StructureCount 0 leaves the biome bare. StructureDensity
   // is the fraction of eligible candidate columns that receive a structure, in
-  // [0, 1].
+  // [0, 1], shared among the entries by weight.
   BiomeStructureEntry Structures[MAX_BIOME_STRUCTURES];
   int StructureCount;
   int StructureTotalWeight;
   float StructureDensity;
+  // Summed weight of the tree entries.
+  int TreeWeight;
+  // Forest keys (world/surface_rules.h): on ForestShare of the biome's area a
+  // candidate column grows a tree with chance ForestDensity, on the rest with
+  // ClearingDensity. Without them (HasForest false) the trees keep their
+  // weight share of StructureDensity everywhere.
+  bool HasForest;
+  float ForestShare;
+  float ForestDensity;
+  float ClearingDensity;
+  // Steepest lattice slope (horizontal over vertical) a tree stands on.
+  float TreeMaxSlope;
   // Floor of the snow rule's mountain context on this biome's ground, in
   // [0, 1]: 1 gives the biome the mountain snow line off the mountains too
   // (world/surface_rules.h).

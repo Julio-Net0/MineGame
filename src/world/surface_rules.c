@@ -70,6 +70,19 @@ typedef struct {
   float BankHigh;
   // Patch edge dither, in patch noise units.
   float PatchDither;
+  // Forest patches: the foliage field less FoliageMountain times the
+  // mountainness, against 1 - forestShare, blended over FoliageRamp.
+  float FoliageRamp;
+  float FoliageMountain;
+  // Trees thin out from TreeSlopeFade times the biome's treeMaxSlope to none
+  // at that limit, on the steeper of the lattice and the block slope.
+  float TreeSlopeFade;
+  // The treeline acts in its own mountain context, smoothstep(TreelineStart,
+  // TreelineFull, mountainness): there no tree stands on snow, and below the
+  // mountain snow line the trees thin out over TreelineMargin of temperature.
+  float TreelineStart;
+  float TreelineFull;
+  float TreelineMargin;
 } SurfaceParams;
 
 typedef struct {
@@ -80,6 +93,10 @@ typedef struct {
   int SandBlockId;
   NoiseFieldDesc PatchDesc;
   NoiseField PatchFields[2];
+  NoiseFieldDesc FoliageDesc;
+  NoiseField FoliageField;
+  // Maps the foliage noise to a uniform value, so a threshold is an area share.
+  NoiseCdfTable FoliageCdf;
   bool Underground[BIOME_REGISTRY_SIZE];
   // Per biome and patch slot: slot 0 above, slot 1 below the threshold of
   // patch noise A, slot 2 above that of patch noise B.
@@ -91,6 +108,7 @@ static const float DITHER_SPAN = 2.0F;
 
 static const uint64_t PATCH_SALTS[2] = {0x5C2FACE000000001ULL,
                                         0x5C2FACE000000002ULL};
+#define FOLIAGE_SALT 0x5C2FACE000000003ULL
 #define DITHER_SALT 0x5C2FACED17E20001ULL
 #define DITHER_MASK 0xFFFFULL
 #define DITHER_SCALE 65536.0F
@@ -109,8 +127,17 @@ static void DefinePatchFields(SurfaceState *State) {
   }
 }
 
+static void DefineFoliageField(SurfaceState *State) {
+  if (!NoiseFieldDefine(&State->FoliageField, &State->FoliageDesc,
+                        FOLIAGE_SALT)) {
+    LogError("SURFACE: noise field table is full; foliage noise samples as 0");
+  }
+}
+
 void InitSurfaceRules(void) {
   const int PATCH_WAVELENGTH = 32;
+  const int FOLIAGE_WAVELENGTH = 384;
+  const int FOLIAGE_OCTAVES = 3;
   SurfaceState *State = GetSurfaceState();
   State->Loaded = false;
   State->SnowBlockId = -1;
@@ -125,6 +152,11 @@ void InitSurfaceRules(void) {
   State->PatchFields[0] = NOISE_FIELD_INVALID;
   State->PatchFields[1] = NOISE_FIELD_INVALID;
   DefinePatchFields(State);
+  Desc.Octaves = FOLIAGE_OCTAVES;
+  Desc.Wavelength = FOLIAGE_WAVELENGTH;
+  State->FoliageDesc = Desc;
+  State->FoliageField = NOISE_FIELD_INVALID;
+  DefineFoliageField(State);
 }
 
 static float ReadNumber(const cJSON *Object, const char *Key, float Fallback) {
@@ -148,6 +180,8 @@ static void ParseParams(const cJSON *Json, SurfaceParams *Out) {
   const cJSON *Snow = cJSON_GetObjectItemCaseSensitive(Json, "snow");
   const cJSON *Shore = cJSON_GetObjectItemCaseSensitive(Json, "shore");
   const cJSON *Mountain = cJSON_GetObjectItemCaseSensitive(Json, "mountain");
+  const cJSON *Foliage = cJSON_GetObjectItemCaseSensitive(Json, "foliage");
+  const cJSON *Treeline = cJSON_GetObjectItemCaseSensitive(Json, "treeline");
   *Out = (SurfaceParams){
       .SoilJitter = ReadNumber(Soil, "jitter", 0.0F),
       .SoilMountain = ReadNumber(Soil, "mountain", 0.0F),
@@ -177,19 +211,30 @@ static void ParseParams(const cJSON *Json, SurfaceParams *Out) {
       .ShoreSlope = ReadNumber(Shore, "slope", 0.0F),
       .BankLow = ReadNumber(Shore, "bankLow", 0.0F),
       .BankHigh = ReadNumber(Shore, "bankHigh", 0.0F),
-      .PatchDither = ReadNumber(Json, "patchDither", 0.0F)};
+      .PatchDither = ReadNumber(Json, "patchDither", 0.0F),
+      .FoliageRamp = ReadNumber(Foliage, "ramp", 0.0F),
+      .FoliageMountain = ReadNumber(Foliage, "mountain", 0.0F),
+      .TreeSlopeFade = ReadNumber(Foliage, "slopeFade", 1.0F),
+      .TreelineStart = ReadNumber(Treeline, "start", 0.0F),
+      .TreelineFull = ReadNumber(Treeline, "full", 0.0F),
+      .TreelineMargin = ReadNumber(Treeline, "margin", 0.0F)};
+}
+
+// Sampling of the value distributions the shares are read through.
+static NoiseCdfSampling ShareSampling(void) {
+  const int CDF_SEEDS = 4;
+  const int CDF_SAMPLES = 16384;
+  const int64_t CDF_SPAN = 1 << 20;
+  return (NoiseCdfSampling){.FirstSeed = 1,
+                            .Seeds = CDF_SEEDS,
+                            .SamplesPerSeed = CDF_SAMPLES,
+                            .Span = CDF_SPAN};
 }
 
 // Patch thresholds from each biome's declared shares, through the patch
 // noise's value distribution.
 static bool BuildPatchThresholds(SurfaceState *State) {
-  const int CDF_SEEDS = 4;
-  const int CDF_SAMPLES = 16384;
-  const int64_t CDF_SPAN = 1 << 20;
-  NoiseCdfSampling Sampling = {.FirstSeed = 1,
-                               .Seeds = CDF_SEEDS,
-                               .SamplesPerSeed = CDF_SAMPLES,
-                               .Span = CDF_SPAN};
+  NoiseCdfSampling Sampling = ShareSampling();
   NoiseCdfTable *Table = (NoiseCdfTable *)malloc(sizeof(NoiseCdfTable));
   if (Table == NULL || !NoiseCdfBuild(Table, &State->PatchDesc, &Sampling)) {
     free(Table);
@@ -230,13 +275,21 @@ void LoadSurfaceRules(const char *FilePath) {
     ReadNoiseFieldDesc(Noise, &State->PatchDesc, FilePath);
     DefinePatchFields(State);
   }
+  const cJSON *Foliage = cJSON_GetObjectItemCaseSensitive(
+      cJSON_GetObjectItemCaseSensitive(Json, "foliage"), "noise");
+  if (cJSON_IsObject(Foliage) != 0) {
+    ReadNoiseFieldDesc(Foliage, &State->FoliageDesc, FilePath);
+    DefineFoliageField(State);
+  }
   State->SnowBlockId = ReadBlock(Json, "snowBlock", "snow_block", FilePath);
   State->ShoreSlopeBlockId =
       ReadBlock(Json, "shoreSlopeBlock", "gravel", FilePath);
   State->SandBlockId = ReadBlock(Json, "bankBlock", "Sand", FilePath);
   cJSON_Delete(Json);
+  NoiseCdfSampling Sampling = ShareSampling();
   if (State->SnowBlockId < 0 || State->ShoreSlopeBlockId < 0 ||
-      State->SandBlockId < 0 || !BuildPatchThresholds(State)) {
+      State->SandBlockId < 0 || !BuildPatchThresholds(State) ||
+      !NoiseCdfBuild(&State->FoliageCdf, &State->FoliageDesc, &Sampling)) {
     LogError("SURFACE: %s rejected; the palette stays per biome", FilePath);
     return;
   }
@@ -377,15 +430,19 @@ static int SoilDepth(const SurfaceParams *P, const BiomeType *Biome,
   return (Soil > Biome->SubsurfaceDepth) ? Biome->SubsurfaceDepth : Soil;
 }
 
+// The cell temperature moved by the lapse to the block's height.
+static float TemperatureAt(const SurfaceColumn *Column, int SurfaceY) {
+  return Column->Temperature + ClimateLapseDrop(Column->Elevation) -
+         ClimateLapseDrop((float)SurfaceY);
+}
+
 // Slope is the ground's slope there: the steeper of the lattice and the block.
 static bool SnowAt(const SurfaceParams *P, const BiomeType *Biome,
                    const SurfaceColumn *Column, int SurfaceY, float Slope) {
   if (Slope >= P->SnowMaxSlope) {
     return false;
   }
-  float Temperature = Column->Temperature +
-                      ClimateLapseDrop(Column->Elevation) -
-                      ClimateLapseDrop((float)SurfaceY);
+  float Temperature = TemperatureAt(Column, SurfaceY);
   float Mountain = fmaxf(MountainFactor(P, Column), Biome->SnowMountain);
   float Margin =
       P->SnowLine + (P->SnowMountainLine * Mountain) - Temperature;
@@ -504,3 +561,62 @@ bool SurfaceIsPatchBlock(const BiomeType *Biome, int BlockId) {
 }
 
 int SurfaceSnowBlockId(void) { return GetSurfaceState()->SnowBlockId; }
+
+float SurfaceTreeDensity(const BiomeType *Biome, const SurfaceColumn *Column,
+                         int X, int Z, uint64_t Seed) {
+  const float HALF = 0.5F;
+  if (Biome->TreeWeight <= 0) {
+    return 0.0F;
+  }
+  const SurfaceState *State = GetSurfaceState();
+  if (!Biome->HasForest || !State->Loaded) {
+    return Biome->StructureDensity * (float)Biome->TreeWeight /
+           (float)Biome->StructureTotalWeight;
+  }
+  const SurfaceParams *P = &State->Params;
+  double Value =
+      NoiseSampleGrad2D(State->FoliageField, Seed, X, Z, 0.0, 0.0).Value;
+  float Foliage = (float)NoiseCdfToUniform(&State->FoliageCdf, Value) -
+                  (P->FoliageMountain * Column->Mountain);
+  float Edge = 1.0F - Biome->ForestShare;
+  float Forest = SmoothStep(Edge - (HALF * P->FoliageRamp),
+                            Edge + (HALF * P->FoliageRamp), Foliage);
+  return Biome->ClearingDensity +
+         ((Biome->ForestDensity - Biome->ClearingDensity) * Forest);
+}
+
+float SurfaceTreeKeep(const BiomeType *Biome, const SurfaceColumn *Column,
+                      int SurfaceY, int WaterLevel, float Slope) {
+  if (Column->Slope > Biome->TreeMaxSlope ||
+      Slope > GetBiomeParams()->SteepSlope) {
+    return 0.0F;
+  }
+  const SurfaceState *State = GetSurfaceState();
+  if (!State->Loaded || State->Underground[Biome->Id]) {
+    return 1.0F;
+  }
+  int Block = SurfaceRuleBlock(Biome, Column, 0, SurfaceY, WaterLevel, Slope);
+  if (Block == SURFACE_RULE_ROCK) {
+    return 0.0F;
+  }
+  // The mountainness alone, without the biome's snow floor: a snowy forest
+  // off the mountains keeps its trees.
+  const SurfaceParams *P = &State->Params;
+  float Mountain =
+      SmoothStep(P->TreelineStart, P->TreelineFull, Column->Mountain);
+  float Thin = 1.0F;
+  if (Block != State->SnowBlockId) {
+    float Line =
+        P->SnowLine + (P->SnowMountainLine * MountainFactor(P, Column));
+    Thin = SmoothStep(0.0F, P->TreelineMargin,
+                      Line + P->TreelineMargin - TemperatureAt(Column, SurfaceY));
+  }
+  float Hillside = SmoothStep(P->TreeSlopeFade * Biome->TreeMaxSlope,
+                              Biome->TreeMaxSlope, fmaxf(Column->Slope, Slope));
+  return (1.0F - Hillside) * (1.0F - (Mountain * Thin));
+}
+
+bool SurfaceTreeGround(const BiomeType *Biome, const SurfaceColumn *Column,
+                       int SurfaceY, int WaterLevel, float Slope, float Roll) {
+  return Roll < SurfaceTreeKeep(Biome, Column, SurfaceY, WaterLevel, Slope);
+}

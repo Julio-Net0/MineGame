@@ -37,15 +37,22 @@
       "weight": 2
     }
   ],
+  "forestShare": 0.88,
+  "forestDensity": 0.97,
+  "clearingDensity": 0.05,
   "structureDensity": 0.75,
   "structures": [
     {
-      "prefab": "spruce_tall",
+      "prefab": "spruce_large",
       "weight": 5
     },
     {
+      "prefab": "spruce_tall",
+      "weight": 3
+    },
+    {
       "prefab": "spruce_small",
-      "weight": 2
+      "weight": 1
     },
     {
       "prefab": "boulder_mossy",

@@ -637,33 +637,36 @@ EXPECTED_RENDERED: dict[int, dict[int, dict[str, int]]] = {
     # Version 16 (sub-biomes, 5 x 5 tint blend): no sub-biome reached the
     # regression poses, so every count equalled version 15.
     # Version 17 (surface rules): the relief and trees are version 16's.
-    17: {
+    # Version 18 (foliage field, forest patches, larger crowns): the closed
+    # canopies and clearings change what the sight lines cross; the relief is
+    # version 17's.
+    18: {
         8: {
-            "spawn": 199,
-            "far": 134,
-            "after_ticks": 134,
+            "spawn": 212,
+            "far": 137,
+            "after_ticks": 137,
             "landed": 32,
-            "after_walk": 175,
+            "after_walk": 187,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
         },
         16: {
-            "spawn": 635,
-            "far": 191,
-            "after_ticks": 191,
+            "spawn": 679,
+            "far": 194,
+            "after_ticks": 194,
             "landed": 64,
-            "after_walk": 1666,
+            "after_walk": 1706,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
         },
         32: {
-            "spawn": 2856,
-            "far": 191,
-            "after_ticks": 191,
+            "spawn": 3131,
+            "far": 194,
+            "after_ticks": 194,
             "landed": 64,
-            "after_walk": 2880,
+            "after_walk": 3149,
             "after_break": 2,
             "after_place": 2,
             "after_jump": 2,
@@ -1116,7 +1119,45 @@ FOREST_BIOMES = (
 # biomes and on at least surfaceLiftedSnowMin of that ground of every biome
 # with a snowMountain floor, and patch blocks on some ground of every biome
 # that declares patches.
+# Version 18 (foliage field, forest patches and clearings, tree slope limit and
+# treeline, larger oak, birch and spruce crowns): the biome map and the ground
+# blocks are version 17's. The same statement adds the canopy gates: leaves over
+# forestDenseCover of the dense forest biomes' land and forestOpenCover of the
+# open ones', clearings (groups of at least 13 open 8-block cells, a
+# 32-block disc, each at most a quarter under a canopy) on at least
+# forestClearingMin of the dense forest land, Plains and Savanna together inside
+# forestWoodlotCover, Meadow at most forestMeadowCoverMax, at most
+# forestCliffCoverMax of the ground steeper than 1.4 under a canopy, no tree
+# anchored above its biome's treeMaxSlope, and at most forestMountainSnowMax of
+# the trees at mountainness 0.3 and above on snow.
 WORLDGEN_THRESHOLDS: dict[int, dict[str, Any]] = {
+    18: {
+        "biomeMinDistinct": 40,
+        "biomeMaxLandShare": 0.25,
+        "biomeMinFamilyMatch": 0.9,
+        "modifierBiomes": ("Badlands", "Stony Peaks", "Desert"),
+        "modifierMinAgreement": 0.95,
+        "riverRidgeShareReported": 0.19,
+        "snowLandShareMax": 0.18,
+        "forestLandShareMin": 0.2,
+        "surfaceSteepRockMin": 0.8,
+        "surfaceSteepSoilMax": 0.15,
+        "surfaceFlatRockMax": 0.03,
+        "surfacePavementMax": 0.006,
+        "surfaceSnowMin": 0.05,
+        "surfaceSnowMax": 0.25,
+        "surfaceLowlandSnowMax": 0.005,
+        "surfacePeakSnowMin": 0.65,
+        "surfaceLiftedSnowMin": 0.85,
+        "surfacePatchBiomes": ("Taiga", "Savanna"),
+        "forestDenseCover": (0.55, 0.8),
+        "forestOpenCover": (0.25, 0.5),
+        "forestClearingMin": 0.1,
+        "forestWoodlotCover": (0.05, 0.15),
+        "forestMeadowCoverMax": 0.03,
+        "forestCliffCoverMax": 0.05,
+        "forestMountainSnowMax": 0.01,
+    },
     17: {
         "biomeMinDistinct": 40,
         "biomeMaxLandShare": 0.25,
@@ -1266,6 +1307,14 @@ SURFACE_PEAK_BIOMES = frozenset(("Snowy Slopes", "Grove", "Jagged Peaks", "Froze
 # The tool's lowland: mountainness below 0.1 and lapse-corrected temperature
 # from this value, where the ground must hold no snow.
 SURFACE_LOWLAND_TEMPERATURE = 0.125
+# Forest cover classes of the canopy gates: closed forests grown in foliage
+# patches with clearings, open forests, and the open land with woodlots.
+FOREST_DENSE_BIOMES = (
+    "Forest", "Birch Forest", "Taiga", "Old Growth Taiga", "Dark Forest", "Snowy Taiga", "Jungle",
+    "Mangrove Swamp",
+)
+FOREST_OPEN_BIOMES = ("Sparse Jungle", "Grove", "Swamp")
+FOREST_WOODLOT_BIOMES = ("Plains", "Savanna")
 
 
 def surface_class(block: str) -> str:
@@ -1361,6 +1410,62 @@ def verify_surface(out_dir: Path, limits: dict[str, Any]) -> None:
             biome is None or biome["patch"] > 0,
             f"worldgen: {name} shows no patch block on {biome['land'] if biome else 0} land columns",
         )
+    if "forestDenseCover" in limits:
+        verify_forest(report, biomes, limits)
+
+
+def forest_share(biomes: dict[str, Any], names: tuple[str, ...], part: str, whole: str) -> tuple[float, int]:
+    total = sum(biomes[name][whole] for name in names if name in biomes)
+    return sum(biomes[name][part] for name in names if name in biomes) / max(total, 1), total
+
+
+def verify_forest(report: dict[str, Any], biomes: dict[str, Any], limits: dict[str, Any]) -> None:
+    for label, names, key in (
+        ("dense forest", FOREST_DENSE_BIOMES, "forestDenseCover"),
+        ("open forest", FOREST_OPEN_BIOMES, "forestOpenCover"),
+    ):
+        low, high = limits[key]
+        cover, land = forest_share(biomes, names, "covered", "land")
+        require(land > 0, f"worldgen: no {label} biome in the surface statistics")
+        require(
+            low <= cover <= high,
+            f"worldgen: canopy over {cover:.3f} of the {label} biomes' land, outside {low}..{high}",
+        )
+    clearing, _ = forest_share(biomes, FOREST_DENSE_BIOMES, "clearing", "land")
+    require(
+        clearing >= limits["forestClearingMin"],
+        f"worldgen: clearings on {clearing:.3f} of the dense forest land, below {limits['forestClearingMin']}",
+    )
+    # Together: the sample holds a few foliage wavelengths of each at most, so
+    # one biome alone may sit in a single patch or clearing.
+    low, high = limits["forestWoodlotCover"]
+    cover, land = forest_share(biomes, FOREST_WOODLOT_BIOMES, "covered", "land")
+    require(
+        land == 0 or low <= cover <= high,
+        f"worldgen: canopy over {cover:.3f} of Plains and Savanna, outside {low}..{high}",
+    )
+    meadow, _ = forest_share(biomes, ("Meadow",), "covered", "land")
+    require(
+        meadow <= limits["forestMeadowCoverMax"],
+        f"worldgen: canopy over {meadow:.3f} of Meadow, above {limits['forestMeadowCoverMax']}",
+    )
+    cliffs = [band for band in report["slope"] if band["lo"] >= SURFACE_STEEP_SLOPE - 1e-6]
+    cliff_land = sum(sum(band["blocks"].values()) for band in cliffs)
+    cliff_cover = sum(band["covered"] for band in cliffs) / max(cliff_land, 1)
+    require(
+        cliff_cover <= limits["forestCliffCoverMax"],
+        f"worldgen: canopy over {cliff_cover:.3f} of the ground steeper than {SURFACE_STEEP_SLOPE}, "
+        f"above {limits['forestCliffCoverMax']}",
+    )
+    steep_anchors = sum(biome["anchorSteep"] for biome in biomes.values())
+    require(steep_anchors == 0, f"worldgen: {steep_anchors} tree(s) anchored above their biome's treeMaxSlope")
+    mountain = sum(biome["anchorMountain"] for biome in biomes.values())
+    mountain_snow = sum(biome["anchorMountainSnow"] for biome in biomes.values())
+    require(
+        mountain_snow <= limits["forestMountainSnowMax"] * max(mountain, 1),
+        f"worldgen: {mountain_snow} of {mountain} trees at mountainness 0.3 and above stand on snow, "
+        f"above {limits['forestMountainSnowMax']}",
+    )
 
 
 def verify_worldgen(out_dir: Path, _run_log: str, render_distance: int) -> None:
@@ -1479,7 +1584,8 @@ EXPECTED_TRANSLUCENT_VERTICES_MAX: dict[int, dict[int, int]] = {
     # Version 16 blends water tints over 5 x 5 biome cells, which moves where
     # the shelf's translucent quads split: 2900 / 7376 / 38920.
     # Version 17 (surface rules) leaves the open-ocean shelf as version 16.
-    17: {
+    # Version 18 (forests) measures the same 2900 / 7376 / 38920.
+    18: {
         # Calibrated over the continental shelf of translucent.mgs (water about
         # 50 deep, coast about 1k blocks away). R=8 and R=16 keep the small
         # slack the version 6 ceilings had for quads at the cylinder's outer

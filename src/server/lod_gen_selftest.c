@@ -198,6 +198,16 @@ static const AgreementMinimums AGREEMENT_MINIMUMS[] = {
      .Surface = {0.0, 94.0, 92.0, 88.0},
      .TreeOccupancy = {0.0, 97.0, 95.5, 94.0},
      .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
+    // The foliage field (B5b) grows forest patches of larger crowns: twice the
+    // leaf voxels around the spawn, canopy IoU 84.5 / 90.3 / 79.7% (version 17
+    // 81.7 / 87.2 / 75.9%), surface as in version 17.
+    {.Version = 18,
+     .Occupancy = {0.0, 95.0, 95.0, 95.0},
+     .TopExact = {0.0, 95.0, 95.0, 90.0},
+     .TopNear = {0.0, 98.0, 98.0, 98.0},
+     .Surface = {0.0, 94.0, 92.0, 88.0},
+     .TreeOccupancy = {0.0, 97.0, 95.5, 94.0},
+     .CanopyIou = {0.0, 50.0, 40.0, 25.0}},
 };
 
 static const AgreementMinimums *FindAgreementMinimums(void) {
@@ -938,6 +948,134 @@ static bool TestSyntheticCanopies(LodGenScratch *Scratch, Collected *Work,
   return true;
 }
 
+// --- canopy seam -------------------------------------------------------------
+
+// Forest biomes whose canopy share must match across the stamped / tinted
+// ring, and the coarse columns sampled per side around each one's interior.
+static const char *const SEAM_BIOMES[] = {
+    "Forest",        "Birch Forest", "Taiga",  "Old Growth Taiga",
+    "Dark Forest",   "Snowy Taiga",  "Jungle", "Mangrove Swamp",
+    "Sparse Jungle", "Grove",        "Swamp"};
+enum { SEAM_COLUMNS = 3, SEAM_MIN_LAND = 128 };
+// Shares agree within 10% of the stamped one, or 2 points where it is nearly
+// bare and a handful of voxels decide it.
+static const float SEAM_TOLERANCE = 0.10F;
+static const float SEAM_FLOOR = 0.02F;
+
+typedef struct {
+  int Land;
+  int Canopy;
+} ShareCount;
+
+// Land voxel columns of the biome in the collected column and those whose
+// visible top is a leaf.
+static void CountShare(const Collected *In, int Level, int X, int Z,
+                       int BiomeId, uint64_t Seed, ShareCount *Out) {
+  if (In->Count == 0) {
+    return;
+  }
+  int Low = In->Y[0] * LOD_SECTION_SIZE;
+  int High = (In->Y[In->Count - 1] * LOD_SECTION_SIZE) + LOD_SECTION_SIZE - 1;
+  BlockID Ice = TerrainIceBlockId();
+  int Step = 1 << Level;
+  for (int I = 0; I < LOD_SECTION_SIZE; I++) {
+    for (int K = 0; K < LOD_SECTION_SIZE; K++) {
+      int CentreX = (((X * LOD_SECTION_SIZE) + I) * Step) + (Step / 2);
+      int CentreZ = (((Z * LOD_SECTION_SIZE) + K) * Step) + (Step / 2);
+      if (SampleBiomeAt(CentreX, GetTerrainTop(CentreX, CentreZ, Seed), CentreZ,
+                        Seed, NULL) != BiomeId) {
+        continue;
+      }
+      LodClass Top = LOD_CLASS_AIR;
+      bool Wet = false;
+      for (int Y = Low; Y <= High; Y++) {
+        LodVoxel Voxel = LOD_VOXEL_AIR;
+        (void)CollectedVoxel(In, I, Y, K, &Voxel);
+        LodClass Class = VoxelClass(Voxel);
+        Wet = Wet || Class == LOD_CLASS_WATER || LodVoxelBlock(Voxel) == Ice;
+        Top = Class == LOD_CLASS_AIR ? Top : Class;
+      }
+      if (!Wet) {
+        Out->Land++;
+        Out->Canopy += Top == LOD_CLASS_LEAVES ? 1 : 0;
+      }
+    }
+  }
+}
+
+static float ShareOf(const ShareCount *Count) {
+  return Count->Land > 0 ? (float)Count->Canopy / (float)Count->Land : 0.0F;
+}
+
+// The last stamped level and the first tinted one show a canopy on the same
+// share of each forest biome's land, so the ring between them does not change
+// how wooded the land looks.
+static bool TestCanopySeam(LodGenScratch *Scratch, Collected *Work,
+                           const SpawnPoint *Spawn, uint64_t Seed) {
+  int Stamped = CANOPY_STAMPED_LEVELS;
+  int Tinted = CANOPY_STAMPED_LEVELS + 1;
+  int Ratio = 1 << (Tinted - Stamped);
+  bool Passed = true;
+  int Measured = 0;
+  for (size_t Idx = 0; Idx < sizeof(SEAM_BIOMES) / sizeof(SEAM_BIOMES[0]);
+       Idx++) {
+    int CentreX = 0;
+    int CentreZ = 0;
+    int BiomeId = FindBiomeByName(SEAM_BIOMES[Idx]);
+    if (BiomeId < 0 ||
+        !FindBiomeInterior(SEAM_BIOMES[Idx], Spawn, Seed, -INFINITY, INFINITY,
+                           &CentreX, &CentreZ)) {
+      LogInfo("LOD_TEST: canopy seam %s: not within reach", SEAM_BIOMES[Idx]);
+      continue;
+    }
+    ShareCount Coarse = {0};
+    ShareCount Fine = {0};
+    int BaseX = LodFloorShift(CentreX, 4 + Tinted) - (SEAM_COLUMNS / 2);
+    int BaseZ = LodFloorShift(CentreZ, 4 + Tinted) - (SEAM_COLUMNS / 2);
+    for (int Dx = 0; Dx < SEAM_COLUMNS; Dx++) {
+      for (int Dz = 0; Dz < SEAM_COLUMNS; Dz++) {
+        Generate(Scratch, Work, Tinted, BaseX + Dx, BaseZ + Dz, Seed);
+        CountShare(Work, Tinted, BaseX + Dx, BaseZ + Dz, BiomeId, Seed,
+                   &Coarse);
+      }
+    }
+    for (int Dx = 0; Dx < SEAM_COLUMNS * Ratio; Dx++) {
+      for (int Dz = 0; Dz < SEAM_COLUMNS * Ratio; Dz++) {
+        int FineX = (BaseX * Ratio) + Dx;
+        int FineZ = (BaseZ * Ratio) + Dz;
+        Generate(Scratch, Work, Stamped, FineX, FineZ, Seed);
+        CountShare(Work, Stamped, FineX, FineZ, BiomeId, Seed, &Fine);
+      }
+    }
+    float FineShare = ShareOf(&Fine);
+    float CoarseShare = ShareOf(&Coarse);
+    LogInfo("LOD_TEST: canopy seam %s at (%d, %d): L%d %.1f%% of %d land "
+            "voxels, L%d %.1f%% of %d",
+            SEAM_BIOMES[Idx], CentreX, CentreZ, Stamped, FineShare * PERCENT,
+            Fine.Land, Tinted, CoarseShare * PERCENT, Coarse.Land);
+    if (Coarse.Land < SEAM_MIN_LAND) {
+      continue;
+    }
+    Measured++;
+    char Text[CHECK_TEXT_CHARS];
+    (void)snprintf(Text, sizeof(Text),
+                   "%s canopy share L%d within %.0f%% of L%d", SEAM_BIOMES[Idx],
+                   Tinted, SEAM_TOLERANCE * PERCENT, Stamped);
+    Passed = Check(fabsf(CoarseShare - FineShare) <=
+                       fmaxf(SEAM_TOLERANCE * FineShare, SEAM_FLOOR),
+                   Text) &&
+             Passed;
+  }
+  if (!Check(Measured > 0, "a forest biome measured across the canopy seam") ||
+      !Passed) {
+    return false;
+  }
+  LogInfo(
+      "LOD_TEST: ok canopy share across the L%d / L%d seam on %d forest biomes",
+      Stamped, Tinted, Measured);
+  return true;
+}
+
 // --- synthetic light ----------------------------------------------------------
 
 typedef struct {
@@ -1216,6 +1354,7 @@ bool RunLodGenSelfTest(void) {
                 TestHierarchy(Scratch, &Work, Children, &Spawn, Seed) &&
                 TestSyntheticPrecedence(&Spawn, Seed) &&
                 TestSyntheticCanopies(Scratch, &Work, &Spawn, Seed) &&
+                TestCanopySeam(Scratch, &Work, &Spawn, Seed) &&
                 TestSyntheticLight(Scratch, &Work, &Spawn, Seed) &&
                 TestAgreement(Scratch, &Work, &Spawn, Seed);
   free(Work.Voxels);

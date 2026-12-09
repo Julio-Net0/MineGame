@@ -16,15 +16,22 @@
   "grassTint": [128, 180, 151],
   "foliageTint": [96, 161, 123],
   "previewColor": [200, 225, 215],
+  "forestShare": 0.78,
+  "forestDensity": 0.92,
+  "clearingDensity": 0.1,
   "structureDensity": 0.35,
   "structures": [
     {
       "prefab": "spruce_small",
-      "weight": 2
+      "weight": 1
     },
     {
       "prefab": "spruce_tall",
-      "weight": 1
+      "weight": 2
+    },
+    {
+      "prefab": "spruce_large",
+      "weight": 2
     }
   ]
 }

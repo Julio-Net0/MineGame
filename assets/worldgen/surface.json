@@ -46,5 +46,30 @@
     "lacunarity": 2.0,
     "gain": 0.5
   },
-  "patchDither": 0.03
+  "patchDither": 0.03,
+  "foliage": {
+    "noise": {
+      "kind": "gradient",
+      "fractal": "fbm",
+      "octaves": 3,
+      "wavelength": 384,
+      "lacunarity": 2.0,
+      "gain": 0.5,
+      "warp": {
+        "amplitude": 48,
+        "wavelength": 160,
+        "octaves": 2,
+        "lacunarity": 2.0,
+        "gain": 0.5
+      }
+    },
+    "ramp": 0.08,
+    "mountain": 0.3,
+    "slopeFade": 0.5
+  },
+  "treeline": {
+    "start": 0.2,
+    "full": 0.3,
+    "margin": 0.03
+  }
 }

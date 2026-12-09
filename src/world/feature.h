@@ -4,6 +4,7 @@
 #include "world/biome.h"
 #include "world/chunk.h"
 #include "world/prefab.h"
+#include "world/surface_rules.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -46,13 +47,25 @@ enum {
 void FeatureCellCandidate(int CellX, int CellZ, uint64_t Seed, int *OutX,
                           int *OutZ);
 
+// The ground under a candidate column: its surface rule inputs, its terrain
+// top, its water level and the terrain slope at the top block.
+typedef struct {
+  const SurfaceColumn *Column;
+  int Surface;
+  int WaterLevel;
+  float Slope;
+} FeatureGround;
+
 // The structure the feature pass would stamp at candidate column (WorldX,
 // WorldZ) if Biome is the column's surface biome and its terrain qualifies:
-// the pass's own density and weighted prefab rolls. NULL when the density roll
-// misses or the biome places nothing. Terrain checks (sea level, ground
-// thickness) are the caller's. Pure and thread-safe.
+// the pass's own density and weighted prefab rolls, a tree taking the forest
+// density of its place (SurfaceTreeDensity) and the ground a tree stands on
+// (SurfaceTreeGround). NULL when the density roll misses, the biome places
+// nothing or the ground rejects the tree. The other terrain checks (sea
+// level, ground thickness) are the caller's. Pure and thread-safe.
 const Prefab *FeatureRollStructure(int WorldX, int WorldZ,
-                                   const BiomeType *Biome, uint64_t Seed);
+                                   const BiomeType *Biome,
+                                   const FeatureGround *Ground, uint64_t Seed);
 
 struct ColumnCache;
 void PlaceChunkFeatures(Chunk *ChunkVal, struct ColumnCache *Cache,

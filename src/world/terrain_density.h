@@ -2,6 +2,8 @@
 #define WORLD_TERRAIN_DENSITY_H
 
 #include "world/cave_fields.h"
+#include <float.h>
+#include <math.h>
 #include <stdint.h>
 
 // Overworld terrain as a 3D density field, in blocks:
@@ -60,6 +62,35 @@ static inline float TrilinearDensity(const float Corners[DENSITY_CELL_CORNERS],
   return Y0 + ((Y1 - Y0) * Fz);
 }
 
+// The terrain slope inside a cell: the analytic gradient of its trilinear
+// blend, horizontal over vertical (FLT_MAX where the blend is level
+// vertically). One definition, like TrilinearDensity.
+static inline float TrilinearSlope(const float Corners[DENSITY_CELL_CORNERS],
+                                   float Fx, float Fy, float Fz) {
+  float C0 = Corners[CELL_X0Y0Z0];
+  float C1 = Corners[CELL_X1Y0Z0];
+  float C2 = Corners[CELL_X0Y1Z0];
+  float C3 = Corners[CELL_X1Y1Z0];
+  float C4 = Corners[CELL_X0Y0Z1];
+  float C5 = Corners[CELL_X1Y0Z1];
+  float C6 = Corners[CELL_X0Y1Z1];
+  float C7 = Corners[CELL_X1Y1Z1];
+  float Gx = (((1.0F - Fy) * (1.0F - Fz) * (C1 - C0)) +
+              (Fy * (1.0F - Fz) * (C3 - C2)) + ((1.0F - Fy) * Fz * (C5 - C4)) +
+              (Fy * Fz * (C7 - C6))) /
+             (float)DENSITY_CELL_XZ;
+  float Gy = (((1.0F - Fx) * (1.0F - Fz) * (C2 - C0)) +
+              (Fx * (1.0F - Fz) * (C3 - C1)) + ((1.0F - Fx) * Fz * (C6 - C4)) +
+              (Fx * Fz * (C7 - C5))) /
+             (float)DENSITY_CELL_Y;
+  float Gz = (((1.0F - Fx) * (1.0F - Fy) * (C4 - C0)) +
+              (Fx * (1.0F - Fy) * (C5 - C1)) + ((1.0F - Fx) * Fy * (C6 - C2)) +
+              (Fx * Fy * (C7 - C3))) /
+             (float)DENSITY_CELL_XZ;
+  float Vertical = fabsf(Gy);
+  return (Vertical > 0.0F) ? sqrtf((Gx * Gx) + (Gz * Gz)) / Vertical : FLT_MAX;
+}
+
 // Overworld density at a block, flood barriers included, bit-identical to what
 // terrain generation computes for it.
 float SampleTerrainDensity(int X, int Y, int Z, uint64_t Seed);
@@ -73,9 +104,11 @@ CaveFluid SampleTerrainFluid(int X, int Y, int Z, uint64_t Seed);
 int GetTerrainTop(int X, int Z, uint64_t Seed);
 
 // GetTerrainTop, also counting how many blocks directly below the top are solid
-// too, up to MaxBelow, in the same downward scan.
+// too, up to MaxBelow, in the same downward scan. OutSlope, when given, takes
+// the terrain slope at the top block, the one the palette pass compares
+// against the steep threshold there (0 when the column has no top).
 int GetTerrainTopWithDepth(int X, int Z, uint64_t Seed, int MaxBelow,
-                           int *OutSolidBelow);
+                           int *OutSolidBelow, float *OutSlope);
 
 // GetTerrainTop for a column on the density lattice (X and Z multiples of
 // DENSITY_CELL_XZ), evaluating one column shape and one corner per row instead

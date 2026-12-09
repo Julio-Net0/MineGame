@@ -28,6 +28,7 @@ enum {
 #define STRUCTURE_EXIST_SALT 0x57A0C7DE00000001ULL
 #define STRUCTURE_KIND_SALT 0x57A0C7DE00000002ULL
 #define STRUCTURE_ORIENT_SALT 0x57A0C7DE00000003ULL
+#define STRUCTURE_GROUND_SALT 0x57A0C7DE00000004ULL
 
 // Fold the seed and both cell coordinates into one 64-bit value whose disjoint
 // bit fields drive existence and the in-cell jitter.
@@ -67,51 +68,87 @@ void FeatureCellCandidate(int CellX, int CellZ, uint64_t Seed, int *OutX,
   *OutZ = (CellZ * GRID_CELL_SIZE) + JitterZ;
 }
 
-// Pick a structure prefab index from the biome's weighted set using a hash draw.
-// Assumes StructureCount > 0 and StructureTotalWeight > 0.
-static int PickStructurePrefab(const BiomeType *Biome, uint64_t Hash) {
+// A unit roll in [0, 1) of candidate column (WorldX, WorldZ) on Salt.
+static float RollUnit(int WorldX, int WorldZ, uint64_t Seed, uint64_t Salt) {
+  const uint64_t MASK16 = 0xFFFFULL;
+  const float ROLL_SCALE = 65536.0F;
+  return (float)(HashCell(WorldX, WorldZ, Seed ^ Salt) & MASK16) / ROLL_SCALE;
+}
+
+// Pick a prefab from the biome's trees (Tree) or from its other structures
+// by weight, using a hash draw. NULL when that half of the set is empty.
+static const Prefab *PickStructurePrefab(const BiomeType *Biome, bool Tree,
+                                         uint64_t Hash) {
   int Count = Biome->StructureCount;
   if (Count > MAX_BIOME_STRUCTURES) {
     Count = MAX_BIOME_STRUCTURES;
   }
-  int Roll = (int)(Hash % (uint64_t)Biome->StructureTotalWeight);
+  int Total = Tree ? Biome->TreeWeight
+                   : Biome->StructureTotalWeight - Biome->TreeWeight;
+  if (Total <= 0) {
+    return NULL;
+  }
+  int Roll = (int)(Hash % (uint64_t)Total);
   for (int Idx = 0; Idx < Count; Idx++) {
+    if (Biome->Structures[Idx].Tree != Tree) {
+      continue;
+    }
     Roll -= Biome->Structures[Idx].Weight;
     if (Roll < 0) {
-      return Biome->Structures[Idx].PrefabIndex;
+      return GetPrefabByIndex(Biome->Structures[Idx].PrefabIndex);
     }
   }
-  return Biome->Structures[0].PrefabIndex;
+  return NULL;
 }
 
-// The density roll: whether the candidate column (WorldX, WorldZ) of a biome
-// that places structures gets one.
-static bool RollStructureExists(int WorldX, int WorldZ, const BiomeType *Biome,
-                                uint64_t Seed) {
-  const uint64_t MASK16 = 0xFFFFULL;
-  const float DENSITY_SCALE = 65536.0F;
-  uint64_t ExistHash = HashCell(WorldX, WorldZ, Seed ^ STRUCTURE_EXIST_SALT);
-  float Roll = (float)(ExistHash & MASK16) / DENSITY_SCALE;
-  return Roll < Biome->StructureDensity;
-}
-
-static const Prefab *RollStructureKind(int WorldX, int WorldZ,
-                                       const BiomeType *Biome, uint64_t Seed) {
+// The density roll of candidate column (WorldX, WorldZ): one draw, a tree
+// below TreeDensity, one of the biome's other structures on the next
+// stretch (their weight share of structureDensity), nothing beyond.
+static const Prefab *RollStructure(int WorldX, int WorldZ,
+                                   const BiomeType *Biome, float TreeDensity,
+                                   uint64_t Seed) {
+  float Roll = RollUnit(WorldX, WorldZ, Seed, STRUCTURE_EXIST_SALT);
+  float Others = Biome->StructureDensity *
+                 (float)(Biome->StructureTotalWeight - Biome->TreeWeight) /
+                 (float)Biome->StructureTotalWeight;
+  bool Tree = Roll < TreeDensity;
+  if (!Tree && Roll >= TreeDensity + Others) {
+    return NULL;
+  }
   uint64_t KindHash = HashCell(WorldX, WorldZ, Seed ^ STRUCTURE_KIND_SALT);
-  return GetPrefabByIndex(PickStructurePrefab(Biome, KindHash));
+  return PickStructurePrefab(Biome, Tree, KindHash);
 }
 
 static bool BiomePlacesStructures(const BiomeType *Biome) {
   return Biome->StructureCount > 0 && Biome->StructureTotalWeight > 0;
 }
 
+// Whether the ground takes Structure: only a tree asks.
+static bool GroundTakes(const Prefab *Structure, int WorldX, int WorldZ,
+                        const BiomeType *Biome, const FeatureGround *Ground,
+                        uint64_t Seed) {
+  if (!Structure->Canopy.HasCanopy) {
+    return true;
+  }
+  return SurfaceTreeGround(
+      Biome, Ground->Column, Ground->Surface, Ground->WaterLevel, Ground->Slope,
+      RollUnit(WorldX, WorldZ, Seed, STRUCTURE_GROUND_SALT));
+}
+
 const Prefab *FeatureRollStructure(int WorldX, int WorldZ,
-                                   const BiomeType *Biome, uint64_t Seed) {
-  if (Biome == NULL || !BiomePlacesStructures(Biome) ||
-      !RollStructureExists(WorldX, WorldZ, Biome, Seed)) {
+                                   const BiomeType *Biome,
+                                   const FeatureGround *Ground, uint64_t Seed) {
+  if (Biome == NULL || !BiomePlacesStructures(Biome)) {
     return NULL;
   }
-  return RollStructureKind(WorldX, WorldZ, Biome, Seed);
+  const Prefab *Structure = RollStructure(
+      WorldX, WorldZ, Biome,
+      SurfaceTreeDensity(Biome, Ground->Column, WorldX, WorldZ, Seed), Seed);
+  if (Structure == NULL ||
+      !GroundTakes(Structure, WorldX, WorldZ, Biome, Ground, Seed)) {
+    return NULL;
+  }
+  return Structure;
 }
 
 // Draw a 0-7 orientation code from a hash, then clamp it to the orientations
@@ -183,6 +220,21 @@ static int CachedWaterLevel(ColumnCache *Cache, int WorldX, int WorldZ,
   return Level;
 }
 
+// SurfaceColumnSample at (WorldX, WorldZ), read from the column's cache entry.
+static SurfaceColumn CachedGround(ColumnCache *Cache, int WorldX, int WorldZ,
+                                  uint64_t Seed) {
+  int ColumnX = FloorDiv(WorldX, CHUNK_SIZE);
+  int ColumnZ = FloorDiv(WorldZ, CHUNK_SIZE);
+  ColumnHandle Handle;
+  const ColumnEntry *Entry =
+      ColumnCacheAcquire(Cache, ColumnX, ColumnZ, Seed, &Handle);
+  SurfaceColumn Column =
+      ColumnEntrySurface(Entry, WorldX - (ColumnX * CHUNK_SIZE),
+                         WorldZ - (ColumnZ * CHUNK_SIZE));
+  ColumnCacheRelease(&Handle);
+  return Column;
+}
+
 // The biome SampleBiomeAt gives at (WorldX, Y, WorldZ), read from the column's
 // cache entry: the cell column's cached surface biome when the cell lies in the
 // surface depth band, otherwise a resolution of its cached climate. Either way
@@ -252,6 +304,7 @@ typedef struct {
   bool Valid;
   int Top;
   int SolidBelow;
+  float Slope;
 } TopMemoEntry;
 
 // Shattered terrain leaves thin floating fragments; a structure needs ground
@@ -261,7 +314,7 @@ enum {
 };
 
 static int CachedTerrainTop(int WorldX, int WorldZ, uint64_t Seed,
-                            int *OutSolidBelow) {
+                            int *OutSolidBelow, float *OutSlope) {
   static _Thread_local TopMemoEntry SMemo[TOP_MEMO_SLOTS];
   const unsigned int HALF_BITS = 32U;
   uint64_t Key = ((uint64_t)(uint32_t)WorldX << HALF_BITS) |
@@ -273,19 +326,27 @@ static int CachedTerrainTop(int WorldX, int WorldZ, uint64_t Seed,
     if (OutSolidBelow != NULL) {
       *OutSolidBelow = Entry->SolidBelow;
     }
+    if (OutSlope != NULL) {
+      *OutSlope = Entry->Slope;
+    }
     return Entry->Top;
   }
   int SolidBelow = 0;
+  float Slope = 0.0F;
   int Top = GetTerrainTopWithDepth(WorldX, WorldZ, Seed, GROUND_THICKNESS - 1,
-                                   &SolidBelow);
+                                   &SolidBelow, &Slope);
   *Entry = (TopMemoEntry){.X = WorldX,
                           .Z = WorldZ,
                           .Seed = Seed,
                           .Valid = true,
                           .Top = Top,
-                          .SolidBelow = SolidBelow};
+                          .SolidBelow = SolidBelow,
+                          .Slope = Slope};
   if (OutSolidBelow != NULL) {
     *OutSolidBelow = SolidBelow;
+  }
+  if (OutSlope != NULL) {
+    *OutSlope = Slope;
   }
   return Top;
 }
@@ -309,34 +370,44 @@ static bool ResolveCandidateFresh(int CellX, int CellZ, uint64_t Seed,
 
   // The column's surface biome (the biome at its preliminary surface) decides
   // the prefab, resolved exactly as the pure sampler does, so every chunk
-  // re-deriving an overhanging structure agrees on it. The existence roll
+  // re-deriving an overhanging structure agrees on it. The density roll
   // comes before the terrain-top probe, which only surviving candidates pay.
   int Preliminary = (Cache != NULL)
                         ? CachedSurface(Cache, WorldX, WorldZ, Seed)
                         : GetPreliminarySurface(WorldX, WorldZ, Seed);
+  BiomeClimate Climate;
   int BiomeId = (Cache != NULL)
                     ? CachedBiome(Cache, WorldX, Preliminary, WorldZ, Seed)
-                    : SampleBiomeAt(WorldX, Preliminary, WorldZ, Seed, NULL);
+                    : SampleBiomeAt(WorldX, Preliminary, WorldZ, Seed, &Climate);
   const BiomeType *Biome = GetBiomeDef(BiomeId);
   Out->BiomeId = BiomeId;
-  if (!BiomePlacesStructures(Biome) ||
-      !RollStructureExists(WorldX, WorldZ, Biome, Seed)) {
+  if (!BiomePlacesStructures(Biome)) {
+    return false;
+  }
+  SurfaceColumn Column =
+      (Cache != NULL) ? CachedGround(Cache, WorldX, WorldZ, Seed)
+                      : SurfaceColumnSample(WorldX, WorldZ, Seed, &Climate);
+  Out->Structure = RollStructure(
+      WorldX, WorldZ, Biome,
+      SurfaceTreeDensity(Biome, &Column, WorldX, WorldZ, Seed), Seed);
+  if (Out->Structure == NULL) {
     return false;
   }
 
   // The anchor is the real terrain top: solid by definition with open space
   // above it, wherever the 3D field put the ground.
   int SolidBelow = 0;
-  Out->Surface = CachedTerrainTop(WorldX, WorldZ, Seed, &SolidBelow);
-  int WaterLevel = (Cache != NULL)
-                       ? CachedWaterLevel(Cache, WorldX, WorldZ, Seed)
-                       : GetColumnWaterLevel(WorldX, WorldZ, Seed);
-  if (Out->Surface <= WaterLevel || SolidBelow < GROUND_THICKNESS - 1) {
+  FeatureGround Ground = {.Column = &Column};
+  Out->Surface =
+      CachedTerrainTop(WorldX, WorldZ, Seed, &SolidBelow, &Ground.Slope);
+  Ground.Surface = Out->Surface;
+  Ground.WaterLevel = (Cache != NULL)
+                          ? CachedWaterLevel(Cache, WorldX, WorldZ, Seed)
+                          : GetColumnWaterLevel(WorldX, WorldZ, Seed);
+  if (Out->Surface <= Ground.WaterLevel || SolidBelow < GROUND_THICKNESS - 1) {
     return false;
   }
-
-  Out->Structure = RollStructureKind(WorldX, WorldZ, Biome, Seed);
-  return Out->Structure != NULL;
+  return GroundTakes(Out->Structure, WorldX, WorldZ, Biome, &Ground, Seed);
 }
 
 static bool ResolveCandidate(int CellX, int CellZ, uint64_t Seed,
@@ -452,7 +523,7 @@ bool ResolveStructureAt(int WorldX, int WorldZ, uint64_t Seed, int *OutBiomeId,
 }
 
 int FeatureTerrainTop(int WorldX, int WorldZ, uint64_t Seed) {
-  return CachedTerrainTop(WorldX, WorldZ, Seed, NULL);
+  return CachedTerrainTop(WorldX, WorldZ, Seed, NULL, NULL);
 }
 
 bool FindDisplacedStructureAnchor(int CellRadius, int MinGap, uint64_t Seed,
@@ -567,53 +638,18 @@ bool FindStructureByName(const char *PrefabName, int StartX, int StartZ,
   int BestY = 0;
   int BestZ = 0;
 
-  const uint64_t MASK16 = 0xFFFFULL;
-  const float DENSITY_SCALE = 65536.0F;
-
   for (int Ring = 0; Ring <= MaxCellRadius; Ring++) {
     if (Ring == 0) {
-      int CandX = 0;
-      int CandZ = 0;
-      FeatureCellCandidate(CenterCellX, CenterCellZ, Seed, &CandX, &CandZ);
-      int Prelim = GetPreliminarySurface(CandX, CandZ, Seed);
-      int BId = SampleBiomeAt(CandX, Prelim, CandZ, Seed, NULL);
-      const BiomeType *BiomeDef = GetBiomeDef(BId);
-      if (BiomeDef != NULL && BiomeDef->StructureCount > 0 &&
-          BiomeDef->StructureTotalWeight > 0) {
-        bool HasPrefab = false;
-        for (int StructIdx = 0; StructIdx < BiomeDef->StructureCount; StructIdx++) {
-          if (BiomeDef->Structures[StructIdx].PrefabIndex == TargetPrefabIdx) {
-            HasPrefab = true;
-            break;
-          }
-        }
-        if (HasPrefab) {
-          uint64_t ExHash =
-              HashCell(CandX, CandZ, Seed ^ STRUCTURE_EXIST_SALT);
-          float DensityRoll = (float)(ExHash & MASK16) / DENSITY_SCALE;
-          if (DensityRoll < BiomeDef->StructureDensity) {
-            uint64_t KdHash =
-                HashCell(CandX, CandZ, Seed ^ STRUCTURE_KIND_SALT);
-            if (PickStructurePrefab(BiomeDef, KdHash) == TargetPrefabIdx) {
-              int SolidBelow = 0;
-              int Surface =
-                  CachedTerrainTop(CandX, CandZ, Seed, &SolidBelow);
-              if (Surface > GetColumnWaterLevel(CandX, CandZ, Seed) &&
-                  SolidBelow >= GROUND_THICKNESS - 1) {
-                float Dx = (float)(CandX - StartX);
-                float Dz = (float)(CandZ - StartZ);
-                float Dist = sqrtf((Dx * Dx) + (Dz * Dz));
-                Found = true;
-                BestDist = Dist;
-                BestX = CandX;
-                BestY = Surface + 1;
-                BestZ = CandZ;
-              }
-            }
-          }
-        }
-      }
-      if (Found) {
+      StructureCandidate Candidate;
+      if (ResolveCandidate(CenterCellX, CenterCellZ, Seed, NULL, &Candidate) &&
+          Candidate.Structure == TargetPrefab) {
+        float Dx = (float)(Candidate.WorldX - StartX);
+        float Dz = (float)(Candidate.WorldZ - StartZ);
+        Found = true;
+        BestDist = sqrtf((Dx * Dx) + (Dz * Dz));
+        BestX = Candidate.WorldX;
+        BestY = Candidate.Surface + 1;
+        BestZ = Candidate.WorldZ;
         break;
       }
       continue;
@@ -631,47 +667,18 @@ bool FindStructureByName(const char *PrefabName, int StartX, int StartZ,
           goto ExitPrefabSearch;
         }
 
-        int CandX = 0;
-        int CandZ = 0;
-        FeatureCellCandidate(CellX, CellZ, Seed, &CandX, &CandZ);
-        int Prelim = GetPreliminarySurface(CandX, CandZ, Seed);
-        int BId = SampleBiomeAt(CandX, Prelim, CandZ, Seed, NULL);
-        const BiomeType *BiomeDef = GetBiomeDef(BId);
-        if (BiomeDef != NULL && BiomeDef->StructureCount > 0 &&
-            BiomeDef->StructureTotalWeight > 0) {
-          bool HasPrefab = false;
-          for (int StructIdx = 0; StructIdx < BiomeDef->StructureCount; StructIdx++) {
-            if (BiomeDef->Structures[StructIdx].PrefabIndex == TargetPrefabIdx) {
-              HasPrefab = true;
-              break;
-            }
-          }
-          if (HasPrefab) {
-            uint64_t ExHash =
-                HashCell(CandX, CandZ, Seed ^ STRUCTURE_EXIST_SALT);
-            float DensityRoll = (float)(ExHash & MASK16) / DENSITY_SCALE;
-            if (DensityRoll < BiomeDef->StructureDensity) {
-              uint64_t KdHash =
-                  HashCell(CandX, CandZ, Seed ^ STRUCTURE_KIND_SALT);
-              if (PickStructurePrefab(BiomeDef, KdHash) == TargetPrefabIdx) {
-                int SolidBelow = 0;
-                int Surface =
-                    CachedTerrainTop(CandX, CandZ, Seed, &SolidBelow);
-                if (Surface > GetColumnWaterLevel(CandX, CandZ, Seed) &&
-                    SolidBelow >= GROUND_THICKNESS - 1) {
-                  float Dx = (float)(CandX - StartX);
-                  float Dz = (float)(CandZ - StartZ);
-                  float Dist = sqrtf((Dx * Dx) + (Dz * Dz));
-                  if (!Found || Dist < BestDist) {
-                    Found = true;
-                    BestDist = Dist;
-                    BestX = CandX;
-                    BestY = Surface + 1;
-                    BestZ = CandZ;
-                  }
-                }
-              }
-            }
+        StructureCandidate Candidate;
+        if (ResolveCandidate(CellX, CellZ, Seed, NULL, &Candidate) &&
+            Candidate.Structure == TargetPrefab) {
+          float Dx = (float)(Candidate.WorldX - StartX);
+          float Dz = (float)(Candidate.WorldZ - StartZ);
+          float Dist = sqrtf((Dx * Dx) + (Dz * Dz));
+          if (!Found || Dist < BestDist) {
+            Found = true;
+            BestDist = Dist;
+            BestX = Candidate.WorldX;
+            BestY = Candidate.Surface + 1;
+            BestZ = Candidate.WorldZ;
           }
         }
 
